@@ -223,10 +223,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", peer_line(&ep));
             let hold: u64 = env_or("WARREN_IROH_HOLD_SECS", 600);
             tokio::time::sleep(Duration::from_secs(hold)).await;
-            eprintln!("dns lookups asked for: {}", ep.dns_attempts());
+            eprintln!(
+                "dns lookups asked for: {}, datagrams dropped by the ingress: {}",
+                ep.dns_attempts(),
+                ep.ingress_dropped()
+            );
         }
         "dial" => {
             let peer = parse_peer(&env("WARREN_IROH_PEER").ok_or("set WARREN_IROH_PEER")?)?;
+            // Under the default known-peers ingress, a dialer with a relay and
+            // a Warren address of its own first says hello over the relay.
+            let introduced = env("WARREN_IROH_RELAY").as_deref() != Some("none")
+                && ep.warren_addr().is_some()
+                && peer.addrs.iter().any(warren_iroh::is_warren_addr);
             let t0 = Instant::now();
             let conn = ep.connect(peer, ALPN).await?;
             let connected = t0.elapsed();
@@ -267,7 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (ttfb, path_first) = first.unwrap_or((Duration::ZERO, "none"));
             println!(
                 "RESULT bytes={got} path_first={path_first} path_end={} connect_ms={} ttfb_ms={} \
-                 direct_ms={} throughput_mbps={:.1} rtt_ms={} dns_lookups={}",
+                 direct_ms={} throughput_mbps={:.1} rtt_ms={} dns_lookups={} introduced={introduced}",
                 path_of(&conn),
                 connected.as_millis(),
                 ttfb.as_millis(),
