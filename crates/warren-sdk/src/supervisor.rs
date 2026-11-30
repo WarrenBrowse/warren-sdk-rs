@@ -325,26 +325,14 @@ impl SupervisedProxyHandle {
     /// re-learned and republished each time (see [`SupervisedUdpSocket`]).
     ///
     /// The mapping holds one of the wallet's port entitlements for as long
-    /// as the socket lives, like [`Self::forward_port`].
+    /// as the socket lives, like [`Self::forward_port`]. The external port
+    /// does not follow the user from exit to exit (it would link the user's
+    /// sessions across exits): each exit grants its own.
     ///
     /// [`SupervisedUdpSocket`]: crate::SupervisedUdpSocket
     #[must_use]
     pub fn forwarded_udp_socket(&self, internal_port: u16) -> crate::SupervisedUdpSocket {
-        self.forwarded_udp_socket_with_policy(
-            internal_port,
-            crate::portfollow::PortFollowConfig::default(),
-        )
-    }
-
-    /// Like [`Self::forwarded_udp_socket`], with an explicit follow policy for
-    /// the external port (see [`PortFollowConfig`](crate::PortFollowConfig)).
-    #[must_use]
-    pub fn forwarded_udp_socket_with_policy(
-        &self,
-        internal_port: u16,
-        config: crate::portfollow::PortFollowConfig,
-    ) -> crate::SupervisedUdpSocket {
-        crate::SupervisedUdpSocket::spawn(self.forwarder_rx.clone(), internal_port, config)
+        crate::SupervisedUdpSocket::spawn(self.forwarder_rx.clone(), internal_port)
     }
 
     /// Stops the supervisor and tears down the datapath.

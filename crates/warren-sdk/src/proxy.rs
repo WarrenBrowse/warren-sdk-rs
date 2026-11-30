@@ -243,45 +243,6 @@ impl ProxyForwarder {
             crate::entitlements::forward_error(e, self.entitlements.as_ref(), lease.as_deref())
         })
     }
-
-    /// Maps UDP `internal_port` at the exit for `rule`, with no listener and
-    /// no relay: the datagrams themselves ride a socket the caller bound on
-    /// the same port ([`warren_net::TunnelConnector::bind_udp`]). Also asks
-    /// the gateway for its public IPv4, so the caller can announce the whole
-    /// public address; `None` when the exit does not advertise one.
-    pub(crate) async fn map_udp_for_rule(
-        &self,
-        internal_port: u16,
-        suggested_external_port: u16,
-        rule: &crate::entitlements::RuleSlot,
-    ) -> Result<(warren_net::RawForwardedPort, Option<std::net::Ipv4Addr>), SdkError> {
-        if !self.port_forward_supported {
-            return Err(SdkError::PortForwardUnsupported);
-        }
-        let mut flow = self
-            .connector
-            .open_udp()
-            .await
-            .map_err(|e| SdkError::PortForward(warren_net::PortForwardError::Transport(e)))?;
-        let public_ip = warren_net::portforward::external_address(&mut flow, self.gateway)
-            .await
-            .ok()
-            .filter(|ip| !ip.is_unspecified());
-        let (credential, lease) = rule.provider(self.entitlements.as_ref()).await.unzip();
-        let port = warren_net::forward_port_raw(
-            flow,
-            self.gateway,
-            warren_net::MapProto::Udp,
-            internal_port,
-            suggested_external_port,
-            credential,
-        )
-        .await
-        .map_err(|e| {
-            crate::entitlements::forward_error(e, self.entitlements.as_ref(), lease.as_deref())
-        })?;
-        Ok((port, public_ip))
-    }
 }
 
 /// A running non-root proxy datapath. Dropping it stops the proxy.

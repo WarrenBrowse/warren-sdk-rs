@@ -123,7 +123,7 @@ pub use supervisor::{
     EpochEnd, EpochEndCause, MetricsReader, PacketForwarder, PortRelease, SupervisedForwardedPort,
     SupervisedPacketHandle, SupervisedProxyHandle,
 };
-pub use udp_forward::SupervisedUdpSocket;
+pub use udp_forward::{SupervisedUdpSocket, UdpSocketCloser, UdpSocketState};
 
 #[cfg(test)]
 mod tests;

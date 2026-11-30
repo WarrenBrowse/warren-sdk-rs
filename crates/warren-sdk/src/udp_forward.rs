@@ -7,17 +7,34 @@
 //! replaces its netstack on every reconnect and exit failover, so the socket
 //! here is rebound on each epoch's netstack behind one stable handle, and the
 //! public address it is reached on is re-learned and republished each time.
+//!
+//! The mapping's NAT-PMP requests (map, renew, delete) leave from the bound
+//! socket itself, to the gateway's port 5351, and the gateway's replies are
+//! taken out of the socket's receive path before the application sees them.
+//! A request whose UDP source port equals the internal port it maps is the
+//! consent signal an exit that supports source-stable mappings reads: the
+//! requester proves it holds the socket, and the exit then lets the socket
+//! leave from its public port for every destination. Exits without the
+//! feature ignore it; no byte of the request or its credential changes.
+//!
+//! The external port does not follow the user from exit to exit
+//! ([`crate::PortFollowPolicy::Disabled`]): each epoch takes whatever the new
+//! exit grants, so two exits never see the same port on one user. Within an
+//! epoch, renewals keep the granted port.
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use warren_net::portforward::{CredentialProvider, delete, external_address, map_cycle};
+use warren_net::{MapProto, NetError, UdpFlow};
 
-use crate::portfollow::{PortFollowConfig, PortFollowOutcome};
+use crate::portfollow::PortFollowOutcome;
 use crate::proxy::ProxyForwarder;
-use crate::supervisor::{AbortOnDrop, ExternalPort, PortRelease, ReleaseGate, supervise_forward};
+use crate::supervisor::PortRelease;
 
 /// IPv4 and UDP headers: what an inner packet spends before the payload.
 const IPV4_UDP_HEADERS: usize = 28;
@@ -25,9 +42,92 @@ const IPV4_UDP_HEADERS: usize = 28;
 const QUEUE_DEPTH: usize = 256;
 /// How often the live tunnel budget is re-read while an epoch serves.
 const BUDGET_POLL: Duration = Duration::from_secs(1);
-/// How long [`SupervisedUdpSocket::release_and_shutdown`] waits for the exit
-/// to acknowledge the delete.
+/// How long a release waits for the exit to acknowledge the delete.
 const RELEASE_BUDGET: Duration = Duration::from_secs(3);
+/// Standard NAT-PMP server port on the gateway (RFC 6886).
+const NATPMP_PORT: u16 = 5351;
+/// Lifetime asked for each map and renewal (the RFC 6886 suggestion).
+const MAP_LIFETIME_SECS: u32 = 7200;
+/// Bounds of the retry backoff after a refused or failed map.
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+/// Gateway replies queued for the mapping before the rest are dropped.
+const NATPMP_QUEUE: usize = 16;
+
+/// What the socket can do right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UdpSocketState {
+    /// The tunnel is down: sends are dropped and nothing arrives.
+    Down,
+    /// The epoch's netstack refused the internal port (already bound there):
+    /// nothing is sent or received until the next epoch.
+    PortInUse,
+    /// Bound and carrying datagrams, but not mapped at the exit (refused, or
+    /// not granted yet): outbound works, inbound to a public port does not.
+    Unmapped,
+    /// Bound and mapped: remote hosts reach it on this public address.
+    Mapped(SocketAddrV4),
+}
+
+/// Asks the socket's task to release the mapping and stop.
+#[derive(Default)]
+struct Stop {
+    requested: std::sync::atomic::AtomicBool,
+    notify: Notify,
+    answer: Mutex<Option<oneshot::Sender<PortRelease>>>,
+}
+
+impl Stop {
+    fn request(&self, answer: Option<oneshot::Sender<PortRelease>>) {
+        if let Some(answer) = answer {
+            *self
+                .answer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+        }
+        self.requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    async fn requested(&self) {
+        while !self.requested.load(std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notified().await;
+        }
+    }
+
+    fn answer(&self, outcome: PortRelease) {
+        if let Some(answer) = self
+            .answer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = answer.send(outcome);
+        }
+    }
+}
+
+/// A handle that releases a [`SupervisedUdpSocket`]'s mapping and stops it,
+/// for an owner that hands the socket itself to someone else (an iroh
+/// transport, for one) but must still end it when it goes away.
+#[derive(Clone)]
+pub struct UdpSocketCloser(Arc<Stop>);
+
+impl UdpSocketCloser {
+    /// Deletes the mapping at the exit (best effort, bounded) and stops the
+    /// socket. Idempotent.
+    pub fn close(&self) {
+        self.0.request(None);
+    }
+}
+
+impl std::fmt::Debug for UdpSocketCloser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpSocketCloser").finish_non_exhaustive()
+    }
+}
 
 /// A UDP socket on a forwarded tunnel-side port, kept across reconnects and
 /// exit failover (see
@@ -38,8 +138,9 @@ const RELEASE_BUDGET: Duration = Duration::from_secs(3);
 /// [`Self::recv_from`]. While the tunnel is down, sends are dropped (as a UDP
 /// socket on a network that is gone would lose them) and nothing arrives.
 ///
-/// Dropping the handle tears it down and leaves the mapping at the exit to
-/// lapse with its lease; [`Self::release_and_shutdown`] deletes it now.
+/// Dropping the handle deletes the mapping at the exit (best effort) and stops
+/// the socket; [`Self::release_and_shutdown`] does the same and reports what
+/// happened to the public port.
 pub struct SupervisedUdpSocket {
     internal_port: u16,
     outgoing: mpsc::Sender<(Bytes, SocketAddrV4)>,
@@ -47,9 +148,8 @@ pub struct SupervisedUdpSocket {
     public_rx: watch::Receiver<Option<SocketAddrV4>>,
     max_datagram_rx: watch::Receiver<Option<usize>>,
     outcome_rx: watch::Receiver<Option<PortFollowOutcome>>,
-    release: ReleaseGate,
-    socket_task: tokio::task::JoinHandle<()>,
-    mapping_task: tokio::task::JoinHandle<()>,
+    state_rx: watch::Receiver<UdpSocketState>,
+    stop: Arc<Stop>,
 }
 
 impl std::fmt::Debug for SupervisedUdpSocket {
@@ -63,35 +163,54 @@ impl std::fmt::Debug for SupervisedUdpSocket {
     }
 }
 
+/// The watches the socket's task publishes into.
+struct Outputs {
+    incoming: mpsc::Sender<(Bytes, SocketAddrV4)>,
+    public: watch::Sender<Option<SocketAddrV4>>,
+    max_datagram: watch::Sender<Option<usize>>,
+    outcome: watch::Sender<Option<PortFollowOutcome>>,
+    state: watch::Sender<UdpSocketState>,
+}
+
+/// Aborts the task it holds when dropped, so an epoch's helpers end with it.
+struct Guard<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for Guard<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The handle's send queue, read by one epoch at a time.
+type SharedOutgoing = Arc<tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddrV4)>>>;
+
 impl SupervisedUdpSocket {
     /// Starts the socket and its mapping over the epochs `forwarder_rx`
     /// publishes.
     pub(crate) fn spawn(
         forwarder_rx: watch::Receiver<Option<ProxyForwarder>>,
         internal_port: u16,
-        config: PortFollowConfig,
     ) -> Self {
         let (outgoing, outgoing_rx) = mpsc::channel(QUEUE_DEPTH);
         let (incoming_tx, incoming) = mpsc::channel(QUEUE_DEPTH);
         let (max_datagram_tx, max_datagram_rx) = watch::channel(None);
         let (public_tx, public_rx) = watch::channel(None);
         let (outcome_tx, outcome_rx) = watch::channel(None);
-        let release = ReleaseGate::default();
-
-        let socket_task = tokio::spawn(serve_socket_epochs(
-            forwarder_rx.clone(),
-            internal_port,
-            outgoing_rx,
-            incoming_tx,
-            max_datagram_tx,
-        ));
-        let mapping_task = tokio::spawn(supervise_mapping(
+        let (state_tx, state_rx) = watch::channel(UdpSocketState::Down);
+        let stop = Arc::new(Stop::default());
+        let outputs = Outputs {
+            incoming: incoming_tx,
+            public: public_tx,
+            max_datagram: max_datagram_tx,
+            outcome: outcome_tx,
+            state: state_tx,
+        };
+        tokio::spawn(run(
             forwarder_rx,
             internal_port,
-            config,
-            public_tx,
-            outcome_tx,
-            release.clone(),
+            outgoing_rx,
+            outputs,
+            Arc::clone(&stop),
         ));
         Self {
             internal_port,
@@ -100,9 +219,8 @@ impl SupervisedUdpSocket {
             public_rx,
             max_datagram_rx,
             outcome_rx,
-            release,
-            socket_task,
-            mapping_task,
+            state_rx,
+            stop,
         }
     }
 
@@ -113,15 +231,17 @@ impl SupervisedUdpSocket {
     }
 
     /// A cloneable sender: each `(payload, destination)` leaves the exit from
-    /// the forwarded port. A full queue makes `send` wait, which is the
-    /// backpressure a paced sender wants rather than a silent local drop.
+    /// the forwarded port. The queue is bounded: `send` waits while it is
+    /// full, and `try_send` fails instead, which is how a datagram transport
+    /// that cannot wait (QUIC) tail-drops and reads the loss as congestion.
     #[must_use]
     pub fn sender(&self) -> mpsc::Sender<(Bytes, SocketAddrV4)> {
         self.outgoing.clone()
     }
 
     /// The next datagram a remote host sent to the forwarded port, with its
-    /// source, or `None` once the socket's supervisor has stopped.
+    /// source, or `None` once the socket has stopped. The gateway's NAT-PMP
+    /// replies never appear here.
     pub async fn recv_from(&mut self) -> Option<(Bytes, SocketAddrV4)> {
         self.incoming.recv().await
     }
@@ -133,9 +253,10 @@ impl SupervisedUdpSocket {
 
     /// The public address remote hosts reach this socket on: the exit's
     /// public IPv4 and the external port it granted. `None` while the tunnel
-    /// is down, before the first grant, when the exit refused the mapping, or
-    /// when it advertises no public address. It changes across failover, so
-    /// read it fresh or watch it.
+    /// is down, before the first grant, when the exit refused or lost the
+    /// mapping, or when it advertises no public address. It changes across
+    /// failover and when a renewal is answered with another port, so read it
+    /// fresh or watch it.
     #[must_use]
     pub fn public_addr(&self) -> Option<SocketAddrV4> {
         *self.public_rx.borrow()
@@ -161,177 +282,259 @@ impl SupervisedUdpSocket {
         self.max_datagram_rx.clone()
     }
 
-    /// What happened to the external port on the latest (re)establish.
+    /// What happened to the mapping on the latest map or renewal.
     #[must_use]
     pub fn watch_outcome(&self) -> watch::Receiver<Option<PortFollowOutcome>> {
         self.outcome_rx.clone()
     }
 
-    /// Deletes the mapping at the exit, then tears the socket down, reporting
-    /// what happened to the public port.
+    /// What the socket can do right now, including a port the epoch's
+    /// netstack refused.
+    #[must_use]
+    pub fn watch_state(&self) -> watch::Receiver<UdpSocketState> {
+        self.state_rx.clone()
+    }
+
+    /// A handle that releases the mapping and stops the socket, for an owner
+    /// that hands the socket on.
+    #[must_use]
+    pub fn closer(&self) -> UdpSocketCloser {
+        UdpSocketCloser(Arc::clone(&self.stop))
+    }
+
+    /// Deletes the mapping at the exit, then stops the socket, reporting what
+    /// happened to the public port.
     pub async fn release_and_shutdown(self) -> PortRelease {
-        self.release.release(RELEASE_BUDGET).await
+        let (tx, rx) = oneshot::channel();
+        self.stop.request(Some(tx));
+        tokio::time::timeout(RELEASE_BUDGET * 2, rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(PortRelease::TimedOut)
     }
 }
 
 impl Drop for SupervisedUdpSocket {
     fn drop(&mut self) {
-        self.socket_task.abort();
-        self.mapping_task.abort();
+        // Not an abort: the task deletes the mapping first, so a dropped
+        // socket stops holding one of the wallet's port entitlements.
+        self.stop.request(None);
     }
 }
 
-/// One epoch's mapping: the NAT-PMP lease, renewed until dropped.
-struct UdpMapping(warren_net::RawForwardedPort);
-
-impl ExternalPort for UdpMapping {
-    fn external_port(&self) -> u16 {
-        self.0.external_port()
-    }
-
-    fn shutdown(self) -> impl std::future::Future<Output = ()> + Send {
-        self.0.shutdown()
-    }
-}
-
-/// Keeps the UDP mapping across epochs with the shared follow policy, and
-/// publishes the whole public address each grant names.
-async fn supervise_mapping(
-    forwarder_rx: watch::Receiver<Option<ProxyForwarder>>,
-    internal_port: u16,
-    config: PortFollowConfig,
-    public_tx: watch::Sender<Option<SocketAddrV4>>,
-    outcome_tx: watch::Sender<Option<PortFollowOutcome>>,
-    release: ReleaseGate,
-) {
-    let public_tx = std::sync::Arc::new(public_tx);
-    let (external_tx, mut external_rx) = watch::channel(None);
-    // The follow loop clears the port when an epoch ends; the address that
-    // named it goes with it.
-    let clearing = std::sync::Arc::clone(&public_tx);
-    let _clear = AbortOnDrop(tokio::spawn(async move {
-        while external_rx.changed().await.is_ok() {
-            if external_rx.borrow_and_update().is_none() {
-                clearing.send_replace(None);
-            }
-        }
-    }));
-    let rule = crate::entitlements::RuleSlot::default();
-    supervise_forward(
-        forwarder_rx,
-        external_tx,
-        outcome_tx,
-        config,
-        release,
-        move |forwarder: ProxyForwarder, suggested| {
-            let rule = rule.clone();
-            let public_tx = std::sync::Arc::clone(&public_tx);
-            async move {
-                let (port, ip) = forwarder
-                    .map_udp_for_rule(internal_port, suggested, &rule)
-                    .await?;
-                public_tx.send_replace(ip.map(|ip| SocketAddrV4::new(ip, port.external_port())));
-                Ok(UdpMapping(port))
-            }
-        },
-    )
-    .await;
-}
-
-/// Binds the socket on each epoch's netstack and moves datagrams between it
-/// and the handle until the supervisor stops.
-async fn serve_socket_epochs(
+/// The socket's supervisor: one bound socket per epoch, until stopped.
+async fn run(
     mut forwarder_rx: watch::Receiver<Option<ProxyForwarder>>,
     internal_port: u16,
-    mut outgoing: mpsc::Receiver<(Bytes, SocketAddrV4)>,
-    incoming: mpsc::Sender<(Bytes, SocketAddrV4)>,
-    max_datagram_tx: watch::Sender<Option<usize>>,
+    outgoing: mpsc::Receiver<(Bytes, SocketAddrV4)>,
+    outputs: Outputs,
+    stop: Arc<Stop>,
 ) {
+    let outgoing: SharedOutgoing = Arc::new(tokio::sync::Mutex::new(outgoing));
+    let rule = crate::entitlements::RuleSlot::default();
     loop {
         let current = forwarder_rx.borrow_and_update().clone();
-        if let Some(forwarder) = current
-            && let Ok(socket) = forwarder.connector.bind_udp(internal_port).await
-        {
-            let end = serve_epoch(
-                &mut forwarder_rx,
-                &forwarder.connector,
-                socket,
-                &mut outgoing,
-                &incoming,
-                &max_datagram_tx,
-            )
-            .await;
-            max_datagram_tx.send_replace(None);
-            match end {
-                EpochEnd::Replaced => continue,
-                EpochEnd::Stopped => return,
-                EpochEnd::DatapathGone => {}
+        let end = match current {
+            Some(forwarder) => {
+                serve_epoch(
+                    &mut forwarder_rx,
+                    &forwarder,
+                    internal_port,
+                    &rule,
+                    &outgoing,
+                    &outputs,
+                    &stop,
+                )
+                .await
             }
-        }
-        // No usable epoch: drop what the app sends until the next one.
-        loop {
-            tokio::select! {
-                changed = forwarder_rx.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    break;
+            None => {
+                outputs.state.send_replace(UdpSocketState::Down);
+                idle(&mut forwarder_rx, &outgoing, &stop).await
+            }
+        };
+        outputs.public.send_replace(None);
+        outputs.max_datagram.send_replace(None);
+        match end {
+            EpochEnd::Replaced => {}
+            EpochEnd::Gone => {
+                outputs.state.send_replace(UdpSocketState::Down);
+                if idle(&mut forwarder_rx, &outgoing, &stop).await != EpochEnd::Replaced {
+                    stop.answer(PortRelease::NoMapping);
+                    return;
                 }
-                datagram = outgoing.recv() => {
-                    if datagram.is_none() {
-                        return;
-                    }
-                }
+            }
+            EpochEnd::Stopped => {
+                stop.answer(PortRelease::NoMapping);
+                return;
             }
         }
     }
 }
 
-/// Why one epoch's socket stopped serving.
+/// Why one epoch (or a wait for one) ended.
+#[derive(Debug, PartialEq, Eq)]
 enum EpochEnd {
     /// The supervisor published another epoch (or none).
     Replaced,
-    /// The epoch's netstack stopped before the supervisor noticed.
-    DatapathGone,
-    /// The handle or the supervisor is gone.
+    /// The epoch's netstack stopped, or the port could not be bound, before
+    /// the supervisor moved on.
+    Gone,
+    /// The handle asked to stop, or the supervisor is gone.
     Stopped,
 }
 
+/// Drops what the app sends until the epoch changes or a stop is asked.
+async fn idle(
+    forwarder_rx: &mut watch::Receiver<Option<ProxyForwarder>>,
+    outgoing: &SharedOutgoing,
+    stop: &Stop,
+) -> EpochEnd {
+    let mut outgoing = outgoing.lock().await;
+    loop {
+        tokio::select! {
+            changed = forwarder_rx.changed() => {
+                return if changed.is_err() { EpochEnd::Stopped } else { EpochEnd::Replaced };
+            }
+            () = stop.requested() => return EpochEnd::Stopped,
+            datagram = outgoing.recv() => {
+                if datagram.is_none() {
+                    return EpochEnd::Stopped;
+                }
+            }
+        }
+    }
+}
+
+/// The NAT-PMP flow over the bound socket: requests leave from the socket's
+/// own port, replies are the gateway's datagrams the receive loop set aside.
+struct GatewayFlow {
+    sender: warren_net::NetstackUdpSender,
+    replies: mpsc::Receiver<(Bytes, SocketAddr)>,
+}
+
+impl UdpFlow for GatewayFlow {
+    async fn send_to(&self, data: Bytes, dst: SocketAddr) -> Result<(), NetError> {
+        self.sender.send_to(data, dst).await
+    }
+
+    async fn recv_from(&mut self) -> Option<(Bytes, SocketAddr)> {
+        self.replies.recv().await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_epoch(
     forwarder_rx: &mut watch::Receiver<Option<ProxyForwarder>>,
-    connector: &warren_net::TunnelConnector,
-    mut socket: warren_net::NetstackUdpSocket,
-    outgoing: &mut mpsc::Receiver<(Bytes, SocketAddrV4)>,
-    incoming: &mpsc::Sender<(Bytes, SocketAddrV4)>,
-    max_datagram_tx: &watch::Sender<Option<usize>>,
+    forwarder: &ProxyForwarder,
+    internal_port: u16,
+    rule: &crate::entitlements::RuleSlot,
+    outgoing: &SharedOutgoing,
+    outputs: &Outputs,
+    stop: &Stop,
 ) -> EpochEnd {
-    let budget = || Some(connector.inner_mtu().saturating_sub(IPV4_UDP_HEADERS));
-    max_datagram_tx.send_replace(budget());
+    let mut socket = match forwarder.connector.bind_udp(internal_port).await {
+        Ok(socket) => socket,
+        Err(_) => {
+            // Surfaced, not swallowed: nothing will be sent or received on this
+            // epoch, and no address may stay published for it.
+            outputs.state.send_replace(UdpSocketState::PortInUse);
+            outputs.public.send_replace(None);
+            return idle(forwarder_rx, outgoing, stop).await;
+        }
+    };
+    outputs.state.send_replace(UdpSocketState::Unmapped);
+    let gateway = SocketAddr::from((forwarder.gateway, NATPMP_PORT));
+    let budget = || {
+        Some(
+            forwarder
+                .connector
+                .inner_mtu()
+                .saturating_sub(IPV4_UDP_HEADERS),
+        )
+    };
+    outputs.max_datagram.send_replace(budget());
+
+    // Receive: the gateway's replies to the mapping, everything else to the app.
+    let (replies_tx, replies) = mpsc::channel(NATPMP_QUEUE);
+    let incoming = outputs.incoming.clone();
+    let sender = socket.sender();
+    let receive = Guard(tokio::spawn(async move {
+        while let Some((data, src)) = socket.recv_from().await {
+            match src {
+                _ if src == gateway => {
+                    let _ = replies_tx.try_send((data, src));
+                }
+                SocketAddr::V4(src) => {
+                    // Lossy, as a socket receive buffer is: a reader that
+                    // falls behind loses datagrams, never stalls the epoch.
+                    let _ = incoming.try_send((data, src));
+                }
+                SocketAddr::V6(_) => {}
+            }
+        }
+    }));
+    let mut receive = receive;
+
+    let (stop_map_tx, stop_map_rx) = oneshot::channel();
+    let mapping = tokio::spawn(keep_mapped(
+        GatewayFlow {
+            sender: sender.clone(),
+            replies,
+        },
+        forwarder.clone(),
+        internal_port,
+        rule.clone(),
+        outputs.public.clone(),
+        outputs.outcome.clone(),
+        outputs.state.clone(),
+        stop_map_rx,
+    ));
+    let mut mapping = Guard(mapping);
+
+    // Send: its own task, so a full netstack queue holds back only the
+    // sends, never the receive path, the epoch watch or a stop.
+    let mut send = Guard(tokio::spawn({
+        let outgoing = Arc::clone(outgoing);
+        let sender = sender.clone();
+        async move {
+            let mut outgoing = outgoing.lock().await;
+            while let Some((data, dst)) = outgoing.recv().await {
+                if sender.send_to(data, SocketAddr::V4(dst)).await.is_err() {
+                    return EpochEnd::Gone;
+                }
+            }
+            EpochEnd::Stopped
+        }
+    }));
+
     let mut poll = tokio::time::interval(BUDGET_POLL);
     loop {
         tokio::select! {
             changed = forwarder_rx.changed() => {
                 return if changed.is_err() { EpochEnd::Stopped } else { EpochEnd::Replaced };
             }
-            datagram = outgoing.recv() => match datagram {
-                Some((data, dst)) => {
-                    if socket.send_to(data, SocketAddr::V4(dst)).await.is_err() {
-                        return EpochEnd::DatapathGone;
-                    }
+            _ = &mut receive.0 => return EpochEnd::Gone,
+            () = stop.requested() => {
+                let _ = stop_map_tx.send(());
+                let outcome = tokio::time::timeout(RELEASE_BUDGET, &mut mapping.0)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(PortRelease::TimedOut);
+                stop.answer(outcome);
+                return EpochEnd::Stopped;
+            }
+            sent = &mut send.0 => {
+                let end = sent.unwrap_or(EpochEnd::Gone);
+                if end == EpochEnd::Stopped {
+                    let _ = stop_map_tx.send(());
+                    let _ = tokio::time::timeout(RELEASE_BUDGET, &mut mapping.0).await;
                 }
-                None => return EpochEnd::Stopped,
-            },
-            received = socket.recv_from() => match received {
-                Some((data, SocketAddr::V4(src))) => {
-                    // Lossy, as a socket receive buffer is: a reader that
-                    // falls behind loses datagrams, never stalls the epoch.
-                    let _ = incoming.try_send((data, src));
-                }
-                Some(_) => {}
-                None => return EpochEnd::DatapathGone,
-            },
+                return end;
+            }
             _ = poll.tick() => {
-                max_datagram_tx.send_if_modified(|current| {
+                outputs.max_datagram.send_if_modified(|current| {
                     let next = budget();
                     let changed = *current != next;
                     *current = next;
@@ -342,12 +545,158 @@ async fn serve_epoch(
     }
 }
 
+/// Maps the port and keeps it mapped for the epoch: renews at half the
+/// granted lifetime, follows a renewal that is answered with another port,
+/// clears the address and re-maps when one is refused or fails, and deletes
+/// the mapping when told to stop.
+#[allow(clippy::too_many_arguments)]
+async fn keep_mapped(
+    mut flow: GatewayFlow,
+    forwarder: ProxyForwarder,
+    internal_port: u16,
+    rule: crate::entitlements::RuleSlot,
+    public: watch::Sender<Option<SocketAddrV4>>,
+    outcome: watch::Sender<Option<PortFollowOutcome>>,
+    state: watch::Sender<UdpSocketState>,
+    mut stop: oneshot::Receiver<()>,
+) -> PortRelease {
+    let gateway = forwarder.gateway;
+    let set_mapping = |addr: Option<SocketAddrV4>| {
+        public.send_replace(addr);
+        state.send_replace(addr.map_or(UdpSocketState::Unmapped, UdpSocketState::Mapped));
+    };
+    let mut previous: Option<u16> = None;
+    let mut retry = RETRY_FIRST;
+    loop {
+        if !forwarder.port_forward_supported {
+            outcome.send_replace(Some(PortFollowOutcome::Failed));
+            let _ = (&mut stop).await;
+            return PortRelease::NoMapping;
+        }
+        let public_ip = tokio::select! {
+            ip = external_address(&mut flow, gateway) => ip.ok().filter(|ip| !ip.is_unspecified()),
+            _ = &mut stop => return PortRelease::NoMapping,
+        };
+        let (credential, lease) = rule.provider(forwarder.entitlements.as_ref()).await.unzip();
+        // Each epoch takes whatever this exit grants (no port follow);
+        // renewals inside it ask for the port already granted.
+        let mut granted = match map_once(
+            &mut flow,
+            gateway,
+            internal_port,
+            0,
+            credential.as_ref(),
+            &mut stop,
+        )
+        .await
+        {
+            None => return PortRelease::NoMapping,
+            Some(Ok(port)) => port,
+            Some(Err(e)) => {
+                let err = crate::entitlements::forward_error(
+                    e,
+                    forwarder.entitlements.as_ref(),
+                    lease.as_deref(),
+                );
+                outcome.send_replace(Some(PortFollowOutcome::from_failure(&err)));
+                set_mapping(None);
+                tokio::select! {
+                    () = tokio::time::sleep(retry) => {}
+                    _ = &mut stop => return PortRelease::NoMapping,
+                }
+                retry = (retry * 2).min(RETRY_MAX);
+                continue;
+            }
+        };
+        retry = RETRY_FIRST;
+        let announce = |port: u16, previous: &mut Option<u16>| {
+            outcome.send_replace(Some(if *previous == Some(port) {
+                PortFollowOutcome::Kept { port }
+            } else {
+                PortFollowOutcome::Changed {
+                    previous: *previous,
+                    port,
+                }
+            }));
+            *previous = Some(port);
+            set_mapping(public_ip.map(|ip| SocketAddrV4::new(ip, port)));
+        };
+        announce(granted.0, &mut previous);
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(warren_net::portforward::refresh_after(granted.1)) => {}
+                _ = &mut stop => {
+                    let deleted = tokio::time::timeout(
+                        RELEASE_BUDGET,
+                        delete(&mut flow, gateway, MapProto::Udp, internal_port),
+                    )
+                    .await;
+                    return match deleted {
+                        Ok(Ok(())) => PortRelease::Deleted,
+                        _ => PortRelease::TimedOut,
+                    };
+                }
+            }
+            match map_once(
+                &mut flow,
+                gateway,
+                internal_port,
+                granted.0,
+                credential.as_ref(),
+                &mut stop,
+            )
+            .await
+            {
+                None => return PortRelease::NoMapping,
+                Some(Ok(renewed)) => {
+                    if renewed.0 != granted.0 {
+                        announce(renewed.0, &mut previous);
+                    }
+                    granted = renewed;
+                }
+                Some(Err(e)) => {
+                    let err = crate::entitlements::forward_error(
+                        e,
+                        forwarder.entitlements.as_ref(),
+                        lease.as_deref(),
+                    );
+                    outcome.send_replace(Some(PortFollowOutcome::from_failure(&err)));
+                    set_mapping(None);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// One map (or renewal) of the UDP leg; `None` when told to stop meanwhile.
+/// Returns the granted external port and lifetime.
+async fn map_once(
+    flow: &mut GatewayFlow,
+    gateway: Ipv4Addr,
+    internal_port: u16,
+    suggested: u16,
+    credential: Option<&CredentialProvider>,
+    stop: &mut oneshot::Receiver<()>,
+) -> Option<Result<(u16, u32), warren_net::PortForwardError>> {
+    tokio::select! {
+        mapped = map_cycle(flow, gateway, &[MapProto::Udp], internal_port, suggested, MAP_LIFETIME_SECS, credential) => {
+            Some(mapped.and_then(|legs| {
+                legs.first()
+                    .map(|m| (m.external_port, m.lifetime_secs))
+                    .ok_or(warren_net::PortForwardError::UnexpectedReply)
+            }))
+        }
+        _ = stop => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::net::Ipv4Addr;
-    use std::sync::{Arc, Mutex};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use warrenguard_natpmp_protocol::{
         Request, Response, ResultCode, parse_request, serialize_response,
@@ -356,6 +705,7 @@ mod tests {
     const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 2);
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
     const PORT: u16 = 41_641;
+    const PEER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 7777);
 
     /// One datagram the client sent past the gateway, as the exit saw it.
     #[derive(Debug, PartialEq, Eq)]
@@ -365,14 +715,31 @@ mod tests {
         payload: Vec<u8>,
     }
 
+    /// How the gateway answers the next Map request.
+    #[derive(Debug, Clone, Copy)]
+    enum Answer {
+        Grant(u16),
+        Refuse(ResultCode),
+    }
+
+    /// A Map request as the gateway received it, with the UDP source it came
+    /// from.
+    #[derive(Debug, Clone, Copy)]
+    struct Seen {
+        src: SocketAddrV4,
+        request: Request,
+    }
+
     /// An exit in one process: it answers NAT-PMP on the gateway like a real
-    /// exit (public IPv4, a UDP grant), hands every other datagram to the
-    /// test, and delivers what the test injects as if its DNAT had forwarded
-    /// it to the client's port.
+    /// exit (public IPv4, a UDP grant or a refusal, the lifetime it chooses),
+    /// hands every other datagram to the test, and delivers what the test
+    /// injects as if its DNAT had forwarded it to the client's port.
     struct FakeExit {
         to_client: mpsc::Sender<Bytes>,
         egress: tokio::sync::Mutex<mpsc::Receiver<Egress>>,
-        maps: Arc<Mutex<Vec<Request>>>,
+        maps: Arc<Mutex<Vec<Seen>>>,
+        stalled: Arc<AtomicBool>,
+        connector: warren_net::TunnelConnector,
     }
 
     struct ExitSink {
@@ -419,27 +786,34 @@ mod tests {
     }
 
     impl FakeExit {
-        /// An exit whose gateway answers Map with `answer` (a grant of
-        /// `granted_port`, or a refusal), and a forwarder over it whose tunnel
-        /// carries `budget` bytes per inner packet.
+        /// An exit answering Map requests from `answers` in turn (the last one
+        /// repeats), granting `lifetime` seconds, and a forwarder over it whose
+        /// tunnel carries `budget` bytes per inner packet.
         fn spawn(
             public_ip: Ipv4Addr,
-            granted_port: u16,
-            answer: ResultCode,
+            answers: &[Answer],
+            lifetime: u32,
             budget: usize,
         ) -> (Arc<Self>, ProxyForwarder) {
             let (to_exit, mut at_exit) = mpsc::channel::<Bytes>(512);
             let (to_client, from_exit) = mpsc::channel::<Bytes>(512);
             let (egress_tx, egress) = mpsc::channel(512);
             let maps = Arc::new(Mutex::new(Vec::new()));
-            let exit = Arc::new(Self {
-                to_client: to_client.clone(),
-                egress: tokio::sync::Mutex::new(egress),
-                maps: Arc::clone(&maps),
-            });
-            let gateway = SocketAddrV4::new(GATEWAY, 5351);
+            let answers = Arc::new(Mutex::new(answers.iter().copied().collect::<VecDeque<_>>()));
+            let stalled = Arc::new(AtomicBool::new(false));
+            let gateway = SocketAddrV4::new(GATEWAY, NATPMP_PORT);
+            let task_maps = Arc::clone(&maps);
+            let task_answers = Arc::clone(&answers);
+            let task_stalled = Arc::clone(&stalled);
+            let task_to_client = to_client.clone();
             tokio::spawn(async move {
-                while let Some(packet) = at_exit.recv().await {
+                loop {
+                    while task_stalled.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let Some(packet) = at_exit.recv().await else {
+                        return;
+                    };
                     let Some((src, dst, payload)) = parse_udp(&packet) else {
                         continue;
                     };
@@ -462,14 +836,27 @@ mod tests {
                             lifetime_secs,
                             ..
                         } => {
-                            maps.lock().unwrap().push(request);
+                            task_maps.lock().unwrap().push(Seen { src, request });
+                            let answer = {
+                                let mut answers = task_answers.lock().unwrap();
+                                if answers.len() > 1 {
+                                    answers.pop_front().unwrap()
+                                } else {
+                                    *answers.front().unwrap()
+                                }
+                            };
+                            let (result_code, external_port) = match answer {
+                                _ if lifetime_secs == 0 => (ResultCode::Success, 0),
+                                Answer::Grant(port) => (ResultCode::Success, port),
+                                Answer::Refuse(code) => (code, 0),
+                            };
                             Response::Map {
                                 proto,
-                                result_code: answer,
+                                result_code,
                                 epoch_secs: 1,
                                 internal_port,
-                                external_port: granted_port,
-                                lifetime_secs,
+                                external_port,
+                                lifetime_secs: if lifetime_secs == 0 { 0 } else { lifetime },
                                 rate_limit: None,
                             }
                         }
@@ -480,7 +867,7 @@ mod tests {
                         &serialize_response(&response),
                     )
                     .unwrap();
-                    let _ = to_client.send(Bytes::from(reply)).await;
+                    let _ = task_to_client.send(Bytes::from(reply)).await;
                 }
             });
             let sink = ExitSink {
@@ -491,12 +878,23 @@ mod tests {
             let config = warren_net::NetstackConfig::new(CLIENT, 16, GATEWAY, budget);
             let (connector, _alive) = warren_net::spawn_over_sink(Arc::new(sink), config);
             let forwarder = ProxyForwarder {
-                connector,
+                connector: connector.clone(),
                 gateway: GATEWAY,
                 port_forward_supported: true,
                 entitlements: None,
             };
+            let exit = Arc::new(Self {
+                to_client,
+                egress: tokio::sync::Mutex::new(egress),
+                maps,
+                stalled,
+                connector,
+            });
             (exit, forwarder)
+        }
+
+        fn granting(public_ip: Ipv4Addr, port: u16) -> (Arc<Self>, ProxyForwarder) {
+            Self::spawn(public_ip, &[Answer::Grant(port)], 7200, 1280)
         }
 
         /// Delivers `payload` from `from` to the client's forwarded port.
@@ -517,14 +915,24 @@ mod tests {
                 .expect("exit alive")
         }
 
-        fn maps_where(&self, keep: impl Fn(&Request) -> bool) -> usize {
-            self.maps.lock().unwrap().iter().filter(|r| keep(r)).count()
+        fn seen(&self) -> Vec<Seen> {
+            self.maps.lock().unwrap().clone()
         }
-    }
 
-    fn udp_map_of_port(request: &Request) -> bool {
-        matches!(request, Request::Map { proto, internal_port, lifetime_secs, .. }
-            if *proto == warren_net::MapProto::Udp && *internal_port == PORT && *lifetime_secs > 0)
+        fn deletes(&self) -> usize {
+            self.seen()
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.request,
+                        Request::Map {
+                            lifetime_secs: 0,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        }
     }
 
     async fn wait_public(
@@ -532,7 +940,7 @@ mod tests {
         want: Option<SocketAddrV4>,
     ) -> Option<SocketAddrV4> {
         let mut rx = socket.watch_public_addr();
-        let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|a| *a == want)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(8), rx.wait_for(|a| *a == want)).await;
         socket.public_addr()
     }
 
@@ -543,37 +951,32 @@ mod tests {
             .expect("socket alive")
     }
 
-    const PEER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 7777);
+    fn mapped(ip: Ipv4Addr, port: u16) -> Option<SocketAddrV4> {
+        Some(SocketAddrV4::new(ip, port))
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_socket_publishes_its_public_address_and_serves_both_directions() {
         let public = Ipv4Addr::new(198, 51, 100, 7);
-        let (exit, forwarder) = FakeExit::spawn(public, 50_123, ResultCode::Success, 1280);
+        let (exit, forwarder) = FakeExit::granting(public, 50_123);
         let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
-        let mut socket =
-            SupervisedUdpSocket::spawn(forwarder_rx, PORT, PortFollowConfig::default());
+        let mut socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
 
-        let announced = wait_public(&socket, Some(SocketAddrV4::new(public, 50_123))).await;
-        assert_eq!(announced, Some(SocketAddrV4::new(public, 50_123)));
-        assert_eq!(socket.internal_port(), PORT);
-        // At least one: a loaded host can outlast the 250 ms first
-        // retransmission timeout, and the gateway then sees the request twice.
-        assert!(
-            exit.maps_where(udp_map_of_port) >= 1,
-            "a UDP map for the socket's port reached the gateway"
+        assert_eq!(
+            wait_public(&socket, mapped(public, 50_123)).await,
+            mapped(public, 50_123)
         );
         assert_eq!(
-            exit.maps_where(|_| true),
-            exit.maps_where(udp_map_of_port),
-            "every map was for the socket's port"
+            *socket.watch_state().borrow(),
+            UdpSocketState::Mapped(SocketAddrV4::new(public, 50_123))
         );
+        assert_eq!(socket.internal_port(), PORT);
 
         exit.inject(PEER, b"hello").await;
         assert_eq!(
             recv(&mut socket).await,
             (Bytes::from_static(b"hello"), PEER)
         );
-
         socket
             .sender()
             .send((Bytes::from_static(b"back"), PEER))
@@ -591,15 +994,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_new_exit_moves_the_public_address_and_the_socket_with_it() {
+    async fn every_nat_pmp_request_leaves_from_the_bound_port_and_no_reply_reaches_the_app() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (exit, forwarder) = FakeExit::spawn(public, &[Answer::Grant(50_123)], 2, 1280);
+        let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let mut socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+        // A renewal falls due after half the 2 s lifetime.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        exit.inject(PEER, b"only this").await;
+        let first = recv(&mut socket).await;
+        let release = socket.release_and_shutdown().await;
+
+        assert_eq!(first, (Bytes::from_static(b"only this"), PEER));
+        assert_eq!(release, PortRelease::Deleted);
+        let seen = exit.seen();
+        assert!(seen.len() >= 3, "map, renewal and delete: {seen:?}");
+        assert!(
+            seen.iter()
+                .all(|s| s.src == SocketAddrV4::new(CLIENT, PORT)),
+            "the consent signal: source port equals the internal port: {seen:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_exit_moves_the_public_address_and_the_port_does_not_follow() {
         let first_ip = Ipv4Addr::new(198, 51, 100, 7);
         let second_ip = Ipv4Addr::new(192, 0, 2, 44);
-        let (_first, first_fwd) = FakeExit::spawn(first_ip, 50_123, ResultCode::Success, 1280);
-        let (second, second_fwd) = FakeExit::spawn(second_ip, 50_123, ResultCode::Success, 1280);
+        let (_first, first_fwd) = FakeExit::granting(first_ip, 50_123);
+        let (second, second_fwd) = FakeExit::granting(second_ip, 61_000);
         let (forwarder_tx, forwarder_rx) = watch::channel(Some(first_fwd));
-        let mut socket =
-            SupervisedUdpSocket::spawn(forwarder_rx, PORT, PortFollowConfig::default());
-        wait_public(&socket, Some(SocketAddrV4::new(first_ip, 50_123))).await;
+        let mut socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(first_ip, 50_123)).await;
 
         forwarder_tx.send_replace(None);
         assert_eq!(
@@ -609,8 +1036,20 @@ mod tests {
         );
         forwarder_tx.send_replace(Some(second_fwd));
 
-        let moved = wait_public(&socket, Some(SocketAddrV4::new(second_ip, 50_123))).await;
-        assert_eq!(moved, Some(SocketAddrV4::new(second_ip, 50_123)));
+        assert_eq!(
+            wait_public(&socket, mapped(second_ip, 61_000)).await,
+            mapped(second_ip, 61_000)
+        );
+        assert!(
+            second.seen().iter().all(|s| matches!(
+                s.request,
+                Request::Map {
+                    suggested_external_port: 0,
+                    ..
+                }
+            )),
+            "the new exit is not asked for the old port"
+        );
         second.inject(PEER, b"after").await;
         assert_eq!(
             recv(&mut socket).await,
@@ -628,12 +1067,12 @@ mod tests {
     async fn a_refused_mapping_announces_nothing_but_still_sends() {
         let (exit, forwarder) = FakeExit::spawn(
             Ipv4Addr::new(198, 51, 100, 7),
-            50_123,
-            ResultCode::NotAuthorized,
+            &[Answer::Refuse(ResultCode::NotAuthorized)],
+            7200,
             1280,
         );
         let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
-        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT, PortFollowConfig::default());
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
         let mut outcome = socket.watch_outcome();
         let _ =
             tokio::time::timeout(Duration::from_secs(5), outcome.wait_for(Option::is_some)).await;
@@ -643,6 +1082,7 @@ mod tests {
             Some(PortFollowOutcome::NotAuthorized { .. })
         ));
         assert_eq!(socket.public_addr(), None);
+        assert_eq!(*socket.watch_state().borrow(), UdpSocketState::Unmapped);
         socket
             .sender()
             .send((Bytes::from_static(b"out"), PEER))
@@ -652,15 +1092,125 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_renewal_answered_with_another_port_moves_the_published_address() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (_exit, forwarder) = FakeExit::spawn(
+            public,
+            &[Answer::Grant(50_123), Answer::Grant(50_999)],
+            2,
+            1280,
+        );
+        let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+
+        let moved = wait_public(&socket, mapped(public, 50_999)).await;
+
+        assert_eq!(moved, mapped(public, 50_999));
+        assert_eq!(
+            *socket.watch_outcome().borrow(),
+            Some(PortFollowOutcome::Changed {
+                previous: Some(50_123),
+                port: 50_999,
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_renewal_clears_the_address_and_the_socket_maps_again() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (_exit, forwarder) = FakeExit::spawn(
+            public,
+            &[
+                Answer::Grant(50_123),
+                Answer::Refuse(ResultCode::NotAuthorized),
+                Answer::Grant(50_777),
+            ],
+            2,
+            1280,
+        );
+        let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+        let mut outcome = socket.watch_outcome();
+
+        let lost = tokio::time::timeout(
+            Duration::from_secs(5),
+            outcome.wait_for(|o| matches!(o, Some(PortFollowOutcome::NotAuthorized { .. }))),
+        )
+        .await
+        .is_ok();
+        assert!(lost, "the refusal reaches the outcome");
+        assert_eq!(
+            wait_public(&socket, mapped(public, 50_777)).await,
+            mapped(public, 50_777)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_tunnel_queue_holds_back_sends_but_not_receive_or_the_epoch() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (exit, forwarder) = FakeExit::granting(public, 50_123);
+        let (forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let mut socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+
+        exit.stalled.store(true, Ordering::SeqCst);
+        let sender = socket.sender();
+        for _ in 0..2048 {
+            let _ = sender.try_send((Bytes::from(vec![0u8; 1000]), PEER));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        exit.inject(PEER, b"still heard").await;
+        assert_eq!(
+            recv(&mut socket).await.0,
+            Bytes::from_static(b"still heard")
+        );
+
+        forwarder_tx.send_replace(None);
+        let mut state = socket.watch_state();
+        let down = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.wait_for(|s| *s == UdpSocketState::Down),
+        )
+        .await
+        .is_ok();
+        assert!(down, "the epoch change is seen while sends are held back");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_port_the_netstack_refuses_is_surfaced_and_nothing_is_published() {
+        let (exit, forwarder) = FakeExit::granting(Ipv4Addr::new(198, 51, 100, 7), 50_123);
+        let _squatter = exit.connector.bind_udp(PORT).await.expect("squat the port");
+        let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        let mut state = socket.watch_state();
+
+        let surfaced = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.wait_for(|s| *s == UdpSocketState::PortInUse),
+        )
+        .await
+        .is_ok();
+
+        assert!(surfaced);
+        assert_eq!(socket.public_addr(), None);
+        assert!(
+            exit.seen().is_empty(),
+            "nothing mapped for a port it cannot hold"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_datagram_budget_is_the_tunnel_budget_less_the_headers() {
         let (_exit, forwarder) = FakeExit::spawn(
             Ipv4Addr::new(198, 51, 100, 7),
-            50_123,
-            ResultCode::Success,
+            &[Answer::Grant(50_123)],
+            7200,
             1180,
         );
         let (forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
-        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT, PortFollowConfig::default());
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
         let mut budget = socket.watch_max_datagram();
         let _ =
             tokio::time::timeout(Duration::from_secs(5), budget.wait_for(Option::is_some)).await;
@@ -677,32 +1227,61 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn release_deletes_the_mapping_at_the_exit() {
+    async fn dropping_the_socket_deletes_the_mapping_and_stops_renewing() {
         let public = Ipv4Addr::new(198, 51, 100, 7);
-        let (exit, forwarder) = FakeExit::spawn(public, 50_123, ResultCode::Success, 1280);
+        let (exit, forwarder) = FakeExit::spawn(public, &[Answer::Grant(50_123)], 2, 1280);
         let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
-        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT, PortFollowConfig::default());
-        wait_public(&socket, Some(SocketAddrV4::new(public, 50_123))).await;
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
 
-        let outcome = socket.release_and_shutdown().await;
+        drop(socket);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after_drop = exit.seen().len();
+        tokio::time::sleep(Duration::from_secs(3)).await;
 
-        assert_eq!(outcome, PortRelease::Deleted);
-        let deletes = exit.maps_where(|r| {
-            matches!(
-                r,
-                Request::Map {
-                    lifetime_secs: 0,
-                    ..
-                }
-            )
-        });
-        assert_eq!(deletes, 1, "a delete (lifetime 0) reached the gateway");
+        assert_eq!(exit.deletes(), 1, "the mapping was deleted");
+        assert_eq!(exit.seen().len(), after_drop, "no renewal after the drop");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closer_releases_the_mapping_of_a_socket_handed_on() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (exit, forwarder) = FakeExit::granting(public, 50_123);
+        let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+        let closer = socket.closer();
+        let _held_elsewhere = socket;
+
+        closer.close();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(exit.deletes(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn poll_recv_from_yields_what_the_exit_delivers() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (exit, forwarder) = FakeExit::granting(public, 50_123);
+        let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let mut socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+
+        exit.inject(PEER, b"polled").await;
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| socket.poll_recv_from(cx)),
+        )
+        .await
+        .expect("in time");
+
+        assert_eq!(got, Some((Bytes::from_static(b"polled"), PEER)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_supervised_proxy_handle_hands_out_a_forwarded_socket_on_its_epochs() {
         let public = Ipv4Addr::new(198, 51, 100, 7);
-        let (exit, forwarder) = FakeExit::spawn(public, 50_123, ResultCode::Success, 1280);
+        let (exit, forwarder) = FakeExit::granting(public, 50_123);
         let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
         let handle = crate::SupervisedProxyHandle {
             local_addr: "127.0.0.1:1".parse().unwrap(),
@@ -722,33 +1301,13 @@ mod tests {
         let mut socket = handle.forwarded_udp_socket(PORT);
 
         assert_eq!(
-            wait_public(&socket, Some(SocketAddrV4::new(public, 50_123))).await,
-            Some(SocketAddrV4::new(public, 50_123))
+            wait_public(&socket, mapped(public, 50_123)).await,
+            mapped(public, 50_123)
         );
         exit.inject(PEER, b"through the handle").await;
         assert_eq!(
             recv(&mut socket).await.0,
             Bytes::from_static(b"through the handle")
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn poll_recv_from_yields_what_the_exit_delivers() {
-        let public = Ipv4Addr::new(198, 51, 100, 7);
-        let (exit, forwarder) = FakeExit::spawn(public, 50_123, ResultCode::Success, 1280);
-        let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
-        let mut socket =
-            SupervisedUdpSocket::spawn(forwarder_rx, PORT, PortFollowConfig::default());
-        wait_public(&socket, Some(SocketAddrV4::new(public, 50_123))).await;
-
-        exit.inject(PEER, b"polled").await;
-        let got = tokio::time::timeout(
-            Duration::from_secs(5),
-            std::future::poll_fn(|cx| socket.poll_recv_from(cx)),
-        )
-        .await
-        .expect("in time");
-
-        assert_eq!(got, Some((Bytes::from_static(b"polled"), PEER)));
     }
 }
