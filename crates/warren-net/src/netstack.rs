@@ -415,6 +415,49 @@ impl NetstackUdpSocket {
     pub async fn recv_from(&mut self) -> Option<(Bytes, SocketAddr)> {
         self.incoming.recv().await
     }
+
+    /// A detached send half, so one task can wait on a full send queue while
+    /// another keeps receiving. The socket's port stays bound until the socket
+    /// and every sender are dropped.
+    #[must_use]
+    pub fn sender(&self) -> NetstackUdpSender {
+        NetstackUdpSender {
+            outgoing: self.outgoing.clone(),
+            wake: Arc::clone(&self.wake),
+        }
+    }
+}
+
+/// The send half of a [`NetstackUdpSocket`] (see [`NetstackUdpSocket::sender`]).
+#[derive(Clone)]
+pub struct NetstackUdpSender {
+    outgoing: mpsc::Sender<(Bytes, SocketAddr)>,
+    wake: Arc<Notify>,
+}
+
+impl NetstackUdpSender {
+    /// Queues `data` for delivery to `dst` from the socket's port, waiting
+    /// while the queue toward the tunnel is full.
+    ///
+    /// # Errors
+    ///
+    /// [`NetError::EngineStopped`] if the netstack engine has stopped.
+    pub async fn send_to(&self, data: Bytes, dst: SocketAddr) -> Result<(), NetError> {
+        self.outgoing
+            .send((data, dst))
+            .await
+            .map_err(|_| NetError::EngineStopped)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for NetstackUdpSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetstackUdpSender")
+            .field("open", &!self.outgoing.is_closed())
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for NetstackUdpSocket {
@@ -1883,6 +1926,34 @@ mod tests {
         }
 
         assert_eq!(received, burst);
+    }
+
+    #[tokio::test]
+    async fn a_detached_sender_sends_from_the_bound_port_while_the_socket_receives() {
+        let (connector, inbound, mut outbound) = channel_engine();
+        let mut socket = connector.bind_udp(40_005).await.expect("bind");
+        let sender = socket.sender();
+        let peer: SocketAddr = "203.0.113.7:5555".parse().unwrap();
+        let bound: SocketAddr = "10.66.0.2:40005".parse().unwrap();
+        let receiving = tokio::spawn(async move { socket.recv_from().await });
+
+        sender
+            .send_to(Bytes::from_static(b"out"), peer)
+            .await
+            .unwrap();
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(2), outbound.recv())
+            .await
+            .expect("outbound in time")
+            .expect("engine alive");
+        let packet = crate::raw_udp::build_udp_packet(peer, bound, b"in").unwrap();
+        inbound.send(Bytes::from(packet)).await.unwrap();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), receiving)
+            .await
+            .expect("inbound in time")
+            .unwrap();
+
+        assert_eq!(udp_of(&sent), (bound, peer, b"out".to_vec()));
+        assert_eq!(received, Some((Bytes::from_static(b"in"), peer)));
     }
 
     #[tokio::test]

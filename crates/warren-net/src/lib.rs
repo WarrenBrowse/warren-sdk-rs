@@ -64,8 +64,8 @@ pub use killswitch::{KillSwitch, KillSwitchLevel, ProxyOnlyKillSwitch};
 pub use mode::ProxyConfig;
 #[cfg(feature = "proxy")]
 pub use netstack::{
-    Ipv6Addressing, NetstackConfig, NetstackListener, NetstackStream, NetstackUdpSocket,
-    TunnelConnector, spawn_engine, spawn_over_sink,
+    Ipv6Addressing, NetstackConfig, NetstackListener, NetstackStream, NetstackUdpSender,
+    NetstackUdpSocket, TunnelConnector, spawn_engine, spawn_over_sink,
 };
 #[cfg(feature = "proxy")]
 pub use portforward::{
