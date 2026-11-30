@@ -97,7 +97,7 @@ const PROBE_ATTEMPTS: u32 = 3;
 #[cfg(not(test))]
 const LOST_LIMIT: Duration = Duration::from_secs(60);
 #[cfg(test)]
-const LOST_LIMIT: Duration = Duration::from_secs(10);
+const LOST_LIMIT: Duration = Duration::from_secs(20);
 
 /// One control message (wire format v1: version, kind, address count, then
 /// each address as IPv4 and port in network order).

@@ -5461,6 +5461,7 @@ dependencies = [
  "url",
  "warren-headless",
  "warren-sdk",
+ "warrenguard-natpmp-protocol",
 ]
 
 [[package]]

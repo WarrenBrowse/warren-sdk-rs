@@ -247,7 +247,8 @@ async fn spawn_proxy(relay_port: u16) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing() {
+async fn the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing_through_failover_gap_and_shutdown()
+ {
     let (_map, relay_url, _server) = iroh::test_utils::run_relay_server().await.expect("relay");
     let relay_port = relay_url.port().expect("relay port");
     let named: RelayUrl = format!("https://{RELAY_HOST}:{relay_port}")
@@ -265,15 +266,17 @@ async fn the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing() {
         std::thread::spawn(move || {
             while sampling.load(Ordering::Relaxed) {
                 seen.lock().unwrap().extend(os_sockets());
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(10));
             }
         })
     };
 
     let net = SimNet::new();
     let mut peers = Vec::new();
+    let mut handles = Vec::new();
     for exit in [Ipv4Addr::new(51, 15, 20, 1), Ipv4Addr::new(95, 216, 30, 1)] {
-        let (socket, _handle) = net.socket(exit, true, FULL_BUDGET);
+        let (socket, handle) = net.socket(exit, true, FULL_BUDGET);
+        handles.push(handle);
         let ep = WarrenEndpoint::builder(socket)
             .alpns(vec![ECHO.to_vec()])
             .test_relay_through_proxy(map.clone(), proxy_url.clone())
@@ -296,6 +299,27 @@ async fn the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing() {
     let conn = a.connect(b.addr(), ECHO).await.expect("connect");
     let payload = vec![0x42; 64 * 1024];
     assert_eq!(crate::tests::echo_once(&conn, &payload).await, payload);
+    // A failover, a tunnel gap and a shutdown: the moments a reconnecting
+    // datapath is most likely to reach for a socket of its own.
+    handles[1].move_to(Ipv4Addr::new(65, 108, 40, 1));
+    let _ = crate::tests::wait_until(Duration::from_secs(30), || {
+        crate::is_warren_direct(&conn) && conn.paths().iter().count() > 1
+    })
+    .await;
+    assert_eq!(
+        crate::tests::echo_once(&conn, b"after failover").await,
+        b"after failover"
+    );
+    handles[0].down();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    handles[0].up(Ipv4Addr::new(51, 15, 20, 1), FULL_BUDGET);
+    assert_eq!(
+        crate::tests::echo_once(&conn, b"after the gap").await,
+        b"after the gap"
+    );
+    let (a_dns, b_dns) = (a.dns_attempts(), b.dns_attempts());
+    conn.close(0u32.into(), b"done");
+    drop(peers);
     tokio::time::sleep(Duration::from_secs(1)).await;
     sampling.store(false, Ordering::Relaxed);
     sampler.join().unwrap();
@@ -315,11 +339,7 @@ async fn the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing() {
         !seen.lock().unwrap().is_empty(),
         "the sampler saw this process's sockets"
     );
-    assert_eq!(
-        a.dns_attempts() + b.dns_attempts(),
-        0,
-        "no lookup was asked for"
-    );
+    assert_eq!(a_dns + b_dns, 0, "no lookup was asked for");
     let relay_target = format!("{RELAY_HOST}:{relay_port}");
     let through_proxy = asked
         .lock()

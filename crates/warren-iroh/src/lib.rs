@@ -61,8 +61,12 @@ mod transport;
 
 #[cfg(test)]
 mod attack_tests;
+#[cfg(test)]
+mod exits;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod leak_tests;
+#[cfg(test)]
+mod real_stack_tests;
 #[cfg(test)]
 mod robustness_tests;
 #[cfg(test)]
