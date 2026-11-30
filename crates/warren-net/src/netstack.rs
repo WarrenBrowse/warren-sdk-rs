@@ -193,8 +193,10 @@ struct Listener {
     accept_tx: mpsc::Sender<NetstackStream>,
 }
 
-/// Open a UDP flow, replying with a [`NetstackUdpSocket`] handle.
+/// Open a UDP flow, replying with a [`NetstackUdpSocket`] handle. `port` is
+/// `None` for an ephemeral port, or the tunnel-side port to bind.
 struct UdpOpenCommand {
+    port: Option<u16>,
     reply: oneshot::Sender<Result<NetstackUdpSocket, NetError>>,
 }
 
@@ -401,6 +403,14 @@ impl NetstackUdpSocket {
     }
 }
 
+impl std::fmt::Debug for NetstackUdpSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetstackUdpSocket")
+            .field("open", &!self.outgoing.is_closed())
+            .finish()
+    }
+}
+
 impl Drop for NetstackUdpSocket {
     fn drop(&mut self) {
         // Wake the engine so it reaps this flow's smoltcp socket and ephemeral
@@ -416,9 +426,25 @@ pub struct TunnelConnector {
     wake: Arc<Notify>,
     /// Whether the engine was assigned a v6 address, so v6 targets are routable.
     has_ipv6: bool,
+    /// The sink's transmit budget as last seen by the datapath tasks (see
+    /// [`spawn_over_sink`]), or the configured MTU for a fixed engine.
+    inner_mtu: Arc<AtomicUsize>,
 }
 
 impl TunnelConnector {
+    /// The largest inner IP packet the tunnel carries right now: the sink's
+    /// live transmit budget ([`crate::PacketSink::max_payload`]) for a
+    /// connector from [`spawn_over_sink`], refreshed on every packet that
+    /// crosses it, or the configured MTU for one from [`spawn_engine`].
+    ///
+    /// Unclamped, unlike the netstack's own device MTU: a consumer deciding
+    /// whether a protocol fits (QUIC needs 1200 bytes of UDP payload) must see
+    /// the real budget, not the floor the netstack applies to its own TCP.
+    #[must_use]
+    pub fn inner_mtu(&self) -> usize {
+        self.inner_mtu.load(Ordering::Relaxed)
+    }
+
     /// Resolves `host` to an address of `rtype` by sending a DNS query over the
     /// tunnel to the configured resolver (the gateway forwarder by default,
     /// never the host resolver, so the lookup cannot leak outside the VPN).
@@ -446,7 +472,34 @@ impl TunnelConnector {
     pub async fn open_udp(&self) -> Result<NetstackUdpSocket, NetError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
-            .send(Command::OpenUdp(UdpOpenCommand { reply: reply_tx }))
+            .send(Command::OpenUdp(UdpOpenCommand {
+                port: None,
+                reply: reply_tx,
+            }))
+            .map_err(|_| NetError::EngineStopped)?;
+        self.wake.notify_one();
+        reply_rx.await.map_err(|_| NetError::EngineStopped)?
+    }
+
+    /// Binds a UDP socket to tunnel-side `port`: datagrams the exit delivers to
+    /// that port (for example through a NAT-PMP UDP mapping, see
+    /// [`crate::portforward`]) arrive on it, and what it sends leaves from it,
+    /// so one socket serves both the forwarded inbound and the outbound side.
+    ///
+    /// The port stays reserved until the socket is dropped, so an ephemeral
+    /// flow can never be handed the same port.
+    ///
+    /// # Errors
+    ///
+    /// [`NetError::PortInUse`] if `port` is already bound on this netstack,
+    /// [`NetError::EngineStopped`] if the engine has stopped.
+    pub async fn bind_udp(&self, port: u16) -> Result<NetstackUdpSocket, NetError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.commands
+            .send(Command::OpenUdp(UdpOpenCommand {
+                port: Some(port),
+                reply: reply_tx,
+            }))
             .map_err(|_| NetError::EngineStopped)?;
         self.wake.notify_one();
         reply_rx.await.map_err(|_| NetError::EngineStopped)?
@@ -677,6 +730,9 @@ fn spawn_engine_inner(
 ) -> TunnelConnector {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let wake = Arc::new(Notify::new());
+    let inner_mtu = live_mtu
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicUsize::new(config.mtu)));
 
     let engine = Engine {
         device: TunnelDevice {
@@ -718,6 +774,7 @@ fn spawn_engine_inner(
         commands: cmd_tx,
         wake,
         has_ipv6: config.ipv6.is_some(),
+        inner_mtu,
     }
 }
 
@@ -1239,10 +1296,18 @@ impl Engine {
             vec![0u8; UDP_FLOW_BUFFER],
         );
         let handle = sockets.add(udp::Socket::new(rx, tx));
-        let Some(local_port) = self.alloc_port() else {
-            sockets.remove(handle);
-            let _ = cmd.reply.send(Err(NetError::ConnectFailed));
-            return;
+        let local_port = match cmd.port {
+            None => self.alloc_port().ok_or(NetError::ConnectFailed),
+            Some(port) if self.used_ports.insert(port) => Ok(port),
+            Some(_) => Err(NetError::PortInUse),
+        };
+        let local_port = match local_port {
+            Ok(port) => port,
+            Err(e) => {
+                sockets.remove(handle);
+                let _ = cmd.reply.send(Err(e));
+                return;
+            }
         };
         let sock = sockets.get_mut::<udp::Socket<'_>>(handle);
         if sock.bind(local_port).is_err() {
@@ -1643,6 +1708,151 @@ mod tests {
         let sock = sockets.get::<tcp::Socket<'_>>(conn.handle);
         assert_eq!(sock.recv_capacity(), 4096);
         assert_eq!(sock.send_capacity(), 4096);
+    }
+
+    /// A connector over bare channels at `10.66.0.2/16`: what the test pushes
+    /// into the returned sender reaches the engine as a tunnel packet, and what
+    /// the engine emits comes out of the returned receiver.
+    fn channel_engine() -> (TunnelConnector, mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>) {
+        let (out_tx, out_rx) = mpsc::channel(64);
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let config = NetstackConfig::new(
+            "10.66.0.2".parse().unwrap(),
+            16,
+            "10.66.0.1".parse().unwrap(),
+            1280,
+        );
+        (spawn_engine(config, in_rx, out_tx), in_tx, out_rx)
+    }
+
+    /// The UDP source and destination of an IPv4 packet the engine emitted,
+    /// with its payload.
+    fn udp_of(packet: &[u8]) -> (SocketAddr, SocketAddr, Vec<u8>) {
+        let ip = smoltcp::wire::Ipv4Packet::new_checked(packet).expect("valid ipv4");
+        let udp = smoltcp::wire::UdpPacket::new_checked(ip.payload()).expect("valid udp");
+        (
+            SocketAddr::from((ip.src_addr(), udp.src_port())),
+            SocketAddr::from((ip.dst_addr(), udp.dst_port())),
+            udp.payload().to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn bind_udp_receives_on_its_port_and_answers_from_it() {
+        let (connector, inbound, mut outbound) = channel_engine();
+        let mut socket = connector.bind_udp(40_000).await.expect("bind");
+        let peer: SocketAddr = "203.0.113.7:5555".parse().unwrap();
+        let bound: SocketAddr = "10.66.0.2:40000".parse().unwrap();
+
+        let packet = crate::raw_udp::build_udp_packet(peer, bound, b"ping").unwrap();
+        inbound.send(Bytes::from(packet)).await.unwrap();
+        let (data, src) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from())
+                .await
+                .expect("inbound datagram in time")
+                .expect("engine alive");
+        assert_eq!(&data[..], b"ping");
+        assert_eq!(src, peer);
+
+        socket
+            .send_to(Bytes::from_static(b"pong"), peer)
+            .await
+            .unwrap();
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(2), outbound.recv())
+            .await
+            .expect("outbound datagram in time")
+            .expect("engine alive");
+        assert_eq!(udp_of(&sent), (bound, peer, b"pong".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn bind_udp_refuses_a_port_already_bound() {
+        let (connector, _inbound, _outbound) = channel_engine();
+        let _first = connector.bind_udp(40_001).await.expect("first bind");
+
+        let second = connector.bind_udp(40_001).await;
+
+        assert!(matches!(second, Err(NetError::PortInUse)), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_bound_socket_frees_its_port() {
+        let (connector, _inbound, _outbound) = channel_engine();
+        drop(connector.bind_udp(40_002).await.expect("first bind"));
+
+        let again = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match connector.bind_udp(40_002).await {
+                    Err(NetError::PortInUse) => tokio::task::yield_now().await,
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .expect("the port is freed in time");
+
+        assert!(again.is_ok());
+    }
+
+    /// A sink whose transmit budget the test moves, swallowing every packet.
+    struct BudgetSink(Arc<AtomicUsize>);
+
+    impl crate::PacketSink for BudgetSink {
+        async fn send_packet(&self, _packet: &[u8]) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn recv_packet(&self) -> Result<Bytes, NetError> {
+            std::future::pending().await
+        }
+
+        fn max_payload(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_fixed_engine_reports_its_configured_inner_mtu() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let (connector, _inbound, _outbound) = channel_engine();
+
+        assert_eq!(connector.inner_mtu(), 1280);
+    }
+
+    #[tokio::test]
+    async fn the_inner_mtu_follows_the_sink_budget() {
+        let budget = Arc::new(AtomicUsize::new(1280));
+        let config = NetstackConfig::new(
+            "10.66.0.2".parse().unwrap(),
+            16,
+            "10.66.0.1".parse().unwrap(),
+            1280,
+        );
+        let (connector, _alive) =
+            spawn_over_sink(Arc::new(BudgetSink(Arc::clone(&budget))), config);
+        let socket = connector.open_udp().await.unwrap();
+
+        budget.store(1100, Ordering::Relaxed);
+        socket
+            .send_to(Bytes::from_static(b"x"), "203.0.113.7:9".parse().unwrap())
+            .await
+            .unwrap();
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while connector.inner_mtu() != 1100 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        assert!(
+            seen.is_ok(),
+            "inner mtu stayed at {}",
+            connector.inner_mtu()
+        );
     }
 
     #[test]

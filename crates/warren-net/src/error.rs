@@ -44,6 +44,9 @@ pub enum NetError {
     /// The userspace stack could not initiate the connection.
     #[error("netstack connect failed")]
     ConnectFailed,
+    /// The tunnel-side port asked for is already bound on this netstack.
+    #[error("tunnel-side port already in use")]
+    PortInUse,
     /// The netstack engine task has stopped (tunnel gone).
     #[error("netstack engine stopped")]
     EngineStopped,
