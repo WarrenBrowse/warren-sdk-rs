@@ -556,10 +556,16 @@ mod tests {
         let announced = wait_public(&socket, Some(SocketAddrV4::new(public, 50_123))).await;
         assert_eq!(announced, Some(SocketAddrV4::new(public, 50_123)));
         assert_eq!(socket.internal_port(), PORT);
+        // At least one: a loaded host can outlast the 250 ms first
+        // retransmission timeout, and the gateway then sees the request twice.
+        assert!(
+            exit.maps_where(udp_map_of_port) >= 1,
+            "a UDP map for the socket's port reached the gateway"
+        );
         assert_eq!(
+            exit.maps_where(|_| true),
             exit.maps_where(udp_map_of_port),
-            1,
-            "one UDP map for the port"
+            "every map was for the socket's port"
         );
 
         exit.inject(PEER, b"hello").await;
