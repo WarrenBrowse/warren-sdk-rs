@@ -254,6 +254,25 @@ async fn a_failover_of_the_dialed_peer_survives_on_the_relay_and_regains_the_new
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_warren_path_slower_than_the_relay_still_carries_the_connection() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    // Shorter than the warm-up budget: the first attempts land on the relay.
+    a.handle.silence(Duration::from_millis(1000));
+
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+
+    assert!(
+        wait_until(Duration::from_secs(30), || is_warren_direct(&conn)).await,
+        "selected path stayed {:?}",
+        selected(&conn)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_peer_is_heard_on_a_control_connection_the_keeper_dialed_itself() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
@@ -273,6 +292,13 @@ async fn the_peer_is_heard_on_a_control_connection_the_keeper_dialed_itself() {
     assert!(
         settled(&conn, &echoed).await,
         "the connection settles first"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(10), || a.ep.announcements_received()
+            >= 1)
+        .await,
+        "the keeper's own control connection is up and b was heard on it once"
     );
 
     b.handle.move_to(EXIT_3);

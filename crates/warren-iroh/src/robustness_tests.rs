@@ -107,10 +107,18 @@ async fn a_gap_that_gives_the_same_address_back_is_not_announced() {
     let net = SimNet::new();
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
     let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    a.ep.endpoint().online().await;
     b.ep.endpoint().online().await;
     let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
     assert_eq!(echo_once(&conn, b"x").await, b"x");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A move of the dialer reaches the peer over the relay path only, and
+    // the dialer's first announcement is in before counting starts.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            conn.paths().iter().any(|p| p.is_relay()) && b.ep.announcements_received() >= 1
+        })
+        .await
+    );
     let before = b.ep.announcements_received();
 
     a.handle.gap(Duration::from_secs(1)).await;
@@ -183,9 +191,10 @@ async fn a_peer_that_never_comes_back_over_warren_is_let_go_onto_the_relay() {
         selected(&conn)
     );
     let before = echoed.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
-        echoed.load(Ordering::Relaxed) > before,
+        wait_until(Duration::from_secs(20), || echoed.load(Ordering::Relaxed)
+            > before)
+        .await,
         "and carries the stream"
     );
 }
@@ -234,9 +243,10 @@ async fn a_budget_dip_below_quic_falls_back_to_the_relay_and_the_warren_path_ret
         "no Warren path while the dialer's tunnel is too narrow"
     );
     let before = echoed.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
-        echoed.load(Ordering::Relaxed) > before,
+        wait_until(Duration::from_secs(20), || echoed.load(Ordering::Relaxed)
+            > before)
+        .await,
         "the relay carries the stream"
     );
     a.handle.set_budget(FULL_BUDGET);

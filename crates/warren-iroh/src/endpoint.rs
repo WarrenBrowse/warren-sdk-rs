@@ -34,9 +34,9 @@ const BUDGET_WAIT: Duration = Duration::from_secs(10);
 /// How long [`WarrenEndpoint::connect`] gives the Warren path to answer before
 /// the application's connection races every path.
 const WARM_BUDGET: Duration = Duration::from_millis(1500);
-/// How long a closed introduction is given to leave iroh's view of the peer,
+/// How long a closed connection is given to leave iroh's view of the peer,
 /// so the warm-up's first packets are not routed along the relay it used.
-const INTRODUCTION_SETTLE: Duration = Duration::from_millis(200);
+const SETTLE_BUDGET: Duration = Duration::from_secs(1);
 
 /// Errors from building a Warren endpoint.
 #[derive(Debug, thiserror::Error)]
@@ -546,30 +546,66 @@ impl WarrenEndpoint {
                     own,
                 )
                 .await;
-                tokio::time::sleep(INTRODUCTION_SETTLE).await;
+                self.settled(addr.id).await;
             }
             let target = EndpointAddr::from_parts(
                 addr.id,
                 warren.iter().copied().map(warren_transport_addr),
             );
-            let warm = tokio::time::timeout(
-                WARM_BUDGET.min(DIAL_BUDGET),
-                self.endpoint.connect(target, PATH_ALPN),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok);
-            match warm {
-                Some(warm) if is_warren_direct(&warm) => {
-                    let conn = self.endpoint.connect(addr, alpn).await;
-                    let _ = self.keeper_send(Command::Opened(warm));
-                    return conn;
-                }
-                Some(warm) => warm.close(0u32.into(), b""),
-                None => {}
+            if let Some(warm) = self.warm_up(target).await {
+                // Handed over before the application's connection exists, so
+                // the keeper never dials a second control connection of its
+                // own for this peer.
+                let _ = self.keeper_send(Command::Opened(warm));
+                return self.endpoint.connect(addr, alpn).await;
             }
         }
         self.endpoint.connect(addr, alpn).await
+    }
+
+    /// Dials a control connection to the peer's Warren addresses, again and
+    /// again within the warm-up budget until one lands on the Warren path.
+    /// iroh races every path it knows for a remote without a selected path,
+    /// the relay included, and a connection whose handshake ran over the
+    /// relay never gets a Warren path, nor does any later one while a
+    /// connection to that peer lives: a Warren path slower than the relay
+    /// (a loaded host, a first packet lost) must win a retry, never be given
+    /// up on the first race.
+    async fn warm_up(&self, target: EndpointAddr) -> Option<iroh::endpoint::Connection> {
+        let deadline = tokio::time::Instant::now() + WARM_BUDGET.min(DIAL_BUDGET);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(left, self.endpoint.connect(target.clone(), PATH_ALPN)).await
+            {
+                Ok(Ok(warm)) if is_warren_direct(&warm) => return Some(warm),
+                Ok(Ok(warm)) => {
+                    warm.close(0u32.into(), b"");
+                    self.settled(target.id).await;
+                }
+                Ok(Err(_)) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// Waits until iroh holds no open path to `id`, so the next dial races
+    /// every path afresh instead of following the one just closed.
+    async fn settled(&self, id: EndpointId) {
+        let _ = tokio::time::timeout(SETTLE_BUDGET, async {
+            loop {
+                let busy = self.endpoint.remote_info(id).await.is_some_and(|info| {
+                    info.addrs()
+                        .any(|a| matches!(a.usage(), iroh::endpoint::TransportAddrUsage::Active))
+                });
+                if !busy {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
     }
 
     fn keeper_send(&self, command: Command) -> bool {

@@ -39,6 +39,8 @@ struct Sock {
     inbound: mpsc::Sender<(Bytes, SocketAddrV4)>,
     public_tx: watch::Sender<Option<SocketAddrV4>>,
     max_tx: watch::Sender<Option<usize>>,
+    /// Until when everything this socket sends is lost.
+    silent_until: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -98,6 +100,12 @@ impl Net {
         let (Some(exit_ip), forward) = (sock.exit, sock.forward) else {
             return;
         };
+        if sock
+            .silent_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return;
+        }
         let replies_on_forward = self
             .exits
             .get(&exit_ip)
@@ -199,6 +207,7 @@ impl SimNet {
                     inbound: inbound_tx,
                     public_tx,
                     max_tx,
+                    silent_until: None,
                 },
             );
             net.attach(id, exit, forwarded);
@@ -232,6 +241,15 @@ impl SimHandle {
         let mut net = self.net.lock().unwrap();
         net.detach(self.id);
         net.attach(self.id, exit, true);
+    }
+
+    /// Everything the socket sends for `length` is lost, as on a first path
+    /// that answers late.
+    pub(crate) fn silence(&self, length: std::time::Duration) {
+        let mut net = self.net.lock().unwrap();
+        if let Some(sock) = net.socks.get_mut(&self.id) {
+            sock.silent_until = Some(std::time::Instant::now() + length);
+        }
     }
 
     /// The tunnel goes down: no address, no budget, nothing in or out.

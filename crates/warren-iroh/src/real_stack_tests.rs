@@ -193,11 +193,12 @@ async fn fleet_a_renewal_answered_with_another_port_keeps_the_warren_path() {
     let (map, _relay) = relay().await;
     let net = Internet::default();
     let b_exit = net.exit_with_lifetime(E2, false, false, 4);
-    b_exit.answer(&[Answer::Grant, Answer::Rotate, Answer::Grant]);
     let (_a, b, conn) = pair(&net, &net.exit(E1, false, false), &b_exit, &map).await;
     let first = b.ep.warren_addr();
     let (echoed, talker) = keep_talking(conn.clone());
     assert!(settled(&conn, &echoed).await);
+    // The next renewal, once the pair is up, is answered with another port.
+    b_exit.answer(&[Answer::Rotate, Answer::Grant]);
 
     let rotated = wait_until(Duration::from_secs(10), || b.ep.warren_addr() != first).await;
     assert!(rotated, "the renewal moved the port");
@@ -264,9 +265,10 @@ async fn fleet_a_budget_drop_below_quic_rides_the_relay_until_it_recovers() {
         "no Warren path below the QUIC minimum"
     );
     let before = echoed.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
-        echoed.load(Ordering::Relaxed) > before,
+        wait_until(Duration::from_secs(20), || echoed.load(Ordering::Relaxed)
+            > before)
+        .await,
         "the relay carries the stream"
     );
     a.set_inner_mtu(INNER);
@@ -297,9 +299,10 @@ async fn fleet_a_silent_peer_is_let_go_onto_the_relay() {
     .await;
     assert!(released, "selected: {:?}", selected(&conn));
     let before = echoed.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
-        echoed.load(Ordering::Relaxed) > before,
+        wait_until(Duration::from_secs(20), || echoed.load(Ordering::Relaxed)
+            > before)
+        .await,
         "the relay carries the stream"
     );
 }
