@@ -637,6 +637,14 @@ impl WarrenEndpoint {
     }
 
     #[cfg(test)]
+    pub(crate) fn probes_finished(&self) -> usize {
+        self.keeper
+            .started
+            .probes_done
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn dial_backs_started(&self) -> usize {
         self.keeper
             .started

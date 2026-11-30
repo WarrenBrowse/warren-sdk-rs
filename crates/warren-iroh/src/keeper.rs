@@ -441,6 +441,7 @@ pub(crate) struct Keeper {
 #[derive(Default)]
 pub(crate) struct Started {
     pub(crate) probes: Mutex<Vec<(EndpointId, SocketAddrV4)>>,
+    pub(crate) probes_done: std::sync::atomic::AtomicUsize,
     pub(crate) dial_backs: std::sync::atomic::AtomicUsize,
 }
 
@@ -874,6 +875,7 @@ impl KeeperTask {
                             .dial_backs
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let endpoint = self.endpoint.clone();
+                        let keeper = self.keeper.clone();
                         jobs.spawn(async move {
                             if let Ok(Ok(conn)) = tokio::time::timeout(
                                 DIAL_BUDGET,
@@ -881,8 +883,10 @@ impl KeeperTask {
                             )
                             .await
                             {
+                                let reader = tokio::spawn(read_messages(conn.clone(), keeper));
                                 tokio::time::sleep(Duration::from_millis(200)).await;
                                 conn.close(0u32.into(), b"");
+                                let _ = reader.await;
                             }
                             Done::DialBack(id)
                         });
@@ -890,7 +894,7 @@ impl KeeperTask {
                 },
                 Some(done) = jobs.join_next(), if !jobs.is_empty() => {
                     if let Ok(done) = done {
-                        self.on_done(&mut controls, done);
+                        self.on_done(&mut controls, &mut readers, done);
                     }
                 }
                 Some(_) = readers.join_next(), if !readers.is_empty() => {}
@@ -962,9 +966,21 @@ impl KeeperTask {
         *pending = keep;
     }
 
-    fn on_done(&self, controls: &mut HashMap<EndpointId, Connection>, done: Done) {
+    fn on_done(
+        &self,
+        controls: &mut HashMap<EndpointId, Connection>,
+        readers: &mut JoinSet<()>,
+        done: Done,
+    ) {
         match done {
-            Done::Probe(id, addr, reached) => self.keeper.probe_done(id, addr, reached),
+            Done::Probe(id, addr, reached) => {
+                self.keeper.probe_done(id, addr, reached);
+                #[cfg(test)]
+                self.keeper
+                    .started
+                    .probes_done
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Done::Regain(id) => {
                 if let Some(p) = self.keeper.state().peers.get_mut(&id) {
                     p.regain.busy = false;
@@ -975,6 +991,10 @@ impl KeeperTask {
                     p.control.busy = false;
                 }
                 if let Some(conn) = conn {
+                    // Every control connection is read: the peer sends on
+                    // whichever one it holds, and QUIC acknowledges what no
+                    // reader ever sees.
+                    readers.spawn(read_messages(conn.clone(), self.keeper.clone()));
                     self.adopt(controls, id, conn);
                 }
             }
@@ -1192,8 +1212,9 @@ impl KeeperTask {
                 jobs.spawn(async move { Done::Probe(id, addr, reaches(&kit, id, addr).await) });
             }
             Job::Regain(clients) => {
+                let keeper = self.keeper.clone();
                 jobs.spawn(async move {
-                    regain(&endpoint, id, &clients).await;
+                    regain(&endpoint, &keeper, id, &clients).await;
                     Done::Regain(id)
                 });
             }
@@ -1220,13 +1241,15 @@ enum Job {
 /// remote's selected path, the lost Warren path the selector kept, routed to
 /// the peer's proven address; its arrival makes iroh reopen that path on
 /// `clients`. Held until one of them runs over Warren.
-async fn regain(endpoint: &Endpoint, peer: EndpointId, clients: &[Connection]) {
+async fn regain(endpoint: &Endpoint, keeper: &Keeper, peer: EndpointId, clients: &[Connection]) {
     let target = EndpointAddr::from_parts(peer, std::iter::empty());
     let Ok(Ok(control)) =
         tokio::time::timeout(DIAL_BUDGET, endpoint.connect(target, PATH_ALPN)).await
     else {
         return;
     };
+    // The peer may take this connection as its control one.
+    let reader = tokio::spawn(read_messages(control.clone(), keeper.clone()));
     // Landed on the relay: it opened nothing.
     if is_warren_direct(&control) {
         let _ = tokio::time::timeout(HOLD_BUDGET, async {
@@ -1237,6 +1260,7 @@ async fn regain(endpoint: &Endpoint, peer: EndpointId, clients: &[Connection]) {
         .await;
     }
     control.close(0u32.into(), b"");
+    let _ = reader.await;
 }
 
 /// The first-contact hello, on a control connection of its own over the

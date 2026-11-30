@@ -246,9 +246,38 @@ async fn spawn_proxy(relay_port: u16) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     (addr, asked)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing_through_failover_gap_and_shutdown()
+/// Set in the child process that runs the leak scenario alone.
+const CHILD: &str = "WARREN_IROH_LEAK_CHILD";
+
+/// The sampler sees every socket of the process, so the scenario runs in a
+/// process of its own: any other test's socket would otherwise count as a
+/// leak.
+#[test]
+fn the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing_through_failover_gap_and_shutdown()
  {
+    if std::env::var_os(CHILD).is_some() {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(leak_scenario());
+        return;
+    }
+    let name = "leak_tests::the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing_through_failover_gap_and_shutdown";
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .expect("run the scenario alone");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "the scenario failed alone:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+async fn leak_scenario() {
     let (_map, relay_url, _server) = iroh::test_utils::run_relay_server().await.expect("relay");
     let relay_port = relay_url.port().expect("relay port");
     let named: RelayUrl = format!("https://{RELAY_HOST}:{relay_port}")

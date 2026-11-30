@@ -104,10 +104,23 @@ async fn a_peer_cannot_point_its_name_at_a_host_that_is_not_it() {
     let (a, b, conn) = connected_pair(&map, &net).await;
     let (target, seen) = victim(&net, Ipv4Addr::new(46, 101, 50, 1));
 
+    // The peer's keeper announces its real address first, so the claim below
+    // is the peer's latest word.
+    assert!(
+        crate::tests::wait_until(Duration::from_secs(10), || a.ep.announcements_received()
+            >= 1)
+        .await
+    );
     announce_over_relay(&b, &a, &[target]).await;
-    // A probe tries the claimed address: a bounded handful of QUIC Initials
-    // reach it, never the connection's traffic.
-    tokio::time::sleep(Duration::from_secs(15)).await;
+    // Probes try the claimed address until the peer's probe budget is spent:
+    // a bounded handful of QUIC Initials reach it, never the connection's
+    // traffic. The next token is a minute away.
+    let spent = crate::tests::wait_until(Duration::from_secs(60), || {
+        let started = a.ep.probes_started().len();
+        started >= 3 && a.ep.probes_finished() == started
+    })
+    .await;
+    assert!(spent, "the probe budget is spent");
     let probed = seen.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(10)).await;
 

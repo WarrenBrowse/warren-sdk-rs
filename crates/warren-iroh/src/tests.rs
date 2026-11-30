@@ -254,6 +254,47 @@ async fn a_failover_of_the_dialed_peer_survives_on_the_relay_and_regains_the_new
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_peer_is_heard_on_a_control_connection_the_keeper_dialed_itself() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let open = |builder: crate::WarrenEndpointBuilder| builder.ingress(crate::IngressPolicy::Open);
+    let a = peer_with(&net, EXIT_1, FULL_BUDGET, Some(&map), open).await;
+    let b = peer_with(&net, EXIT_2, FULL_BUDGET, Some(&map), open).await;
+    b.ep.endpoint().online().await;
+    // The raw iroh connect skips the warm-up, so the keeper dials the
+    // control connection itself.
+    let conn =
+        a.ep.endpoint()
+            .connect(b.ep.addr(), ECHO)
+            .await
+            .expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(
+        settled(&conn, &echoed).await,
+        "the connection settles first"
+    );
+
+    b.handle.move_to(EXIT_3);
+    let mut watch = b.ep.watch_warren_addr();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        watch.wait_for(|w| w.is_some_and(|addr| *addr.ip() == EXIT_3)),
+    )
+    .await;
+    let moved = b.ep.warren_addr().expect("b has a new address");
+
+    let heard = wait_until(Duration::from_secs(20), || {
+        a.ep.probes_started().contains(&(b.ep.id(), moved))
+    })
+    .await;
+    assert!(
+        heard,
+        "b's announcement of its new address reached a's keeper"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failover_of_the_dialer_keeps_the_warren_path() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
