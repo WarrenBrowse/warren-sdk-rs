@@ -272,7 +272,7 @@ async fn the_endpoint_opens_no_socket_off_loopback_and_resolves_nothing() {
 
     let net = SimNet::new();
     let mut peers = Vec::new();
-    for exit in [Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::new(192, 0, 2, 1)] {
+    for exit in [Ipv4Addr::new(51, 15, 20, 1), Ipv4Addr::new(95, 216, 30, 1)] {
         let (socket, _handle) = net.socket(exit, true, FULL_BUDGET);
         let ep = WarrenEndpoint::builder(socket)
             .alpns(vec![ECHO.to_vec()])

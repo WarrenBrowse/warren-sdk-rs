@@ -86,7 +86,10 @@ pub(crate) fn choose(candidates: &[Candidate]) -> Option<usize> {
 /// the keeper's next control connection go out over Warren, and iroh then
 /// reopens the path on every connection. Kept only for a peer name this
 /// endpoint can dial (its forwarded address, never the mapping a peer reached
-/// us from) and only while nothing but a relay remains.
+/// us from) and only while nothing but a relay remains. The keeper bounds the
+/// hold: it withdraws the name (and has the peer dial back, which makes iroh
+/// select again) when the peer announces it has no Warren address or stays
+/// unreachable over Warren past a limit.
 pub(crate) fn keep_lost_warren(
     current: Option<&FourTuple>,
     candidates: &[Candidate],

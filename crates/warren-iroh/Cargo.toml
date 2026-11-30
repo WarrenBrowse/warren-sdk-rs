@@ -13,10 +13,15 @@ publish.workspace = true
 # Optional on purpose: an application opts into iroh by depending on this
 # crate; `warren-sdk` itself never pulls iroh into its graph.
 warren-sdk = { path = "../warren-sdk" }
+# Pinned exactly: the transport and the keeper rely on iroh 1.5.0 behaviours
+# (a custom sender's Pending dropped as a lost transmit, new connections routed
+# along the selected path only, custom paths opened at connection setup only).
 # No default features: no portmapper (it probes the LAN router outside the
 # tunnel), no metrics, no private Apple datapath. `tls-ring` matches the ring
-# provider the rest of the workspace already ships.
-iroh = { version = "1.5", default-features = false, features = ["unstable-custom-transports", "tls-ring"] }
+# provider the rest of the workspace already ships. iroh's own logging stays
+# on: it logs endpoint ids at debug and transport addresses at trace, so an
+# application must filter the `iroh*` targets (see the crate documentation).
+iroh = { version = "=1.5.0", default-features = false, features = ["unstable-custom-transports", "tls-ring"] }
 # The custom transport API speaks these types (receive metadata, local address
 # watcher, DNS resolver trait); pinned to the versions iroh 1.5 itself uses.
 noq-udp = { version = "1.5", default-features = false }
@@ -27,9 +32,7 @@ n0-future = "0.3"
 url = "2.5"
 bytes = { workspace = true }
 tokio = { workspace = true }
-tokio-util = "0.7"
 thiserror = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 # The live example's env readers and exit selection, shared with the daemons.
@@ -37,7 +40,7 @@ warren-headless = { path = "../warren-headless" }
 tokio = { workspace = true, features = ["test-util"] }
 # An in-process relay server and the TLS override its self-signed certificate
 # needs, for the failover tests.
-iroh = { version = "1.5", default-features = false, features = ["unstable-custom-transports", "tls-ring", "test-utils"] }
+iroh = { version = "=1.5.0", default-features = false, features = ["unstable-custom-transports", "tls-ring", "test-utils"] }
 
 [lints]
 workspace = true

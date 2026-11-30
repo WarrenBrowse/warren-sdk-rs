@@ -13,10 +13,10 @@ use iroh::{EndpointAddr, RelayMap, TransportAddr};
 use crate::sim::{FULL_BUDGET, SimHandle, SimNet};
 use crate::{PATH_ALPN, WarrenEndpoint, WarrenPathStatus, is_warren_direct, warren_transport_addr};
 
-const ECHO: &[u8] = b"warren-iroh/test/echo";
-const EXIT_1: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
-const EXIT_2: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
-const EXIT_3: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+pub(crate) const ECHO: &[u8] = b"warren-iroh/test/echo";
+pub(crate) const EXIT_1: Ipv4Addr = Ipv4Addr::new(51, 15, 20, 1);
+pub(crate) const EXIT_2: Ipv4Addr = Ipv4Addr::new(95, 216, 30, 1);
+pub(crate) const EXIT_3: Ipv4Addr = Ipv4Addr::new(65, 108, 40, 1);
 
 #[derive(Debug, Clone)]
 pub(crate) struct Echo;
@@ -35,17 +35,25 @@ impl ProtocolHandler for Echo {
     }
 }
 
-struct Peer {
-    ep: WarrenEndpoint,
-    handle: SimHandle,
+pub(crate) struct Peer {
+    pub(crate) ep: WarrenEndpoint,
+    pub(crate) handle: SimHandle,
     _router: Router,
 }
 
-async fn peer(net: &SimNet, exit: Ipv4Addr, budget: usize, relay: Option<&RelayMap>) -> Peer {
+pub(crate) async fn peer(
+    net: &SimNet,
+    exit: Ipv4Addr,
+    budget: usize,
+    relay: Option<&RelayMap>,
+) -> Peer {
     let (socket, handle) = net.socket(exit, true, budget);
     let mut builder = WarrenEndpoint::builder(socket).alpns(vec![ECHO.to_vec()]);
-    if let Some(map) = relay {
-        builder = builder.test_relay(map.clone());
+    match relay {
+        Some(map) => builder = builder.test_relay(map.clone()),
+        // No relay to introduce a first contact over: peers find each other
+        // only by the addresses they are given.
+        None => builder = builder.ingress(crate::IngressPolicy::Open),
     }
     let ep = builder.bind().await.expect("bind");
     let router = Router::builder(ep.endpoint().clone())
@@ -69,14 +77,14 @@ pub(crate) async fn echo_once(conn: &Connection, payload: &[u8]) -> Vec<u8> {
 }
 
 /// The remote address of the connection's selected path.
-fn selected(conn: &Connection) -> Option<TransportAddr> {
+pub(crate) fn selected(conn: &Connection) -> Option<TransportAddr> {
     conn.paths()
         .iter()
         .find(|p| p.is_selected())
         .map(|p| p.remote_addr().clone())
 }
 
-async fn wait_until(budget: Duration, mut check: impl FnMut() -> bool) -> bool {
+pub(crate) async fn wait_until(budget: Duration, mut check: impl FnMut() -> bool) -> bool {
     tokio::time::timeout(budget, async {
         while !check() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -87,7 +95,7 @@ async fn wait_until(budget: Duration, mut check: impl FnMut() -> bool) -> bool {
 }
 
 /// An in-process relay, kept alive by the second value.
-async fn relay() -> (RelayMap, impl std::any::Any) {
+pub(crate) async fn relay() -> (RelayMap, impl std::any::Any) {
     let (map, _url, server) = iroh::test_utils::run_relay_server().await.expect("relay");
     (map, server)
 }
@@ -127,7 +135,7 @@ async fn the_warren_path_is_preferred_over_the_relay() {
             .any(|a| matches!(a, TransportAddr::Relay(_)))
     );
 
-    let conn = a.ep.endpoint().connect(addr, ECHO).await.expect("connect");
+    let conn = a.ep.connect(addr, ECHO).await.expect("connect");
 
     assert!(
         wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await,
@@ -139,7 +147,9 @@ async fn the_warren_path_is_preferred_over_the_relay() {
 
 /// Streams small echoes over `conn` until stopped, counting the bytes that
 /// came back and recording the first stream error.
-fn keep_talking(conn: Connection) -> (Arc<AtomicU64>, tokio::task::JoinHandle<Option<String>>) {
+pub(crate) fn keep_talking(
+    conn: Connection,
+) -> (Arc<AtomicU64>, tokio::task::JoinHandle<Option<String>>) {
     let echoed = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&echoed);
     let task = tokio::spawn(async move {
@@ -175,7 +185,7 @@ fn keep_talking(conn: Connection) -> (Arc<AtomicU64>, tokio::task::JoinHandle<Op
 
 /// Waits until `conn` carries data and holds its relay path beside the
 /// Warren one, as a connection that has run for a while does.
-async fn settled(conn: &Connection, echoed: &AtomicU64) -> bool {
+pub(crate) async fn settled(conn: &Connection, echoed: &AtomicU64) -> bool {
     wait_until(Duration::from_secs(10), || {
         echoed.load(Ordering::Relaxed) > 0 && conn.paths().iter().any(|p| p.is_relay())
     })
@@ -291,7 +301,7 @@ async fn a_tunnel_too_narrow_for_quic_offers_no_warren_path_and_the_relay_carrie
     assert_eq!(b.ep.warren_addr(), None);
     let addr = b.ep.addr();
     assert!(!addr.addrs.iter().any(crate::is_warren_addr), "{addr:?}");
-    let conn = a.ep.endpoint().connect(addr, ECHO).await.expect("connect");
+    let conn = a.ep.connect(addr, ECHO).await.expect("connect");
 
     assert_eq!(echo_once(&conn, b"via relay").await, b"via relay");
     assert!(!is_warren_direct(&conn));
@@ -508,6 +518,7 @@ async fn plain_endpoint() -> (iroh::Endpoint, SocketAddrV4) {
 async fn a_plain_iroh_endpoint_dials_a_warren_one_at_its_public_address_as_ip() {
     let (plane, warren_public) = LoopbackPlane::bind().await;
     let warren = WarrenEndpoint::builder(plane)
+        .ingress(crate::IngressPolicy::Open)
         .alpns(vec![ECHO.to_vec()])
         .bind()
         .await
@@ -531,6 +542,7 @@ async fn a_plain_iroh_endpoint_dials_a_warren_one_at_its_public_address_as_ip() 
 async fn a_warren_endpoint_dials_a_plain_one_by_its_ip_address_as_a_warren_address() {
     let (plane, _) = LoopbackPlane::bind().await;
     let warren = WarrenEndpoint::builder(plane)
+        .ingress(crate::IngressPolicy::Open)
         .alpns(vec![ECHO.to_vec()])
         .bind()
         .await

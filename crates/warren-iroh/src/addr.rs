@@ -48,6 +48,34 @@ pub fn parse_warren_addr(addr: &CustomAddr) -> Option<SocketAddrV4> {
     ))
 }
 
+/// First port of the range Warren exits forward (RFC 6335 dynamic ports).
+pub const FORWARDED_PORT_MIN: u16 = 49_152;
+
+/// Whether `addr` can be a peer's forwarded address on a Warren exit: a
+/// global unicast IPv4 and a port in the forwarded range. A peer's announced
+/// address is untrusted input; anything else (a tunnel gateway, a private,
+/// loopback, link-local, shared, documentation, benchmarking, multicast or
+/// reserved address, or a low port) would let a peer aim this endpoint's
+/// traffic at a host that is not a Warren exit mapping.
+#[must_use]
+pub fn is_forwarded_addr(addr: SocketAddrV4) -> bool {
+    let ip = *addr.ip();
+    let [a, b, c, _] = ip.octets();
+    let not_global = ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240;
+    !not_global && addr.port() >= FORWARDED_PORT_MIN
+}
+
 /// The Warren endpoints among `addrs`.
 pub fn warren_addrs<'a>(
     addrs: impl IntoIterator<Item = &'a TransportAddr>,
@@ -91,6 +119,33 @@ mod tests {
         assert_eq!(parse_warren_addr(&other), None);
         assert_eq!(parse_warren_addr(&short), None);
         assert_eq!(parse_warren_addr(&long), None);
+    }
+
+    #[test]
+    fn only_a_global_address_on_a_forwarded_port_is_a_forwarded_address() {
+        let ok = |s: &str| is_forwarded_addr(s.parse().unwrap());
+        assert!(ok("95.216.30.1:49152"));
+        assert!(ok("95.216.30.1:65535"));
+        for bad in [
+            "95.216.30.1:49151",
+            "95.216.30.1:443",
+            "10.66.0.1:50000",
+            "127.0.0.1:50000",
+            "192.168.1.1:50000",
+            "172.16.0.1:50000",
+            "169.254.1.1:50000",
+            "100.64.0.1:50000",
+            "192.0.0.9:50000",
+            "198.18.0.1:50000",
+            "203.0.113.9:50000",
+            "224.0.0.1:50000",
+            "255.255.255.255:50000",
+            "240.0.0.1:50000",
+            "0.0.0.0:50000",
+            "0.1.2.3:50000",
+        ] {
+            assert!(!ok(bad), "{bad} must be refused");
+        }
     }
 
     #[test]

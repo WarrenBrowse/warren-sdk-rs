@@ -12,41 +12,76 @@
 //! - [`WarrenEndpoint`] binds an iroh endpoint that cannot leak: no IP
 //!   transport, no port mapping, no address lookup service but an in-memory
 //!   one, a DNS resolver that refuses every query, relays only through the
-//!   SDK's loopback HTTP proxy, and QUIC sized from the tunnel's live budget.
+//!   SDK's loopback HTTP proxy, an ingress filter that answers only known
+//!   peers ([`IngressPolicy`]), and QUIC parameters that hold for any tunnel
+//!   budget ([`quic_transport_config`]).
 //! - The keeper ([`PATH_ALPN`], [`WarrenEndpoint::path_protocol`]) regains the
 //!   Warren path after an exit failover moves either peer's address, which
-//!   iroh 1.5 cannot do for a custom transport on its own.
+//!   iroh 1.5 cannot do for a custom transport on its own, and accepts a
+//!   peer's address only from that peer, only once proven by a handshake.
 //!
 //! iroh 1.5 lists neither custom addresses in [`iroh::Endpoint::addr`] nor in
 //! its published records, so peers exchange [`WarrenEndpoint::addr`] out of
-//! band (or over a relay-only first connection).
+//! band.
+//!
+//! # What still leaves the tunnel
+//!
+//! The guarantee covers what this crate configures. [`WarrenEndpoint::endpoint`]
+//! hands out the raw [`iroh::Endpoint`], and these iroh APIs reach the network
+//! from the host, outside the tunnel, if an application uses them on it:
+//!
+//! - an address lookup service added with `.build()`: `PkarrPublisher`,
+//!   `PkarrResolver`, `DnsAddressLookup` (they publish and resolve over the
+//!   host's HTTP client and DNS);
+//! - resolving anything with [`iroh::Endpoint::dns_resolver`] after replacing
+//!   this crate's resolver;
+//! - [`iroh::Endpoint::add_external_addr`] and IP transports added back on a
+//!   builder of the application's own;
+//! - a relay inserted with [`iroh::Endpoint::insert_relay`] on an endpoint
+//!   built without the proxy.
+//!
+//! # Logs
+//!
+//! iroh logs endpoint ids at `debug`, transport addresses (Warren addresses
+//! included) at `trace`, and in its `dropped transmit` lines. An application
+//! that ships logs must filter the `iroh`, `iroh_relay`, `iroh_dns` and `noq`
+//! targets; this crate logs nothing itself.
 
 mod addr;
 mod config;
 mod endpoint;
+mod ingress;
 mod keeper;
 mod plane;
+mod probe;
 mod resolver;
 mod routes;
 mod selector;
 mod transport;
 
+#[cfg(test)]
+mod attack_tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod leak_tests;
+#[cfg(test)]
+mod robustness_tests;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
 mod tests;
 
 pub use addr::{
-    WARREN_TRANSPORT_ID, parse_warren_addr, warren_addr, warren_addrs, warren_transport_addr,
+    FORWARDED_PORT_MIN, WARREN_TRANSPORT_ID, is_forwarded_addr, parse_warren_addr, warren_addr,
+    warren_addrs, warren_transport_addr,
 };
 pub use config::{
-    MtuPlan, PATH_IDLE_TIMEOUT, PATH_KEEP_ALIVE, QUIC_MIN_DATAGRAM, quic_transport_config,
+    MAX_DATAGRAM_CEILING, MTU_PROBE_INTERVAL, PATH_IDLE_TIMEOUT, PATH_KEEP_ALIVE,
+    QUIC_MIN_DATAGRAM, quic_transport_config,
 };
 pub use endpoint::{WarrenEndpoint, WarrenEndpointBuilder, WarrenIrohError, WarrenPathStatus};
+pub use ingress::IngressPolicy;
 pub use keeper::{PATH_ALPN, PathProtocol, is_warren_addr, is_warren_direct};
-pub use plane::DatagramPlane;
+pub use plane::{Closer, DatagramPlane};
 pub use resolver::RefusingResolver;
 pub use selector::WarrenPathSelector;
 pub use transport::WarrenTransport;

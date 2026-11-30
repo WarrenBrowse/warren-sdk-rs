@@ -7,27 +7,36 @@ use std::time::Duration;
 use iroh::address_lookup::MemoryLookup;
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{PortmapperConfig, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, NetReportConfig, RelayMode, SecretKey};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, NetReportConfig, RelayMode, SecretKey, TransportAddr,
+};
 use tokio::sync::watch;
 use url::Url;
 
 use crate::addr::warren_transport_addr;
 use crate::config::{QUIC_MIN_DATAGRAM, quic_transport_config};
-use crate::keeper::{Keeper, KeeperHooks, PATH_ALPN, PathProtocol};
+use crate::ingress::IngressPolicy;
+use crate::keeper::{
+    Command, DIAL_BUDGET, Keeper, KeeperHooks, KeeperTask, PATH_ALPN, PathProtocol, introduce,
+    is_warren_direct,
+};
 use crate::plane::DatagramPlane;
+use crate::probe::ProbeKit;
 use crate::resolver::RefusingResolver;
-use crate::selector::WarrenPathSelector;
-use crate::transport::WarrenTransport;
+use crate::selector::{PeerNames, WarrenPathSelector};
+use crate::transport::{WarrenTransport, announced};
 
 /// How long [`WarrenEndpointBuilder::bind`] waits for the tunnel to report a
-/// datagram budget, which the QUIC configuration is derived from.
+/// first datagram budget, so the endpoint starts with a Warren path when the
+/// tunnel is about to have one. The QUIC parameters do not depend on it (see
+/// [`crate::config`]).
 const BUDGET_WAIT: Duration = Duration::from_secs(10);
 /// How long [`WarrenEndpoint::connect`] gives the Warren path to answer before
-/// it lets the application's connection race every path.
+/// the application's connection races every path.
 const WARM_BUDGET: Duration = Duration::from_millis(1500);
-/// How long the warm-up connection outlives the application's, so the path
-/// it opened stays selected while the application's handshake completes.
-const WARM_LINGER: Duration = Duration::from_secs(3);
+/// How long a closed introduction is given to leave iroh's view of the peer,
+/// so the warm-up's first packets are not routed along the relay it used.
+const INTRODUCTION_SETTLE: Duration = Duration::from_millis(200);
 
 /// Errors from building a Warren endpoint.
 #[derive(Debug, thiserror::Error)]
@@ -43,7 +52,7 @@ pub enum WarrenIrohError {
 }
 
 /// Where relay traffic goes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Relay {
     /// No relay: addresses are exchanged out of band, the Warren path is the
     /// only path.
@@ -53,10 +62,20 @@ enum Relay {
     ThroughProxy { mode: RelayMode, proxy: Url },
 }
 
+impl std::fmt::Debug for Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The proxy URL carries the proxy's password: never rendered.
+        match self {
+            Self::Disabled => f.write_str("Disabled"),
+            Self::ThroughProxy { .. } => f.write_str("ThroughProxy"),
+        }
+    }
+}
+
 /// Builds a [`WarrenEndpoint`].
-#[derive(Debug)]
 pub struct WarrenEndpointBuilder {
-    transport: Arc<WarrenTransport>,
+    plane: Option<Box<dyn FnOnce(IngressPolicy) -> Arc<WarrenTransport> + Send>>,
+    ingress: IngressPolicy,
     secret_key: Option<SecretKey>,
     alpns: Vec<Vec<u8>>,
     relay: Relay,
@@ -68,13 +87,26 @@ pub struct WarrenEndpointBuilder {
     relay_direct: bool,
 }
 
+impl std::fmt::Debug for WarrenEndpointBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarrenEndpointBuilder")
+            .field("ingress", &self.ingress)
+            .field("relay", &self.relay)
+            .finish_non_exhaustive()
+    }
+}
+
 impl WarrenEndpointBuilder {
     /// A builder over `plane` (a [`warren_sdk::SupervisedUdpSocket`] in
-    /// production), with no relay until one is configured.
+    /// production), admitting known peers only, with no relay until one is
+    /// configured.
     #[must_use]
     pub fn new(plane: impl DatagramPlane) -> Self {
         Self {
-            transport: WarrenTransport::new(plane),
+            plane: Some(Box::new(move |policy| {
+                WarrenTransport::with_ingress(plane, policy)
+            })),
+            ingress: IngressPolicy::KnownPeers,
             secret_key: None,
             alpns: Vec::new(),
             relay: Relay::Disabled,
@@ -83,6 +115,15 @@ impl WarrenEndpointBuilder {
             #[cfg(test)]
             relay_direct: false,
         }
+    }
+
+    /// Who may reach the endpoint over the Warren path (see
+    /// [`IngressPolicy`]). [`IngressPolicy::KnownPeers`] needs a relay for
+    /// first contacts.
+    #[must_use]
+    pub fn ingress(mut self, policy: IngressPolicy) -> Self {
+        self.ingress = policy;
+        self
     }
 
     /// The endpoint's identity; a fresh one when unset.
@@ -147,22 +188,29 @@ impl WarrenEndpointBuilder {
     /// Leak-free by construction: no IP transport (iroh opens no OS socket for
     /// peers), no port mapping, no address lookup service but the in-memory
     /// one this endpoint feeds, a DNS resolver that refuses every query, and
-    /// relay traffic only through a loopback proxy.
+    /// relay traffic only through a loopback proxy. Waits (bounded) for the
+    /// tunnel's first datagram budget.
     ///
     /// # Errors
     ///
     /// [`WarrenIrohError::ProxyNotLoopback`] for a relay proxy that is not on
     /// loopback, [`WarrenIrohError::Bind`] when iroh refuses to bind.
-    pub async fn bind(self) -> Result<WarrenEndpoint, WarrenIrohError> {
-        let budget = {
-            let mut rx = self.transport.watch_max_datagram();
+    pub async fn bind(mut self) -> Result<WarrenEndpoint, WarrenIrohError> {
+        let make = self.plane.take().expect("a builder binds once");
+        let transport = make(self.ingress);
+        {
+            let mut rx = transport.watch_max_datagram();
             let _ = tokio::time::timeout(BUDGET_WAIT, rx.wait_for(Option::is_some)).await;
-            *rx.borrow()
-        };
+        }
         let resolver = RefusingResolver::default();
         let lookup = MemoryLookup::new();
-        let names = crate::selector::PeerNames::default();
-        let keeper = Keeper::new(lookup.clone(), self.transport.routes(), names.clone());
+        let names = PeerNames::default();
+        let (keeper, commands) = Keeper::new(
+            transport.routes(),
+            transport.ingress(),
+            names.clone(),
+            lookup.clone(),
+        );
         let mut alpns = self.alpns;
         alpns.push(PATH_ALPN.to_vec());
         let mut net_report = NetReportConfig::default();
@@ -174,18 +222,19 @@ impl WarrenEndpointBuilder {
         let mut builder = Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
             .clear_address_lookup()
-            .address_lookup(lookup.clone())
+            .address_lookup(lookup)
             .portmapper_config(PortmapperConfig::Disabled)
             .dns_resolver(DnsResolver::custom(resolver.clone()))
             .net_report_config(net_report)
-            .add_custom_transport(Arc::clone(&self.transport) as Arc<_>)
+            .add_custom_transport(Arc::clone(&transport) as Arc<_>)
             .path_selector(Arc::new(WarrenPathSelector::with_peer_names(names)))
-            .transport_config(quic_transport_config(budget))
+            .transport_config(quic_transport_config())
             .hooks(KeeperHooks(keeper.clone()))
             .alpns(alpns);
         if let Some(key) = self.secret_key {
             builder = builder.secret_key(key);
         }
+        let has_relay = !matches!(self.relay, Relay::Disabled);
         builder = match self.relay {
             Relay::Disabled => builder.relay_mode(RelayMode::Disabled),
             Relay::ThroughProxy { mode, proxy } => {
@@ -208,20 +257,31 @@ impl WarrenEndpointBuilder {
             }
         };
         let endpoint = builder.bind().await.map_err(WarrenIrohError::Bind)?;
-        keeper.set_endpoint(endpoint.clone());
-        let (warren_tx, warren_rx) = watch::channel(self.transport.local_addr());
-        let watcher = tokio::spawn(run_keeper(
-            Arc::clone(&self.transport),
-            keeper.clone(),
+        let (warren_tx, warren_rx) = watch::channel(transport.local_addr());
+        let (can_dial_tx, can_dial_rx) = watch::channel(false);
+        let follower = tokio::spawn(follow_socket(
+            Arc::clone(&transport),
             warren_tx,
+            can_dial_tx,
         ));
+        let task = KeeperTask {
+            endpoint: endpoint.clone(),
+            keeper: keeper.clone(),
+            commands,
+            kit: ProbeKit::of(&transport),
+            own: warren_rx.clone(),
+            can_dial: can_dial_rx,
+        };
+        let keeper_task = tokio::spawn(task.run());
         Ok(WarrenEndpoint {
             endpoint,
-            transport: self.transport,
+            transport,
             keeper,
             resolver,
             warren_rx,
-            watcher,
+            has_relay,
+            ingress: self.ingress,
+            tasks: vec![follower, keeper_task],
         })
     }
 }
@@ -236,34 +296,33 @@ fn is_loopback_proxy(proxy: &Url) -> bool {
     }
 }
 
-/// Follows the transport's announced address, telling peers when it moves,
-/// and drives the keeper's regains.
-async fn run_keeper(
+/// Publishes the announced Warren address and whether the tunnel can carry a
+/// Warren path, as the socket's address and budget move.
+async fn follow_socket(
     transport: Arc<WarrenTransport>,
-    keeper: Keeper,
     warren_tx: watch::Sender<Option<SocketAddrV4>>,
+    can_dial_tx: watch::Sender<bool>,
 ) {
     let mut public_rx = transport.watch_public_addr();
     let mut max_rx = transport.watch_max_datagram();
-    let mut tick = tokio::time::interval(crate::keeper::TICK);
     loop {
+        let public = *public_rx.borrow_and_update();
+        let max = *max_rx.borrow_and_update();
+        warren_tx.send_if_modified(|current| {
+            let next = announced(public, max);
+            let changed = *current != next;
+            *current = next;
+            changed
+        });
+        can_dial_tx.send_if_modified(|current| {
+            let next = max.is_some_and(|m| m >= QUIC_MIN_DATAGRAM);
+            let changed = *current != next;
+            *current = next;
+            changed
+        });
         tokio::select! {
             changed = public_rx.changed() => if changed.is_err() { return },
             changed = max_rx.changed() => if changed.is_err() { return },
-            _ = tick.tick() => {
-                let can_dial = max_rx.borrow().is_some_and(|m| m >= QUIC_MIN_DATAGRAM);
-                keeper.tick(can_dial);
-                continue;
-            }
-        }
-        let now = transport.local_addr();
-        let moved = warren_tx.send_if_modified(|current| {
-            let changed = *current != now;
-            *current = now;
-            changed
-        });
-        if moved && let Some(addr) = now {
-            keeper.announce_all(&[addr]);
         }
     }
 }
@@ -307,13 +366,18 @@ impl WarrenPathStatus {
 
 /// An iroh endpoint whose every peer, relay and lookup byte goes through the
 /// Warren tunnel.
+///
+/// Dropping it releases the forwarded socket's mapping at the exit and stops
+/// its keeper, whether or not the iroh endpoint was closed.
 pub struct WarrenEndpoint {
     endpoint: Endpoint,
     transport: Arc<WarrenTransport>,
     keeper: Keeper,
     resolver: RefusingResolver,
     warren_rx: watch::Receiver<Option<SocketAddrV4>>,
-    watcher: tokio::task::JoinHandle<()>,
+    has_relay: bool,
+    ingress: IngressPolicy,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for WarrenEndpoint {
@@ -326,7 +390,10 @@ impl std::fmt::Debug for WarrenEndpoint {
 
 impl Drop for WarrenEndpoint {
     fn drop(&mut self) {
-        self.watcher.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
+        self.transport.close_socket();
     }
 }
 
@@ -337,7 +404,19 @@ impl WarrenEndpoint {
         WarrenEndpointBuilder::new(plane)
     }
 
-    /// The iroh endpoint: connect, accept and route protocols with it.
+    /// The iroh endpoint: accept and route protocols with it, and prefer
+    /// [`Self::connect`] to its own `connect`.
+    ///
+    /// The handle is the raw iroh endpoint, so what an application adds to it
+    /// is outside this crate's guarantee. These iroh APIs reach the network
+    /// from the host, outside the tunnel, and must not be used on it: an
+    /// address lookup service built with `.build()`
+    /// (`address_lookup::PkarrPublisher`, `PkarrResolver`,
+    /// `DnsAddressLookup`), [`Endpoint::dns_resolver`] used to resolve
+    /// anything, `Endpoint::add_external_addr`, and any relay inserted with
+    /// [`Endpoint::insert_relay`] while no proxy is configured. iroh also logs
+    /// endpoint ids at `debug` and transport addresses at `trace` (and in its
+    /// `dropped transmit` lines): filter the `iroh*` log targets.
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
@@ -387,7 +466,7 @@ impl WarrenEndpoint {
 
     /// The control protocol's handler, to register on the application's
     /// router under [`PATH_ALPN`]; without it the Warren path is not regained
-    /// after an exit failover.
+    /// after an exit failover and no peer can introduce itself.
     #[must_use]
     pub fn path_protocol(&self) -> PathProtocol {
         PathProtocol(self.keeper.clone())
@@ -396,13 +475,17 @@ impl WarrenEndpoint {
     /// Connects to `addr` for `alpn`, landing on the Warren path whenever the
     /// peer answers on it.
     ///
-    /// iroh races a new connection's first packets over every known path and
-    /// keeps whichever answers first, and in 1.5 it never opens a Warren path
-    /// on a connection that started on the relay. So before the application's
-    /// connection, a control connection is dialed to the peer's Warren
-    /// addresses alone, for at most 1.5 s: if it lands, the Warren path is the
-    /// remote's selected path and the application's connection starts on it;
-    /// if not, the application's connection races every path as usual.
+    /// iroh routes a new connection's first packets along the remote's
+    /// selected path when it has one, and races every known path only when it
+    /// has none; it never opens a Warren path on a connection that started on
+    /// the relay. So when no connection to the peer exists yet, this first
+    /// introduces this endpoint over the relay (under
+    /// [`IngressPolicy::KnownPeers`] the peer drops Warren datagrams from an
+    /// IP it does not know), then dials a control connection to the peer's
+    /// Warren addresses alone for at most 1.5 s. If it lands, the Warren path
+    /// is the remote's selected path, the application's connection starts on
+    /// it, and the control connection stays as the keeper's channel to the
+    /// peer. If not, the application's connection races every path.
     ///
     /// # Errors
     ///
@@ -418,27 +501,57 @@ impl WarrenEndpoint {
             self.path_status(),
             WarrenPathStatus::Ready { .. } | WarrenPathStatus::OutboundOnly { .. }
         );
-        let warm = if !warren.is_empty() && can_dial {
-            self.keeper.learn(addr.id, &warren);
+        if !warren.is_empty() {
+            self.keeper.app_supplied(addr.id, &warren);
+        }
+        // A remote with a live connection has a selected path, which every
+        // new connection's first packets follow: nothing to warm up.
+        let fresh = !self.keeper.has_app(addr.id);
+        if !warren.is_empty() && can_dial && fresh {
+            if self.ingress == IngressPolicy::KnownPeers
+                && self.has_relay
+                && let Some(own) = self.warren_addr()
+            {
+                let relays: Vec<TransportAddr> = addr
+                    .addrs
+                    .iter()
+                    .filter(|a| matches!(a, TransportAddr::Relay(_)))
+                    .cloned()
+                    .collect();
+                introduce(
+                    &self.endpoint,
+                    EndpointAddr::from_parts(addr.id, relays),
+                    own,
+                )
+                .await;
+                tokio::time::sleep(INTRODUCTION_SETTLE).await;
+            }
             let target = EndpointAddr::from_parts(
                 addr.id,
                 warren.iter().copied().map(warren_transport_addr),
             );
-            tokio::time::timeout(WARM_BUDGET, self.endpoint.connect(target, PATH_ALPN))
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            None
-        };
-        let conn = self.endpoint.connect(addr, alpn).await;
-        if let Some(warm) = warm {
-            tokio::spawn(async move {
-                tokio::time::sleep(WARM_LINGER).await;
-                warm.close(0u32.into(), b"");
-            });
+            let warm = tokio::time::timeout(
+                WARM_BUDGET.min(DIAL_BUDGET),
+                self.endpoint.connect(target, PATH_ALPN),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
+            match warm {
+                Some(warm) if is_warren_direct(&warm) => {
+                    let conn = self.endpoint.connect(addr, alpn).await;
+                    let _ = self.keeper_send(Command::Opened(warm));
+                    return conn;
+                }
+                Some(warm) => warm.close(0u32.into(), b""),
+                None => {}
+            }
         }
-        conn
+        self.endpoint.connect(addr, alpn).await
+    }
+
+    fn keeper_send(&self, command: Command) -> bool {
+        self.keeper.send(command)
     }
 
     /// Records a peer's address learned out of band, so a connect by id alone
@@ -446,7 +559,7 @@ impl WarrenEndpoint {
     pub fn add_peer_addr(&self, addr: EndpointAddr) {
         let warren: Vec<SocketAddrV4> = crate::addr::warren_addrs(&addr.addrs).collect();
         if !warren.is_empty() {
-            self.keeper.learn(addr.id, &warren);
+            self.keeper.app_supplied(addr.id, &warren);
         }
         self.keeper.lookup_add(addr);
     }
@@ -457,6 +570,27 @@ impl WarrenEndpoint {
     #[must_use]
     pub fn dns_attempts(&self) -> usize {
         self.resolver.attempts()
+    }
+
+    /// Datagrams the ingress policy dropped before iroh saw them.
+    #[must_use]
+    pub fn ingress_dropped(&self) -> u64 {
+        self.transport.ingress_dropped()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_peers(&self) -> usize {
+        self.keeper.tracked()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn announcements_received(&self) -> usize {
+        self.keeper.received()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admits(&self, ip: std::net::Ipv4Addr) -> bool {
+        self.keeper.admits(ip)
     }
 }
 
@@ -481,7 +615,7 @@ mod tests {
 
     #[test]
     fn the_status_reads_the_budget_and_the_address() {
-        let public = Some("198.51.100.7:50123".parse().unwrap());
+        let public = Some("95.216.30.1:50123".parse().unwrap());
         assert_eq!(WarrenPathStatus::of(public, None), WarrenPathStatus::Down);
         assert_eq!(
             WarrenPathStatus::of(public, Some(1072)),
@@ -495,5 +629,33 @@ mod tests {
             WarrenPathStatus::of(None, Some(1252)),
             WarrenPathStatus::OutboundOnly { max_datagram: 1252 }
         );
+    }
+
+    #[test]
+    fn the_builder_never_renders_the_proxy_password() {
+        struct Nothing;
+        impl DatagramPlane for Nothing {
+            fn sender(&self) -> tokio::sync::mpsc::Sender<(bytes::Bytes, SocketAddrV4)> {
+                tokio::sync::mpsc::channel(1).0
+            }
+            fn poll_recv_from(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<(bytes::Bytes, SocketAddrV4)>> {
+                std::task::Poll::Pending
+            }
+            fn watch_public_addr(&self) -> watch::Receiver<Option<SocketAddrV4>> {
+                watch::channel(None).1
+            }
+            fn watch_max_datagram(&self) -> watch::Receiver<Option<usize>> {
+                watch::channel(None).1
+            }
+        }
+        let builder = WarrenEndpointBuilder::new(Nothing)
+            .relay_through_proxy(Url::parse("http://warren:s3cr3t-pass@127.0.0.1:8080").unwrap());
+
+        let rendered = format!("{builder:?}");
+
+        assert!(!rendered.contains("s3cr3t-pass"), "{rendered}");
     }
 }

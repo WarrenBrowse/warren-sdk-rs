@@ -243,6 +243,31 @@ impl SimHandle {
         }
     }
 
+    /// A short tunnel gap on the same exit that gets the same mapping back:
+    /// the address reads `None`, then the same address again.
+    pub(crate) async fn gap(&self, length: std::time::Duration) {
+        let addr = {
+            let net = self.net.lock().unwrap();
+            let sock = net.socks.get(&self.id).expect("known socket");
+            let addr = *sock.public_tx.borrow();
+            sock.public_tx.send_replace(None);
+            addr
+        };
+        tokio::time::sleep(length).await;
+        let net = self.net.lock().unwrap();
+        if let Some(sock) = net.socks.get(&self.id) {
+            sock.public_tx.send_replace(addr);
+        }
+    }
+
+    /// The tunnel's budget moves to `budget` on the same exit.
+    pub(crate) fn set_budget(&self, budget: usize) {
+        let net = self.net.lock().unwrap();
+        if let Some(sock) = net.socks.get(&self.id) {
+            sock.max_tx.send_replace(Some(budget));
+        }
+    }
+
     /// The tunnel comes back on `exit` carrying `budget` bytes per datagram.
     pub(crate) fn up(&self, exit: Ipv4Addr, budget: usize) {
         let mut net = self.net.lock().unwrap();

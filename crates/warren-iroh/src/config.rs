@@ -1,4 +1,23 @@
-//! QUIC transport parameters derived from the tunnel's live budget.
+//! QUIC transport parameters for a path whose budget moves.
+//!
+//! The tunnel's datagram budget is live: it shrinks when the path under the
+//! tunnel narrows, grows back, and falls below what QUIC needs on the
+//! TLS-over-TCP carrier. iroh fixes its QUIC parameters when the endpoint
+//! binds, so they are chosen to hold for any budget rather than the one seen
+//! at bind:
+//!
+//! - every path starts at the QUIC minimum (1200 bytes), which every Warren
+//!   tunnel fit for QUIC carries;
+//! - path MTU discovery may climb to a fixed ceiling, re-probing every
+//!   minute. The transport drops any datagram above the live budget, so a
+//!   probe above it is lost and discovery settles at the real budget; when the
+//!   budget grows, the next probe finds the room;
+//! - when the budget shrinks under the size a path already uses, the transport
+//!   drops the larger packets and QUIC's black-hole detection brings the path
+//!   back to the minimum, then discovery climbs again;
+//! - below the minimum, the transport refuses every send and stops announcing
+//!   the address: the Warren path is gone and the relay carries the
+//!   connection until the budget returns.
 
 use std::time::Duration;
 
@@ -10,6 +29,14 @@ use iroh::endpoint::{MtuDiscoveryConfig, QuicTransportConfig};
 /// such a tunnel.
 pub const QUIC_MIN_DATAGRAM: usize = 1200;
 
+/// The ceiling path MTU discovery may climb to: an inner MTU of 1480 less
+/// the IPv4 and UDP headers, above anything a Warren tunnel carries today.
+pub const MAX_DATAGRAM_CEILING: u16 = 1452;
+
+/// How often a path re-probes for a larger MTU, so a budget that grew is
+/// used within a minute.
+pub const MTU_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// How long a path may go silent before it is abandoned. Below iroh's 15 s,
 /// so a Warren path that died with an exit (the peer's mapping is gone, every
 /// packet to it is lost) gives way to the relay sooner.
@@ -19,66 +46,25 @@ pub const PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 /// do not kill a live path.
 pub const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
 
-/// What a tunnel budget allows the QUIC path MTU to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MtuPlan {
-    /// QUIC fits: start at the protocol minimum and let path MTU discovery
-    /// climb, never above what one tunnel datagram carries.
-    Carried {
-        /// The first UDP payload size QUIC uses.
-        initial: u16,
-        /// The ceiling path MTU discovery probes up to.
-        upper_bound: u16,
-    },
-    /// The tunnel cannot carry QUIC: no Warren path, relay only.
-    TooNarrow,
-}
-
-impl MtuPlan {
-    /// The plan for a tunnel whose datagram carries `max_datagram` bytes of
-    /// UDP payload (`None` while the tunnel is down, planned as the minimum,
-    /// which every Warren tunnel fit for QUIC carries).
-    #[must_use]
-    pub fn for_budget(max_datagram: Option<usize>) -> Self {
-        let budget = max_datagram.unwrap_or(QUIC_MIN_DATAGRAM);
-        if budget < QUIC_MIN_DATAGRAM {
-            return Self::TooNarrow;
-        }
-        let floor = u16::try_from(QUIC_MIN_DATAGRAM).unwrap_or(u16::MAX);
-        Self::Carried {
-            initial: floor,
-            upper_bound: u16::try_from(budget).unwrap_or(u16::MAX),
-        }
-    }
-}
-
-/// The QUIC transport configuration for an endpoint over a tunnel that
-/// carries `max_datagram` bytes per datagram.
+/// The QUIC transport configuration of a Warren endpoint: the same whatever
+/// the tunnel's budget at bind (see the module documentation).
 ///
-/// The configuration is endpoint-wide, so it also governs relay paths: a
-/// ceiling sized for the tunnel costs a relay path nothing, since the relay
-/// carries whatever the tunnel does.
+/// The configuration is endpoint-wide, so it also governs relay paths: the
+/// ceiling costs a relay path nothing, the relay carries whatever it gets.
 #[must_use]
-pub fn quic_transport_config(max_datagram: Option<usize>) -> QuicTransportConfig {
-    let builder = QuicTransportConfig::builder()
+pub fn quic_transport_config() -> QuicTransportConfig {
+    let floor = u16::try_from(QUIC_MIN_DATAGRAM).unwrap_or(u16::MAX);
+    let mut discovery = MtuDiscoveryConfig::default();
+    discovery
+        .upper_bound(MAX_DATAGRAM_CEILING)
+        .interval(MTU_PROBE_INTERVAL);
+    QuicTransportConfig::builder()
         .default_path_max_idle_timeout(PATH_IDLE_TIMEOUT)
-        .default_path_keep_alive_interval(PATH_KEEP_ALIVE);
-    match MtuPlan::for_budget(max_datagram) {
-        MtuPlan::Carried {
-            initial,
-            upper_bound,
-        } => {
-            let mut discovery = MtuDiscoveryConfig::default();
-            discovery.upper_bound(upper_bound);
-            builder
-                .initial_mtu(initial)
-                .min_mtu(initial)
-                .mtu_discovery_config(Some(discovery))
-                .build()
-        }
-        // Relay only: nothing to discover on a path that does not exist.
-        MtuPlan::TooNarrow => builder.mtu_discovery_config(None).build(),
-    }
+        .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
+        .initial_mtu(floor)
+        .min_mtu(floor)
+        .mtu_discovery_config(Some(discovery))
+        .build()
 }
 
 #[cfg(test)]
@@ -86,49 +72,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_tunnel_lets_discovery_climb_to_its_datagram_budget() {
-        assert_eq!(
-            MtuPlan::for_budget(Some(1252)),
-            MtuPlan::Carried {
-                initial: 1200,
-                upper_bound: 1252,
-            }
-        );
-    }
+    fn paths_start_at_the_quic_minimum_and_may_climb_to_the_ceiling_every_minute() {
+        let rendered = format!("{:?}", quic_transport_config());
 
-    #[test]
-    fn exactly_the_quic_minimum_is_carried_with_no_room_to_climb() {
-        assert_eq!(
-            MtuPlan::for_budget(Some(1200)),
-            MtuPlan::Carried {
-                initial: 1200,
-                upper_bound: 1200,
-            }
-        );
-    }
-
-    #[test]
-    fn the_tcp_carrier_budget_cannot_carry_quic() {
-        // Inner MTU 1100 less the IPv4 and UDP headers.
-        assert_eq!(MtuPlan::for_budget(Some(1072)), MtuPlan::TooNarrow);
-    }
-
-    #[test]
-    fn a_down_tunnel_is_planned_at_the_minimum() {
-        assert_eq!(
-            MtuPlan::for_budget(None),
-            MtuPlan::Carried {
-                initial: 1200,
-                upper_bound: 1200,
-            }
-        );
-    }
-
-    #[test]
-    fn the_transport_config_carries_the_plan() {
-        let rendered = format!("{:?}", quic_transport_config(Some(1252)));
-
-        assert!(rendered.contains("upper_bound: 1252"), "{rendered}");
         assert!(rendered.contains("initial_mtu: 1200"), "{rendered}");
+        assert!(rendered.contains("min_mtu: 1200"), "{rendered}");
+        assert!(rendered.contains("upper_bound: 1452"), "{rendered}");
+        assert!(rendered.contains("interval: 60s"), "{rendered}");
     }
 }

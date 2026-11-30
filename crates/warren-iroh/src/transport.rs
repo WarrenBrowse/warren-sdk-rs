@@ -1,9 +1,11 @@
 //! The iroh custom transport over a Warren forwarded UDP socket.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use iroh::endpoint::transports::{
@@ -11,24 +13,37 @@ use iroh::endpoint::transports::{
 };
 use iroh_base::CustomAddr;
 use tokio::sync::{mpsc, watch};
-use tokio_util::sync::PollSender;
 
 use crate::addr::{parse_warren_addr, warren_addr};
 use crate::config::QUIC_MIN_DATAGRAM;
-use crate::plane::DatagramPlane;
+use crate::ingress::{Ingress, IngressPolicy};
+use crate::plane::{Closer, DatagramPlane};
 use crate::routes::Routes;
+
+/// Datagrams from an address under probe, handed to the prober instead of
+/// iroh (see [`crate::probe`]).
+pub(crate) type Probes = Arc<Mutex<HashMap<SocketAddrV4, mpsc::Sender<(Bytes, SocketAddrV4)>>>>;
 
 /// The Warren custom transport. Hand it to
 /// [`iroh::endpoint::Builder::add_custom_transport`] (the endpoint builder of
 /// this crate does): the endpoint it binds sends and receives through the
 /// forwarded socket, and announces the socket's public address while the
 /// tunnel carries QUIC.
+///
+/// Sending never waits. iroh 1.5 turns a custom sender's `Pending` into a
+/// dropped transmit (`socket/transports.rs`), so the socket's bounded queue
+/// tail-drops instead: a full queue costs the datagram, which QUIC reads as
+/// congestion, exactly as it would a drop further down the path.
 pub struct WarrenTransport {
     plane: Mutex<Option<Box<dyn DatagramPlane>>>,
     sender: mpsc::Sender<(Bytes, SocketAddrV4)>,
     public_rx: watch::Receiver<Option<SocketAddrV4>>,
     max_datagram_rx: watch::Receiver<Option<usize>>,
+    closer: Option<Closer>,
     routes: Routes,
+    ingress: Ingress,
+    probes: Probes,
+    tail_dropped: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for WarrenTransport {
@@ -40,20 +55,63 @@ impl std::fmt::Debug for WarrenTransport {
 }
 
 impl WarrenTransport {
-    /// A transport over `plane`. One endpoint binds it; a second bind fails.
+    /// A transport over `plane`, admitting only known peers. One endpoint
+    /// binds it; a second bind fails.
     #[must_use]
     pub fn new(plane: impl DatagramPlane) -> Arc<Self> {
+        Self::with_ingress(plane, IngressPolicy::KnownPeers)
+    }
+
+    /// A transport over `plane` under the given ingress policy.
+    #[must_use]
+    pub fn with_ingress(plane: impl DatagramPlane, policy: IngressPolicy) -> Arc<Self> {
         Arc::new(Self {
             sender: plane.sender(),
             public_rx: plane.watch_public_addr(),
             max_datagram_rx: plane.watch_max_datagram(),
+            closer: plane.closer(),
             plane: Mutex::new(Some(Box::new(plane))),
             routes: Routes::default(),
+            ingress: Ingress::new(policy),
+            probes: Probes::default(),
+            tail_dropped: Arc::new(AtomicU64::new(0)),
         })
     }
 
     pub(crate) fn routes(&self) -> Routes {
         self.routes.clone()
+    }
+
+    pub(crate) fn ingress(&self) -> Ingress {
+        self.ingress.clone()
+    }
+
+    pub(crate) fn probes(&self) -> Probes {
+        Arc::clone(&self.probes)
+    }
+
+    pub(crate) fn sender(&self) -> mpsc::Sender<(Bytes, SocketAddrV4)> {
+        self.sender.clone()
+    }
+
+    /// Releases the socket's mapping and stops it (see
+    /// [`DatagramPlane::closer`]).
+    pub(crate) fn close_socket(&self) {
+        if let Some(close) = &self.closer {
+            close();
+        }
+    }
+
+    /// Datagrams the full socket queue cost so far.
+    #[must_use]
+    pub fn tail_dropped(&self) -> u64 {
+        self.tail_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Datagrams the ingress policy dropped so far.
+    #[must_use]
+    pub fn ingress_dropped(&self) -> u64 {
+        self.ingress.dropped()
     }
 
     /// The address remote endpoints reach this one on over Warren: the
@@ -79,7 +137,10 @@ impl WarrenTransport {
 /// What the transport announces: the public address, only while a datagram
 /// fits QUIC. Announcing an address over a tunnel too narrow for QUIC would
 /// invite peers onto a path that loses every full-size packet.
-fn announced(public: Option<SocketAddrV4>, max_datagram: Option<usize>) -> Option<SocketAddrV4> {
+pub(crate) fn announced(
+    public: Option<SocketAddrV4>,
+    max_datagram: Option<usize>,
+) -> Option<SocketAddrV4> {
     public.filter(|_| max_datagram.is_some_and(|m| m >= QUIC_MIN_DATAGRAM))
 }
 
@@ -115,6 +176,9 @@ impl CustomTransport for WarrenTransport {
             public_rx: self.public_rx.clone(),
             max_datagram_rx: self.max_datagram_rx.clone(),
             routes: self.routes.clone(),
+            ingress: self.ingress.clone(),
+            probes: Arc::clone(&self.probes),
+            tail_dropped: Arc::clone(&self.tail_dropped),
             updater,
         }))
     }
@@ -140,6 +204,9 @@ struct WarrenEndpoint {
     public_rx: watch::Receiver<Option<SocketAddrV4>>,
     max_datagram_rx: watch::Receiver<Option<usize>>,
     routes: Routes,
+    ingress: Ingress,
+    probes: Probes,
+    tail_dropped: Arc<AtomicU64>,
     updater: tokio::task::JoinHandle<()>,
 }
 
@@ -162,9 +229,10 @@ impl CustomEndpoint for WarrenEndpoint {
 
     fn create_sender(&self) -> Arc<dyn CustomSender> {
         Arc::new(WarrenSender {
-            queue: Mutex::new(PollSender::new(self.sender.clone())),
+            queue: self.sender.clone(),
             max_datagram_rx: self.max_datagram_rx.clone(),
             routes: self.routes.clone(),
+            tail_dropped: Arc::clone(&self.tail_dropped),
         })
     }
 
@@ -184,6 +252,18 @@ impl CustomEndpoint for WarrenEndpoint {
         while filled < bufs.len() {
             match plane.poll_recv_from(cx) {
                 Poll::Ready(Some((data, src))) => {
+                    if let Some(prober) = self
+                        .probes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&src)
+                    {
+                        let _ = prober.try_send((data, src));
+                        continue;
+                    }
+                    if !self.ingress.admits(*src.ip()) {
+                        continue;
+                    }
                     let buf = &mut bufs[filled];
                     // A datagram larger than iroh's buffer cannot be QUIC
                     // iroh would accept; drop it as a truncating socket would.
@@ -220,10 +300,11 @@ impl CustomEndpoint for WarrenEndpoint {
 }
 
 /// Queues QUIC datagrams onto the forwarded socket.
-struct WarrenSender {
-    queue: Mutex<PollSender<(Bytes, SocketAddrV4)>>,
-    max_datagram_rx: watch::Receiver<Option<usize>>,
-    routes: Routes,
+pub(crate) struct WarrenSender {
+    pub(crate) queue: mpsc::Sender<(Bytes, SocketAddrV4)>,
+    pub(crate) max_datagram_rx: watch::Receiver<Option<usize>>,
+    pub(crate) routes: Routes,
+    pub(crate) tail_dropped: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for WarrenSender {
@@ -239,48 +320,115 @@ impl CustomSender for WarrenSender {
 
     fn poll_send(
         &self,
-        cx: &mut Context<'_>,
+        _cx: &mut Context<'_>,
         dst: &CustomAddr,
         _src: Option<&CustomAddr>,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
+        Poll::Ready(self.enqueue(dst, transmit.contents, transmit.segment_size))
+    }
+}
+
+impl WarrenSender {
+    /// Queues one transmit (`segment_size` splits a batch) without waiting.
+    fn enqueue(
+        &self,
+        dst: &CustomAddr,
+        contents: &[u8],
+        segment_size: Option<usize>,
+    ) -> io::Result<()> {
         let Some(name) = parse_warren_addr(dst) else {
-            return Poll::Ready(Err(io::Error::new(
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a warren address",
-            )));
+            ));
         };
         let dst = self.routes.resolve(name);
         // A tunnel that is down, or too narrow for QUIC, has no Warren path:
         // the send fails so the connection leans on its other paths.
         let budget = *self.max_datagram_rx.borrow();
         let Some(budget) = budget.filter(|b| *b >= QUIC_MIN_DATAGRAM) else {
-            return Poll::Ready(Err(io::Error::new(
+            return Err(io::Error::new(
                 io::ErrorKind::NetworkUnreachable,
                 "the tunnel carries no quic path",
-            )));
+            ));
         };
-        let segment = transmit
-            .segment_size
-            .unwrap_or(transmit.contents.len())
-            .max(1);
+        let segment = segment_size.unwrap_or(contents.len()).max(1);
+        // Larger than the tunnel carries now: a path MTU probe above the live
+        // budget, or a packet sized before the budget shrank. Dropped, which
+        // QUIC's black-hole detection answers by sizing down.
         if segment > budget {
-            return Poll::Ready(Err(io::Error::new(
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "datagram larger than the tunnel carries",
-            )));
+            ));
         }
-        let mut queue = self
-            .queue
-            .lock()
-            .map_err(|_| io::Error::other("warren sender lock poisoned"))?;
-        for chunk in transmit.contents.chunks(segment) {
-            ready!(queue.poll_reserve(cx))
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "warren socket closed"))?;
-            queue
-                .send_item((Bytes::copy_from_slice(chunk), dst))
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "warren socket closed"))?;
+        for chunk in contents.chunks(segment) {
+            match self.queue.try_send((Bytes::copy_from_slice(chunk), dst)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.tail_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "warren socket closed",
+                    ));
+                }
+            }
         }
-        Poll::Ready(Ok(()))
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_socket_queue_drops_the_datagram_and_never_waits() {
+        let (queue, mut rx) = mpsc::channel(2);
+        let (_budget_tx, max_datagram_rx) = watch::channel(Some(1252));
+        let sender = WarrenSender {
+            queue,
+            max_datagram_rx,
+            routes: Routes::default(),
+            tail_dropped: Arc::new(AtomicU64::new(0)),
+        };
+        let dst = warren_addr("95.216.30.1:50000".parse().unwrap());
+        for _ in 0..5 {
+            assert!(
+                sender.enqueue(&dst, &[0u8; 1200], None).is_ok(),
+                "never waits"
+            );
+        }
+
+        assert_eq!(sender.tail_dropped.load(Ordering::Relaxed), 3);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_datagram_above_the_live_budget_is_refused() {
+        let (queue, mut rx) = mpsc::channel(4);
+        let (budget_tx, max_datagram_rx) = watch::channel(Some(1300));
+        let sender = WarrenSender {
+            queue,
+            max_datagram_rx,
+            routes: Routes::default(),
+            tail_dropped: Arc::new(AtomicU64::new(0)),
+        };
+        let dst = warren_addr("95.216.30.1:50000".parse().unwrap());
+        assert!(sender.enqueue(&dst, &[0u8; 1290], None).is_ok());
+        budget_tx.send_replace(Some(1220));
+        assert!(sender.enqueue(&dst, &[0u8; 1290], None).is_err());
+        budget_tx.send_replace(Some(1072));
+        assert!(
+            sender.enqueue(&dst, &[0u8; 1000], None).is_err(),
+            "a tunnel too narrow for QUIC carries nothing"
+        );
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
     }
 }
