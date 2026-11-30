@@ -89,6 +89,15 @@ const DNS_CACHE_CAP: usize = 512;
 const UDP_FLOW_BUFFER: usize = 64 * 1024;
 /// Datagrams buffered per direction for a UDP flow before drops (lossy by design).
 const UDP_CHANNEL_DEPTH: usize = 64;
+/// Datagrams a socket bound to a chosen port ([`TunnelConnector::bind_udp`])
+/// buffers per direction. That socket carries a whole protocol (QUIC) rather
+/// than one relayed flow, and a QUIC sender emits its congestion window in
+/// bursts: at 16 slots the receive side dropped most of a burst that arrived
+/// in one engine turn, which the sender reads as congestion.
+const BOUND_UDP_DEPTH: usize = 256;
+/// Payload buffer per direction for a bound socket: `BOUND_UDP_DEPTH`
+/// datagrams of a full 1500-byte inner MTU.
+const BOUND_UDP_BUFFER: usize = BOUND_UDP_DEPTH * 1500;
 /// Number of sockets kept in `LISTEN` state per listening port (accept backlog).
 const LISTEN_BACKLOG: usize = 8;
 /// Accepted-connection queue depth per listener before inbound SYNs are refused.
@@ -210,6 +219,11 @@ struct UdpFlow {
     to_app: mpsc::Sender<(Bytes, SocketAddr)>,
     /// app->net: datagrams to send, tagged with their destination.
     from_app: mpsc::Receiver<(Bytes, SocketAddr)>,
+    /// A datagram taken from `from_app` that the socket had no room for yet.
+    /// Held rather than dropped, so a full socket leaves the rest queued in
+    /// `from_app` and the app's `send_to` waits: backpressure, which a QUIC
+    /// sender paces on, instead of a local loss it would read as congestion.
+    pending: Option<(Bytes, SocketAddr)>,
 }
 
 /// Open a TCP connection to `addr`, replying with the bridged stream or an error.
@@ -870,7 +884,7 @@ impl Engine {
                 }
             }
             self.ingest_writes();
-            self.pump_udp(&mut sockets);
+            let mut udp_backlog = self.pump_udp(&mut sockets);
 
             // Inbound frames from the tunnel into the device.
             loop {
@@ -884,6 +898,13 @@ impl Engine {
             self.pump_sockets(&mut sockets);
             // Drain smoltcp completely before yielding (canonical poll pattern).
             while iface.poll(now(base), &mut self.device, &mut sockets) != PollResult::None {}
+            // The poll turned what the UDP pump queued into frames; refill
+            // while the frame channel takes them, so a burst is not held back
+            // a whole sleep for want of a wakeup.
+            while udp_backlog && self.device.tx.capacity() > 0 {
+                udp_backlog = self.pump_udp(&mut sockets);
+                while iface.poll(now(base), &mut self.device, &mut sockets) != PollResult::None {}
+            }
             self.drain_sockets(&mut sockets, now(base));
             self.accept_listeners(&mut sockets, now(base));
             self.drain_resolvers(&mut sockets, now(base));
@@ -913,9 +934,13 @@ impl Engine {
                 delay = delay.min(remaining);
             }
 
+            // A UDP backlog waits on the frame channel: wake as soon as the
+            // tunnel writer frees a slot. The permit is dropped unused.
+            let tx = self.device.tx.clone();
             tokio::select! {
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(delay) => {}
+                _ = tx.reserve(), if udp_backlog => {}
                 frame = self.inbound.recv() => {
                     match frame {
                         Some(f) => self.device.rx.push_back(f),
@@ -1287,14 +1312,13 @@ impl Engine {
 
     /// Binds a UDP socket for a new flow and hands back a [`NetstackUdpSocket`].
     fn start_udp(&mut self, sockets: &mut SocketSet<'_>, cmd: UdpOpenCommand) {
-        let rx = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; 16],
-            vec![0u8; UDP_FLOW_BUFFER],
-        );
-        let tx = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; 16],
-            vec![0u8; UDP_FLOW_BUFFER],
-        );
+        let (slots, buffer, depth) = if cmd.port.is_some() {
+            (BOUND_UDP_DEPTH, BOUND_UDP_BUFFER, BOUND_UDP_DEPTH)
+        } else {
+            (16, UDP_FLOW_BUFFER, UDP_CHANNEL_DEPTH)
+        };
+        let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; slots], vec![0u8; buffer]);
+        let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; slots], vec![0u8; buffer]);
         let handle = sockets.add(udp::Socket::new(rx, tx));
         let local_port = match cmd.port {
             None => self.alloc_port().ok_or(NetError::ConnectFailed),
@@ -1316,13 +1340,14 @@ impl Engine {
             let _ = cmd.reply.send(Err(NetError::ConnectFailed));
             return;
         }
-        let (to_app_tx, to_app_rx) = mpsc::channel(UDP_CHANNEL_DEPTH);
-        let (from_app_tx, from_app_rx) = mpsc::channel(UDP_CHANNEL_DEPTH);
+        let (to_app_tx, to_app_rx) = mpsc::channel(depth);
+        let (from_app_tx, from_app_rx) = mpsc::channel(depth);
         self.udp_flows.push(UdpFlow {
             handle,
             local_port,
             to_app: to_app_tx,
             from_app: from_app_rx,
+            pending: None,
         });
         let _ = cmd.reply.send(Ok(NetstackUdpSocket {
             outgoing: from_app_tx,
@@ -1333,21 +1358,43 @@ impl Engine {
 
     /// Sends queued app datagrams out each UDP flow and reaps flows whose app
     /// handle was dropped.
-    fn pump_udp(&mut self, sockets: &mut SocketSet<'_>) {
+    ///
+    /// Moves at most as many datagrams as the frame channel toward the tunnel
+    /// has room for, because each becomes exactly one frame and a frame the
+    /// device cannot queue is dropped after smoltcp has counted it sent. What
+    /// does not fit stays queued for the next turn. Returns `true` when a flow
+    /// was left with datagrams waiting, so the loop comes back for them.
+    fn pump_udp(&mut self, sockets: &mut SocketSet<'_>) -> bool {
+        let mut room = self.device.tx.capacity();
+        let mut backlogged = false;
         let mut closed: Vec<usize> = Vec::new();
         for (i, flow) in self.udp_flows.iter_mut().enumerate() {
+            let sock = sockets.get_mut::<udp::Socket<'_>>(flow.handle);
             loop {
-                match flow.from_app.try_recv() {
-                    Ok((data, dst)) => {
-                        let sock = sockets.get_mut::<udp::Socket<'_>>(flow.handle);
-                        // Lossy: a full tx buffer drops this datagram (UDP).
-                        let _ = sock.send_slice(&data, to_smol_endpoint(dst));
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        closed.push(i);
+                if room == 0 {
+                    backlogged |= flow.pending.is_some() || !flow.from_app.is_empty();
+                    break;
+                }
+                let next = match flow.pending.take() {
+                    Some(datagram) => datagram,
+                    None => match flow.from_app.try_recv() {
+                        Ok(datagram) => datagram,
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            closed.push(i);
+                            break;
+                        }
+                    },
+                };
+                match sock.send_slice(&next.0, to_smol_endpoint(next.1)) {
+                    Ok(()) => room -= 1,
+                    Err(udp::SendError::BufferFull) => {
+                        flow.pending = Some(next);
+                        backlogged = true;
                         break;
                     }
+                    // An unaddressable destination can never be sent: drop it.
+                    Err(udp::SendError::Unaddressable) => {}
                 }
             }
         }
@@ -1357,6 +1404,7 @@ impl Engine {
             sockets.remove(flow.handle);
             self.used_ports.remove(&flow.local_port);
         }
+        backlogged
     }
 
     /// Delivers received datagrams (with their source) to each UDP flow's app.
@@ -1763,6 +1811,78 @@ mod tests {
             .expect("outbound datagram in time")
             .expect("engine alive");
         assert_eq!(udp_of(&sent), (bound, peer, b"pong".to_vec()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_burst_larger_than_the_tunnel_queue_waits_instead_of_dropping() {
+        // A tunnel writer that has fallen behind: nothing drains the frame
+        // channel while the app sends four times what it holds.
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let (_in_tx, in_rx) = mpsc::channel(8);
+        let config = NetstackConfig::new(
+            "10.66.0.2".parse().unwrap(),
+            16,
+            "10.66.0.1".parse().unwrap(),
+            1280,
+        );
+        let connector = spawn_engine(config, in_rx, out_tx);
+        let socket = connector.bind_udp(40_003).await.expect("bind");
+        let peer: SocketAddr = "203.0.113.7:5555".parse().unwrap();
+        let burst = 32usize;
+        let sender = tokio::spawn(async move {
+            for i in 0..burst {
+                let payload = Bytes::from(vec![u8::try_from(i).unwrap(); 1000]);
+                socket.send_to(payload, peer).await.unwrap();
+            }
+            socket
+        });
+
+        // The writer catches up only now.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut seen = Vec::new();
+        while seen.len() < burst {
+            let Ok(Some(frame)) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv()).await
+            else {
+                break;
+            };
+            seen.push(udp_of(&frame).2[0]);
+        }
+        let _socket = sender.await.unwrap();
+
+        let expected: Vec<u8> = (0..burst).map(|i| u8::try_from(i).unwrap()).collect();
+        assert_eq!(seen, expected, "every datagram of the burst, in order");
+    }
+
+    #[tokio::test]
+    async fn a_bound_socket_takes_a_burst_that_lands_in_one_engine_turn() {
+        let (out_tx, _out_rx) = mpsc::channel(8);
+        let (in_tx, in_rx) = mpsc::channel(512);
+        let config = NetstackConfig::new(
+            "10.66.0.2".parse().unwrap(),
+            16,
+            "10.66.0.1".parse().unwrap(),
+            1500,
+        );
+        let connector = spawn_engine(config, in_rx, out_tx);
+        let mut socket = connector.bind_udp(40_004).await.expect("bind");
+        let peer: SocketAddr = "203.0.113.7:5555".parse().unwrap();
+        let bound: SocketAddr = "10.66.0.2:40004".parse().unwrap();
+        let burst = 200usize;
+
+        // Queued without yielding, so the engine ingests the whole burst at once.
+        for _ in 0..burst {
+            let packet = crate::raw_udp::build_udp_packet(peer, bound, &[0x5A; 1200]).unwrap();
+            in_tx.try_send(Bytes::from(packet)).unwrap();
+        }
+        let mut received = 0usize;
+        while let Ok(Some(_)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), socket.recv_from()).await
+        {
+            received += 1;
+        }
+
+        assert_eq!(received, burst);
     }
 
     #[tokio::test]
