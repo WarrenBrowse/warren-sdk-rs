@@ -21,6 +21,11 @@
 //! ([`crate::PortFollowPolicy::Disabled`]): each epoch takes whatever the new
 //! exit grants, so two exits never see the same port on one user. Within an
 //! epoch, renewals keep the granted port.
+//!
+//! When an epoch is replaced while its tunnel still answers (a planned
+//! switch), the old mapping is deleted through the old socket. When the old
+//! exit is already gone there is nothing to reach: its mapping lapses with
+//! its lease there.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
@@ -561,7 +566,10 @@ async fn serve_epoch(
     loop {
         tokio::select! {
             changed = forwarder_rx.changed() => {
-                return if changed.is_err() { EpochEnd::Stopped } else { EpochEnd::Replaced };
+                if changed.is_err() {
+                    return EpochEnd::Stopped;
+                }
+                break;
             }
             _ = &mut receive.0 => return EpochEnd::Gone,
             () = stop.requested() => {
@@ -592,6 +600,17 @@ async fn serve_epoch(
             }
         }
     }
+    // Replaced by another epoch. The old tunnel may still answer (a planned
+    // switch): delete its mapping in the background, through the old socket,
+    // rather than leave it held until its lease lapses. When the old exit is
+    // already gone the delete times out and nothing is left to do.
+    drop(send);
+    let _ = stop_map_tx.send(());
+    tokio::spawn(async move {
+        let _receive = receive;
+        let _ = tokio::time::timeout(RELEASE_BUDGET, &mut mapping.0).await;
+    });
+    EpochEnd::Replaced
 }
 
 /// Maps the port and keeps it mapped for the epoch: renews at half the
@@ -1065,6 +1084,22 @@ mod tests {
                 .all(|s| s.src == SocketAddrV4::new(CLIENT, PORT)),
             "the consent signal: source port equals the internal port: {seen:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_planned_switch_deletes_the_old_mapping_while_the_old_exit_answers() {
+        let first_ip = Ipv4Addr::new(198, 51, 100, 7);
+        let (first, first_fwd) = FakeExit::granting(first_ip, 50_123);
+        let (_second, second_fwd) = FakeExit::granting(Ipv4Addr::new(192, 0, 2, 44), 61_000);
+        let (forwarder_tx, forwarder_rx) = watch::channel(Some(first_fwd));
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(first_ip, 50_123)).await;
+
+        // Straight to the next epoch: the first tunnel still carries packets.
+        forwarder_tx.send_replace(Some(second_fwd));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(first.deletes(), 1, "the old exit's mapping is released");
     }
 
     #[tokio::test(flavor = "multi_thread")]
