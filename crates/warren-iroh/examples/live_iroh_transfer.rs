@@ -47,11 +47,20 @@
 //!   `both`.
 //! - `WARREN_IROH_HOLD_SECS`: how long the listener serves (default 600).
 //!
-//! The dialer prints a `PROGRESS` line every second (time, bytes so far,
-//! selected path, smoothed RTT on it), then a `RESULT` line, a `PATHS` line
-//! (each change of the selected path with its time), and the endpoint's
-//! counts and CPU time on `RESULT`. The listener prints a `STATS` line after
-//! each connection it served. Paths are `warren`, `relay`, `ip` or `none`.
+//! The dialer prints a `PROGRESS` line every second: time, bytes so far, the
+//! path that carried the last second's datagrams (`path`) and the one iroh
+//! selects (`selected`, `none` while iroh holds a lost Warren path for its
+//! regain and the relay carries the data), smoothed RTT, and what tells a
+//! stall's causes apart: packets QUIC declared lost and congestion events
+//! on the carrying path, its congestion window and current MTU, the tunnel's
+//! datagram budget, queue tail drops, ingress drops, forwarded-socket state
+//! changes (a re-map or a new tunnel session) and supervisor reconnects,
+//! each as a count since the previous line. Then a `RESULT` line, a `PATHS`
+//! line (each change of the carrying path with its time), and the endpoint's
+//! counts on `RESULT`, CPU time included, also as spent over the transfer
+//! alone. The listener prints a `STATS` line after each connection it served,
+//! with the CPU that connection cost. Paths are `warren`, `relay`, `ip` or
+//! `none` (nothing moved).
 //! The `PEER` line carries the peer's public address on its exit: it is the
 //! rendezvous, so it is printed, and nothing else is.
 
@@ -89,42 +98,134 @@ enum Mode {
 
 /// The endpoint under test, whichever mode built it.
 enum Peer {
-    Warren(WarrenEndpoint),
+    Warren(WarrenEndpoint, Arc<Health>),
     Plain(Endpoint),
+}
+
+/// What the tunnel and the forwarded socket did, counted as it happens.
+#[derive(Default)]
+struct Health {
+    /// The tunnel's datagram budget now (0: none).
+    budget: AtomicU64,
+    budget_changes: AtomicU64,
+    /// Forwarded-socket state changes: down, re-mapped, a new address.
+    socket_changes: AtomicU64,
+    /// Supervisor reconnects (a new tunnel session).
+    reconnects: AtomicU64,
+}
+
+impl Health {
+    /// Follows the socket's state and budget and the supervisor's state.
+    fn follow(
+        self: &Arc<Self>,
+        mut state: watch::Receiver<warren_sdk::UdpSocketState>,
+        mut budget: watch::Receiver<Option<usize>>,
+        mut tunnel: watch::Receiver<ConnectionState>,
+    ) {
+        let health = Arc::clone(self);
+        tokio::spawn(async move {
+            let set = |b: Option<usize>| {
+                health
+                    .budget
+                    .store(b.map_or(0, |b| b as u64), Ordering::Relaxed);
+            };
+            set(*budget.borrow_and_update());
+            state.borrow_and_update();
+            tunnel.borrow_and_update();
+            loop {
+                tokio::select! {
+                    changed = state.changed() => {
+                        if changed.is_err() { return; }
+                        health.socket_changes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    changed = budget.changed() => {
+                        if changed.is_err() { return; }
+                        set(*budget.borrow_and_update());
+                        health.budget_changes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    changed = tunnel.changed() => {
+                        if changed.is_err() { return; }
+                        if *tunnel.borrow_and_update() == ConnectionState::Connected {
+                            health.reconnects.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Counters sampled once a second, reported as differences.
+#[derive(Default, Clone, Copy)]
+struct Sample {
+    lost: u64,
+    congestion: u64,
+    tail: u64,
+    ingress: u64,
+    socket: u64,
+    budget_changes: u64,
+    reconnects: u64,
 }
 
 impl Peer {
     fn endpoint(&self) -> &Endpoint {
         match self {
-            Peer::Warren(ep) => ep.endpoint(),
+            Peer::Warren(ep, _) => ep.endpoint(),
             Peer::Plain(ep) => ep,
         }
     }
 
     fn addr(&self) -> EndpointAddr {
         match self {
-            Peer::Warren(ep) => ep.addr(),
+            Peer::Warren(ep, _) => ep.addr(),
             Peer::Plain(ep) => ep.addr(),
         }
     }
 
     async fn connect(&self, addr: EndpointAddr) -> Result<Connection, Box<dyn std::error::Error>> {
         Ok(match self {
-            Peer::Warren(ep) => ep.connect(addr, ALPN).await?,
+            Peer::Warren(ep, _) => ep.connect(addr, ALPN).await?,
             Peer::Plain(ep) => ep.connect(addr, ALPN).await?,
         })
     }
 
     fn add_peer_addr(&self, addr: EndpointAddr) {
-        if let Peer::Warren(ep) = self {
+        if let Peer::Warren(ep, _) = self {
             ep.add_peer_addr(addr);
+        }
+    }
+
+    /// The endpoint's and the tunnel's counters now.
+    fn sample(&self, conn: &Connection, carrying: Option<iroh::endpoint::PathId>) -> Sample {
+        let mut out = Sample::default();
+        if let Some(stats) = carrying.and_then(|id| path_stats(conn, id)) {
+            out.lost = stats.lost_packets;
+            out.congestion = stats.congestion_events;
+        }
+        if let Peer::Warren(ep, health) = self {
+            out.tail = ep.tail_dropped();
+            out.ingress = ep.ingress_dropped();
+            out.socket = health.socket_changes.load(Ordering::Relaxed);
+            out.budget_changes = health.budget_changes.load(Ordering::Relaxed);
+            out.reconnects = health.reconnects.load(Ordering::Relaxed);
+        }
+        out
+    }
+
+    fn budget(&self) -> String {
+        match self {
+            Peer::Warren(_, health) => match health.budget.load(Ordering::Relaxed) {
+                0 => "-".to_owned(),
+                b => b.to_string(),
+            },
+            Peer::Plain(_) => "-".to_owned(),
         }
     }
 
     /// `dns=<n> ingress_drops=<n> tail_drops=<n> cpu_user_ms=<n> cpu_sys_ms=<n>`.
     fn counts(&self) -> String {
         let (dns, ingress, tail) = match self {
-            Peer::Warren(ep) => (
+            Peer::Warren(ep, _) => (
                 ep.dns_attempts().to_string(),
                 ep.ingress_dropped().to_string(),
                 ep.tail_dropped().to_string(),
@@ -150,6 +251,19 @@ fn cpu_ms() -> Option<(u64, u64)> {
     let user: u64 = fields.get(11)?.parse().ok()?;
     let sys: u64 = fields.get(12)?.parse().ok()?;
     Some((user * 10, sys * 10))
+}
+
+/// `cpu_<label>_user_ms=<n> cpu_<label>_sys_ms=<n>`: what this process spent
+/// since `start` was read.
+fn cpu_spent(start: Option<(u64, u64)>, label: &str) -> String {
+    match (start, cpu_ms()) {
+        (Some((u0, s0)), Some((u1, s1))) => format!(
+            "cpu_{label}_user_ms={} cpu_{label}_sys_ms={}",
+            u1.saturating_sub(u0),
+            s1.saturating_sub(s0)
+        ),
+        _ => format!("cpu_{label}_user_ms=- cpu_{label}_sys_ms=-"),
+    }
 }
 
 /// A plane with no forwarded socket and a budget too small for QUIC: the
@@ -190,6 +304,7 @@ impl std::fmt::Debug for Serve {
 
 impl ProtocolHandler for Serve {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let cpu_at_start = cpu_ms();
         let mut streams = tokio::task::JoinSet::new();
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
             let bytes = self.bytes;
@@ -214,7 +329,11 @@ impl ProtocolHandler for Serve {
             });
         }
         while streams.join_next().await.is_some() {}
-        println!("STATS {}", (self.stats)());
+        println!(
+            "STATS {} {}",
+            (self.stats)(),
+            cpu_spent(cpu_at_start, "connection")
+        );
         Ok(())
     }
 }
@@ -350,12 +469,8 @@ fn parse_peer(line: &str, mode: Mode) -> Result<EndpointAddr, String> {
     Ok(EndpointAddr::from_parts(id, addrs))
 }
 
-fn path_of(conn: &Connection) -> &'static str {
-    let paths = conn.paths();
-    let Some(selected) = paths.iter().find(|p| p.is_selected()) else {
-        return "none";
-    };
-    match selected.remote_addr() {
+fn label(addr: &TransportAddr) -> &'static str {
+    match addr {
         TransportAddr::Relay(_) => "relay",
         TransportAddr::Ip(_) => "ip",
         TransportAddr::Custom(c) if parse_warren_addr(c).is_some() => "warren",
@@ -363,11 +478,45 @@ fn path_of(conn: &Connection) -> &'static str {
     }
 }
 
-fn smoothed_rtt(conn: &Connection) -> String {
+/// The path iroh selects for this connection, `none` when it selects none
+/// (it may hold a lost Warren path for the keeper's regain while the relay,
+/// a backup path, carries the data).
+fn path_of(conn: &Connection) -> &'static str {
     conn.paths()
         .iter()
         .find(|p| p.is_selected())
-        .map_or("-".to_owned(), |p| p.rtt().as_millis().to_string())
+        .map_or("none", |p| label(p.remote_addr()))
+}
+
+fn path_stats(conn: &Connection, id: iroh::endpoint::PathId) -> Option<iroh::endpoint::PathStats> {
+    conn.paths()
+        .iter()
+        .find(|p| p.id() == id)
+        .map(|p| p.stats())
+}
+
+/// The path that carried datagrams since the previous call (the one with the
+/// most bytes moved), or `None` when nothing moved. `moved` holds each
+/// path's byte count at the previous call.
+fn carrying(
+    conn: &Connection,
+    moved: &mut std::collections::HashMap<iroh::endpoint::PathId, u64>,
+) -> Option<(iroh::endpoint::PathId, &'static str)> {
+    let mut best: Option<(u64, iroh::endpoint::PathId, &'static str)> = None;
+    for path in conn.paths().iter() {
+        let stats = path.stats();
+        let total = stats.udp_tx.bytes + stats.udp_rx.bytes;
+        let delta = total.saturating_sub(moved.insert(path.id(), total).unwrap_or(0));
+        if delta > 0 && best.is_none_or(|(b, _, _)| delta > b) {
+            best = Some((delta, path.id(), label(path.remote_addr())));
+        }
+    }
+    best.map(|(_, id, l)| (id, l))
+}
+
+fn smoothed_rtt(conn: &Connection, id: Option<iroh::endpoint::PathId>) -> String {
+    id.and_then(|id| path_stats(conn, id))
+        .map_or("-".to_owned(), |s| s.rtt.as_millis().to_string())
 }
 
 async fn stdin_line() -> Result<String, Box<dyn std::error::Error>> {
@@ -450,6 +599,7 @@ async fn build_peer(
         builder = builder.relay_mode(relay.unwrap_or(RelayMode::Disabled));
         return Ok(Peer::Plain(builder.bind().await?));
     };
+    let health = Arc::new(Health::default());
     let mut builder = if mode == Mode::Relay {
         WarrenEndpoint::builder(NoWarrenPath {
             sender: mpsc::channel(1).0,
@@ -469,6 +619,11 @@ async fn build_peer(
             },
             socket.max_datagram()
         );
+        health.follow(
+            socket.watch_state(),
+            socket.watch_max_datagram(),
+            handle.watch_state(),
+        );
         WarrenEndpoint::builder(socket)
     };
     builder = builder.alpns(vec![ALPN.to_vec()]);
@@ -484,7 +639,7 @@ async fn build_peer(
     }
     let ep = builder.bind().await?;
     eprintln!("endpoint up, path status {:?}", ep.path_status());
-    Ok(Peer::Warren(ep))
+    Ok(Peer::Warren(ep, health))
 }
 
 #[tokio::main]
@@ -517,7 +672,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(move || peer.counts()) as Arc<dyn Fn() -> String + Send + Sync>
     };
     let mut router = Router::builder(peer.endpoint().clone()).accept(ALPN, Serve { bytes, stats });
-    if let Peer::Warren(ep) = peer.as_ref() {
+    if let Peer::Warren(ep, _) = peer.as_ref() {
         router = router.accept(PATH_ALPN, ep.path_protocol());
     }
     let router = router.spawn();
@@ -546,7 +701,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", peer_line(&peer));
                 stdin_line().await?;
             }
-            dial(&peer, mode, target, bytes, &direction).await?;
+            dial(Arc::clone(&peer), mode, target, bytes, &direction).await?;
         }
         other => return Err(format!("unknown WARREN_IROH_ROLE {other}").into()),
     }
@@ -558,7 +713,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn dial(
-    peer: &Peer,
+    peer: Arc<Peer>,
     mode: Mode,
     target: EndpointAddr,
     bytes: u64,
@@ -566,55 +721,80 @@ async fn dial(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Under the default known-peers ingress, a Warren dialer with a relay and
     // a Warren address of its own first says hello over the relay.
-    let introduced = matches!(peer, Peer::Warren(ep) if ep.warren_addr().is_some())
+    let introduced = matches!(peer.as_ref(), Peer::Warren(ep, _) if ep.warren_addr().is_some())
         && target
             .addrs
             .iter()
             .any(|a| matches!(a, TransportAddr::Relay(_)))
         && target.addrs.iter().any(warren_iroh::is_warren_addr);
+    let cpu_at_start = cpu_ms();
     let t0 = Instant::now();
     let conn = peer.connect(target).await?;
     let connected = t0.elapsed();
 
-    // The selected path over time, sampled every 10 ms, and a progress line
+    // The carrying path over time, sampled every 10 ms, and a progress line
     // every second.
     let moved = Arc::new(AtomicU64::new(0));
-    let paths = Arc::new(std::sync::Mutex::new(vec![(0u128, path_of(&conn))]));
+    let paths = Arc::new(std::sync::Mutex::new(Vec::<(u128, &'static str)>::new()));
     let direct_at = Arc::new(std::sync::Mutex::new(None::<Duration>));
     let watcher = {
-        let (conn, moved, paths, direct_at) = (
+        let (conn, moved, paths, direct_at, peer) = (
             conn.clone(),
             Arc::clone(&moved),
             Arc::clone(&paths),
             Arc::clone(&direct_at),
+            Arc::clone(&peer),
         );
         tokio::spawn(async move {
             let mut last_progress = Instant::now();
+            let mut per_path = std::collections::HashMap::new();
+            let mut second = std::collections::HashMap::new();
+            let mut previous = peer.sample(&conn, None);
+            let mut last_carrying = None;
             loop {
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                let now = path_of(&conn);
-                {
+                if let Some((id, now)) = carrying(&conn, &mut per_path) {
+                    last_carrying = Some(id);
                     let mut paths = paths
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if paths.last().is_some_and(|(_, p)| *p != now) {
+                    if paths.last().is_none_or(|(_, p)| *p != now) {
                         paths.push((t0.elapsed().as_millis(), now));
                     }
-                }
-                if now == "warren" {
-                    direct_at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get_or_insert(t0.elapsed());
+                    if now == "warren" {
+                        direct_at
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get_or_insert(t0.elapsed());
+                    }
                 }
                 if last_progress.elapsed() >= Duration::from_secs(1) {
                     last_progress = Instant::now();
+                    let in_second = carrying(&conn, &mut second);
+                    let id = in_second.map(|(id, _)| id).or(last_carrying);
+                    let now = peer.sample(&conn, id);
+                    let stats = id.and_then(|id| path_stats(&conn, id));
                     println!(
-                        "PROGRESS t_ms={} bytes={} path={now} rtt_ms={}",
+                        "PROGRESS t_ms={} bytes={} path={} selected={} rtt_ms={} lost={} \
+                         congestion={} cwnd={} mtu={} budget={} tail_drops={} ingress_drops={} \
+                         socket_changes={} budget_changes={} reconnects={}",
                         t0.elapsed().as_millis(),
                         moved.load(Ordering::Relaxed),
-                        smoothed_rtt(&conn)
+                        in_second.map_or("none", |(_, l)| l),
+                        path_of(&conn),
+                        smoothed_rtt(&conn, id),
+                        now.lost.saturating_sub(previous.lost),
+                        now.congestion.saturating_sub(previous.congestion),
+                        stats.as_ref().map_or(0, |s| s.cwnd),
+                        stats.as_ref().map_or(0, |s| s.current_mtu),
+                        peer.budget(),
+                        now.tail.saturating_sub(previous.tail),
+                        now.ingress.saturating_sub(previous.ingress),
+                        now.socket.saturating_sub(previous.socket),
+                        now.budget_changes.saturating_sub(previous.budget_changes),
+                        now.reconnects.saturating_sub(previous.reconnects),
                     );
+                    previous = now;
                 }
             }
         })
@@ -663,6 +843,12 @@ async fn dial(
     watcher.abort();
 
     let got = moved.load(Ordering::Relaxed);
+    let end_path = {
+        let mut per_path = std::collections::HashMap::new();
+        let _ = carrying(&conn, &mut per_path);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        carrying(&conn, &mut per_path).map_or_else(|| path_of(&conn), |(_, l)| l)
+    };
     let (ttfb, path_first) = first
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -674,19 +860,23 @@ async fn dial(
     println!(
         "RESULT bytes={got} path_first={path_first} path_end={} connect_ms={} ttfb_ms={} \
          direct_ms={} throughput_mbps={:.1} rtt_ms={} introduced={introduced} mode={} \
-         direction={direction} {}",
-        path_of(&conn),
+         direction={direction} {} {}",
+        end_path,
         connected.as_millis(),
         ttfb.as_millis(),
         direct.map_or("never".to_owned(), |d| d.as_millis().to_string()),
         got as f64 * 8.0 / span.as_secs_f64().max(1e-9) / 1e6,
-        smoothed_rtt(&conn),
+        conn.paths()
+            .iter()
+            .find(|p| p.is_selected())
+            .map_or("-".to_owned(), |p| p.rtt().as_millis().to_string()),
         match mode {
             Mode::Warren => "warren",
             Mode::Relay => "relay",
             Mode::Plain => "plain",
         },
         peer.counts(),
+        cpu_spent(cpu_at_start, "transfer"),
     );
     let changes: Vec<String> = paths
         .lock()

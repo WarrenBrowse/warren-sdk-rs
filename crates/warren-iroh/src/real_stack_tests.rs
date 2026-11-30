@@ -426,3 +426,72 @@ async fn one_hairpinning_exit_keeps_the_path_when_a_peer_fails_over_to_it() {
     regains(&conn).await;
     assert!(!talker.is_finished(), "the stream never broke");
 }
+
+/// The in-process transfer bench: each peer on its own runtime, with named
+/// threads, so a profiler can attribute the CPU of the listener and of the
+/// dialer. `WARREN_BENCH_MB` (default 200) is echoed back, so both sides
+/// send and receive the same amount.
+#[test]
+#[ignore = "a bench, run by hand under a profiler"]
+fn bench_in_process_transfer() {
+    let runtime = |name: &str| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name(name)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    };
+    let (shared, listener_rt, dialer_rt) = (
+        runtime("bench-shared"),
+        runtime("bench-listener"),
+        runtime("bench-dialer"),
+    );
+    let (map, _relay) = shared.block_on(relay());
+    let net = Internet::default();
+    let (a_exit, b_exit) = (net.exit(E1, false, false), net.exit(E2, false, false));
+    let listener = listener_rt.block_on(StackPeer::on(&b_exit, &map));
+    let dialer = dialer_rt.block_on(StackPeer::on(&a_exit, &map));
+    let bytes: usize = std::env::var("WARREN_BENCH_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200)
+        * 1_000_000;
+    let target = listener.ep.addr();
+
+    dialer_rt.block_on(async {
+        let conn = dialer.ep.connect(target, ECHO).await.expect("connect");
+        assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+        let (mut send, mut recv) = conn.open_bi().await.expect("stream");
+        let start = std::time::Instant::now();
+        let writer = tokio::spawn(async move {
+            let chunk = vec![0x5Au8; 64 * 1024];
+            let mut left = bytes;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                send.write_all(&chunk[..n]).await.expect("write");
+                left -= n;
+            }
+            send.finish().expect("finish");
+        });
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut got = 0;
+        while let Some(n) = recv.read(&mut buf).await.expect("read") {
+            got += n;
+        }
+        writer.await.expect("writer");
+        let span = start.elapsed();
+        println!(
+            "BENCH bytes={got} secs={:.2} mbps_each_way={:.1} path={}",
+            span.as_secs_f64(),
+            got as f64 * 8.0 / span.as_secs_f64() / 1e6,
+            if is_warren_direct(&conn) {
+                "warren"
+            } else {
+                "relay"
+            }
+        );
+    });
+    drop(listener);
+    drop(dialer);
+}
