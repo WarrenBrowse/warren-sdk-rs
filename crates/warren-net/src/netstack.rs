@@ -1616,6 +1616,21 @@ where
         // The tunnel read side closed (or the engine is gone): signal down.
         let _ = alive_tx.send(false);
     });
+    // An idle tunnel moves no frame, yet its budget can change (the path
+    // under it narrows or recovers), and a consumer deciding whether a
+    // protocol fits must see that. Holds the sink weakly, so it ends with it.
+    let idle_mtu = Arc::clone(&live_mtu);
+    let idle_sink = Arc::downgrade(&sink);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let Some(sink) = idle_sink.upgrade() else {
+                return;
+            };
+            idle_mtu.store(sink.max_payload(), Ordering::Relaxed);
+        }
+    });
     let writer_mtu = Arc::clone(&live_mtu);
     tokio::spawn(async move {
         while let Some(frame) = outbound_rx.recv().await {
@@ -2044,6 +2059,29 @@ mod tests {
             "inner mtu stayed at {}",
             connector.inner_mtu()
         );
+    }
+
+    #[tokio::test]
+    async fn the_inner_mtu_follows_the_sink_budget_with_no_traffic() {
+        let budget = Arc::new(AtomicUsize::new(1280));
+        let config = NetstackConfig::new(
+            "10.66.0.2".parse().unwrap(),
+            16,
+            "10.66.0.1".parse().unwrap(),
+            1280,
+        );
+        let (connector, _alive) =
+            spawn_over_sink(Arc::new(BudgetSink(Arc::clone(&budget))), config);
+
+        budget.store(1100, Ordering::Relaxed);
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while connector.inner_mtu() != 1100 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+
+        assert!(seen.is_ok(), "an idle tunnel's budget change is seen");
     }
 
     #[test]
