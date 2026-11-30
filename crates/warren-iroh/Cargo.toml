@@ -32,6 +32,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# The live example's env readers and exit selection, shared with the daemons.
+warren-headless = { path = "../warren-headless" }
 tokio = { workspace = true, features = ["test-util"] }
 # An in-process relay server and the TLS override its self-signed certificate
 # needs, for the failover tests.

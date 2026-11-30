@@ -5461,6 +5461,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "warren-headless",
  "warren-sdk",
 ]
 
