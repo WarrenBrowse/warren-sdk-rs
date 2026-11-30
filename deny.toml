@@ -43,6 +43,13 @@ ignore = [
     # exists (the fix needs an upstream API rewrite). warren-core ignores the
     # same advisory.
     "RUSTSEC-2023-0071",
+    # curve25519-dalek 4.1.3 (AVX-512 backend miscomputes a scalar
+    # multiplication on an attacker-chosen point; patched in 5.1.0, behind an
+    # ed25519-dalek major). On 4.x that backend exists only in a nightly
+    # build, selected at runtime on an AVX-512 CPU. This workspace builds on
+    # the pinned stable toolchain, which compiles the serial or AVX2 backend,
+    # both unaffected. The engine records the same. Leaves with ed25519-dalek 3.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
