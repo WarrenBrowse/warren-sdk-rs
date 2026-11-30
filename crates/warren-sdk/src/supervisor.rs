@@ -319,6 +319,34 @@ impl SupervisedProxyHandle {
         }
     }
 
+    /// A UDP socket on forwarded tunnel-side `internal_port` that survives
+    /// reconnects and exit failover: the exit maps the port by NAT-PMP, the
+    /// socket is rebound on every epoch's netstack, and its public address is
+    /// re-learned and republished each time (see [`SupervisedUdpSocket`]).
+    ///
+    /// The mapping holds one of the wallet's port entitlements for as long
+    /// as the socket lives, like [`Self::forward_port`].
+    ///
+    /// [`SupervisedUdpSocket`]: crate::SupervisedUdpSocket
+    #[must_use]
+    pub fn forwarded_udp_socket(&self, internal_port: u16) -> crate::SupervisedUdpSocket {
+        self.forwarded_udp_socket_with_policy(
+            internal_port,
+            crate::portfollow::PortFollowConfig::default(),
+        )
+    }
+
+    /// Like [`Self::forwarded_udp_socket`], with an explicit follow policy for
+    /// the external port (see [`PortFollowConfig`](crate::PortFollowConfig)).
+    #[must_use]
+    pub fn forwarded_udp_socket_with_policy(
+        &self,
+        internal_port: u16,
+        config: crate::portfollow::PortFollowConfig,
+    ) -> crate::SupervisedUdpSocket {
+        crate::SupervisedUdpSocket::spawn(self.forwarder_rx.clone(), internal_port, config)
+    }
+
     /// Stops the supervisor and tears down the datapath.
     pub fn shutdown(self) {
         self.task.abort();

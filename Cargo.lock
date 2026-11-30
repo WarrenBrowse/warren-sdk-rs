@@ -3839,6 +3839,7 @@ dependencies = [
  "warrenguard-config",
  "warrenguard-killswitch-os",
  "warrenguard-multihop",
+ "warrenguard-natpmp-protocol",
  "warrenguard-route-split",
  "warrenguard-transport",
  "warrenguard-wire",

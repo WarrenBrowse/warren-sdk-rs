@@ -100,6 +100,7 @@ mod store;
 mod supervisor;
 #[cfg(all(unix, feature = "experimental-tun"))]
 mod tun_setup;
+mod udp_forward;
 
 #[cfg(all(unix, feature = "experimental-tun"))]
 pub use client::TunDatapathHandle;
@@ -122,6 +123,7 @@ pub use supervisor::{
     EpochEnd, EpochEndCause, MetricsReader, PacketForwarder, PortRelease, SupervisedForwardedPort,
     SupervisedPacketHandle, SupervisedProxyHandle,
 };
+pub use udp_forward::SupervisedUdpSocket;
 
 #[cfg(test)]
 mod tests;
