@@ -1180,19 +1180,44 @@ mod tests {
         );
         let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
         let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
-        wait_public(&socket, mapped(public, 50_123)).await;
+        // Every value the outcome and the address take, from the start: the
+        // refusal can be overtaken by the re-map within half a second.
         let mut outcome = socket.watch_outcome();
+        let mut address = socket.watch_public_addr();
+        let history = tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+            let mut addresses = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                tokio::select! {
+                    changed = outcome.changed() => {
+                        if changed.is_err() { break; }
+                        outcomes.push(*outcome.borrow_and_update());
+                    }
+                    changed = address.changed() => {
+                        if changed.is_err() { break; }
+                        addresses.push(*address.borrow_and_update());
+                    }
+                    () = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+            (outcomes, addresses)
+        });
 
-        let lost = tokio::time::timeout(
-            Duration::from_secs(5),
-            outcome.wait_for(|o| matches!(o, Some(PortFollowOutcome::NotAuthorized { .. }))),
-        )
-        .await
-        .is_ok();
-        assert!(lost, "the refusal reaches the outcome");
-        assert_eq!(
-            wait_public(&socket, mapped(public, 50_777)).await,
-            mapped(public, 50_777)
+        let (outcomes, addresses) = history.await.unwrap();
+
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| matches!(o, Some(PortFollowOutcome::NotAuthorized { .. }))),
+            "the refusal reaches the outcome: {outcomes:?}"
+        );
+        let first = addresses.iter().position(|a| *a == mapped(public, 50_123));
+        let cleared = addresses.iter().position(Option::is_none);
+        let again = addresses.iter().position(|a| *a == mapped(public, 50_777));
+        assert!(
+            matches!((first, cleared, again), (Some(f), Some(c), Some(g)) if f < c && c < g),
+            "mapped, cleared, mapped again: {addresses:?}"
         );
     }
 
