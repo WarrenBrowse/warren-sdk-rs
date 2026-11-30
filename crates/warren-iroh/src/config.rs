@@ -18,10 +18,14 @@
 //! - below the minimum, the transport refuses every send and stops announcing
 //!   the address: the Warren path is gone and the relay carries the
 //!   connection until the budget returns.
+//!
+//! Flow control is sized for the path too: a stream's window is what it may
+//! move per round trip, and a path through two exits has a longer round trip
+//! than the direct one the stack's defaults assume.
 
 use std::time::Duration;
 
-use iroh::endpoint::{MtuDiscoveryConfig, QuicTransportConfig};
+use iroh::endpoint::{MtuDiscoveryConfig, QuicTransportConfig, VarInt};
 
 /// The smallest UDP payload QUIC can run on (RFC 9000 section 14): a tunnel
 /// whose datagram budget is below it cannot carry a Warren path at all. The
@@ -46,6 +50,35 @@ pub const PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 /// do not kill a live path.
 pub const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
 
+/// The rate one stream is sized for, in bytes per second (1 Gbit/s).
+const WINDOW_TARGET_BYTES_PER_SECOND: u32 = 125_000_000;
+
+/// The round trip the windows are sized for. Two peers behind two exits add
+/// both client-to-exit legs to the path between the exits, so 100 ms is an
+/// ordinary Warren path, where it is a long one on the open internet.
+const WINDOW_TARGET_RTT_MS: u32 = 100;
+
+/// Flow-control credit of one stream: the target rate over the target round
+/// trip. A stream cannot move more than its window per round trip, and the
+/// QUIC stack's default (1.25 MB) held a single transfer to 137 Mbit/s at
+/// 61 ms and to 170 Mbit/s at 49 ms on real exits: the same 84 % of one
+/// window per round trip in both cases.
+pub const STREAM_RECEIVE_WINDOW: u32 = WINDOW_TARGET_BYTES_PER_SECOND / 1000 * WINDOW_TARGET_RTT_MS;
+
+/// Flow-control credit of a whole connection, one and a half stream windows:
+/// room for a second stream beside one that fills its window, and the bound
+/// on what a peer can make this endpoint buffer per connection when the
+/// application stops reading (the stack's default leaves it unbounded).
+pub const RECEIVE_WINDOW: u32 = STREAM_RECEIVE_WINDOW / 2 * 3;
+
+/// Bytes sent and not yet acknowledged, per connection: what the peer's
+/// connection window can admit, and the bound on send-side memory toward a
+/// peer that grants more credit than that.
+pub const SEND_WINDOW: u64 = 18_750_000;
+
+// A second stream must not be starved by one that fills its window.
+const _: () = assert!(RECEIVE_WINDOW > STREAM_RECEIVE_WINDOW);
+
 /// The QUIC transport configuration of a Warren endpoint: the same whatever
 /// the tunnel's budget at bind (see the module documentation).
 ///
@@ -64,6 +97,9 @@ pub fn quic_transport_config() -> QuicTransportConfig {
         .initial_mtu(floor)
         .min_mtu(floor)
         .mtu_discovery_config(Some(discovery))
+        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
+        .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+        .send_window(SEND_WINDOW)
         .build()
 }
 
@@ -79,5 +115,17 @@ mod tests {
         assert!(rendered.contains("min_mtu: 1200"), "{rendered}");
         assert!(rendered.contains("upper_bound: 1452"), "{rendered}");
         assert!(rendered.contains("interval: 60s"), "{rendered}");
+    }
+
+    #[test]
+    fn one_stream_may_fill_a_gigabit_path_and_a_connection_buffers_a_bounded_amount() {
+        let rendered = format!("{:?}", quic_transport_config());
+
+        assert!(
+            rendered.contains("stream_receive_window: 12500000"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("receive_window: 18750000"), "{rendered}");
+        assert!(rendered.contains("send_window: 18750000"), "{rendered}");
     }
 }

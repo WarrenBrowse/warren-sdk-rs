@@ -71,6 +71,15 @@
 //! included) at `trace`, and in its `dropped transmit` lines. An application
 //! that ships logs must filter the `iroh`, `iroh_relay`, `iroh_dns` and `noq`
 //! targets; this crate logs nothing itself.
+//!
+//! # Status
+//!
+//! Experimental. The keeper's bounds against a hostile peer that the
+//! application has admitted are not complete: such a peer can keep more than
+//! one control connection open, each with its reader, and can claim the
+//! forwarded port of another subscriber of its own exit as its address. Until
+//! both are closed, treat every admitted peer as able to cost this endpoint
+//! memory, and leave the crate out of a release.
 
 mod addr;
 mod bucket;
@@ -108,7 +117,7 @@ pub use addr::{
 };
 pub use config::{
     MAX_DATAGRAM_CEILING, MTU_PROBE_INTERVAL, PATH_IDLE_TIMEOUT, PATH_KEEP_ALIVE,
-    QUIC_MIN_DATAGRAM, quic_transport_config,
+    QUIC_MIN_DATAGRAM, RECEIVE_WINDOW, SEND_WINDOW, STREAM_RECEIVE_WINDOW, quic_transport_config,
 };
 pub use endpoint::{WarrenEndpoint, WarrenEndpointBuilder, WarrenIrohError, WarrenPathStatus};
 pub use ingress::IngressPolicy;
