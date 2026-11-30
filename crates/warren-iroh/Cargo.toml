@@ -38,6 +38,10 @@ thiserror = { workspace = true }
 # The in-process exits of the whole-stack tests answer NAT-PMP with the
 # engine codec.
 warrenguard-natpmp-protocol = { workspace = true }
+# The engine's NAT-PMP backend decides which of their mappings are
+# source-stable; its async calls are driven to completion in place.
+warrenguard-natpmp-server = { workspace = true }
+futures = "0.3"
 # The live example's env readers and exit selection, shared with the daemons.
 warren-headless = { path = "../warren-headless" }
 tokio = { workspace = true, features = ["test-util"] }

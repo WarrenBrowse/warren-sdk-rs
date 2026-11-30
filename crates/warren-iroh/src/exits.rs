@@ -9,9 +9,11 @@
 //!   came in on it leave from it (conntrack);
 //! - anything else a client sends leaves from a fresh public port per
 //!   destination, which only that destination can answer on;
-//! - with `stable`, a mapping requested from the mapped socket itself (the
-//!   request's UDP source port equals its internal port) is source-stable:
-//!   the socket leaves from its public port for every destination;
+//! - with `stable`, the engine's own NAT-PMP backend (bidirectional mappings,
+//!   its nft scripts recorded instead of run) decides which mappings are
+//!   source-stable: a mapping requested from the mapped socket itself (the
+//!   request's UDP source port equals its internal port) is, and its socket
+//!   leaves from its public port for every destination;
 //! - with `hairpin`, a client may reach another client's public port on the
 //!   same exit; it is seen as its own public mapping when consenting, as the
 //!   exit's IP with a random port otherwise, never as a tunnel address.
@@ -27,6 +29,110 @@ use warren_sdk::net::{NetError, NetstackConfig, PacketSink, build_udp_packet, sp
 use warrenguard_natpmp_protocol::{
     MapProto, Request, Response, ResultCode, parse_request, serialize_response,
 };
+use warrenguard_natpmp_server::nftables::{
+    BidirectionalMapping, NftExecutor, NftablesBackend, render_add_inbound_mapping,
+    render_add_mapping,
+};
+use warrenguard_natpmp_server::{PortForwardingBackend, Proto};
+
+/// Records the nft scripts the engine's backend would run.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<String>>);
+
+impl NftExecutor for Recorder {
+    fn run_script(
+        &self,
+        script: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        self.0.lock().unwrap().push(script.to_owned());
+        std::future::ready(Ok(()))
+    }
+}
+
+/// The engine's NAT-PMP backend for one exit, and what it rendered.
+struct Engine {
+    backend: NftablesBackend<Recorder>,
+    recorder: Arc<Recorder>,
+    public_ip: Ipv4Addr,
+    /// The engine's last decision per `(client, internal port)`.
+    consent: HashMap<(Ipv4Addr, u16), bool>,
+}
+
+impl Engine {
+    fn new(public_ip: Ipv4Addr) -> Self {
+        let recorder = Arc::new(Recorder::default());
+        let backend = futures::executor::block_on(NftablesBackend::with_bidirectional(
+            Arc::clone(&recorder),
+            None,
+            BidirectionalMapping::new(public_ip, "tun0"),
+        ))
+        .expect("engine backend");
+        Self {
+            backend,
+            recorder,
+            public_ip,
+            consent: HashMap::new(),
+        }
+    }
+
+    /// Hands the Map request to the engine and reads back whether the
+    /// mapping it installed rewrites the socket's source.
+    fn consents(&mut self, requester: SocketAddrV4, proto: MapProto, internal_port: u16) -> bool {
+        let proto = match proto {
+            MapProto::Udp => Proto::Udp,
+            MapProto::Tcp => Proto::Tcp,
+        };
+        let before = self.recorder.0.lock().unwrap().len();
+        let granted = futures::executor::block_on(self.backend.allocate_from(
+            requester,
+            proto,
+            internal_port,
+            0,
+            std::time::Duration::from_secs(3600),
+        ));
+        let key = (*requester.ip(), internal_port);
+        let Ok(alloc) = granted else {
+            return self.consent.get(&key).copied().unwrap_or(false);
+        };
+        let dnat_port = if internal_port == 0 {
+            alloc.external_port
+        } else {
+            internal_port
+        };
+        let args = (
+            self.backend.table().to_owned(),
+            alloc.external_port,
+            alloc.internal_ip,
+        );
+        let stable = render_add_mapping(&args.0, proto, args.1, args.2, dnat_port, self.public_ip);
+        let inbound =
+            render_add_inbound_mapping(&args.0, proto, args.1, args.2, dnat_port, self.public_ip);
+        let scripts = self.recorder.0.lock().unwrap()[before..].join("\n");
+        let decided = if scripts.contains(&stable) {
+            Some(true)
+        } else if scripts.contains(&inbound) {
+            Some(false)
+        } else {
+            None
+        };
+        let consent = decided.unwrap_or_else(|| self.consent.get(&key).copied().unwrap_or(false));
+        self.consent.insert(key, consent);
+        consent
+    }
+
+    fn release(&mut self, client: Ipv4Addr, proto: MapProto, internal_port: u16) {
+        let proto = match proto {
+            MapProto::Udp => Proto::Udp,
+            MapProto::Tcp => Proto::Tcp,
+        };
+        let _ = futures::executor::block_on(self.backend.release_by_client(
+            client,
+            internal_port,
+            proto,
+        ));
+        self.consent.remove(&(client, internal_port));
+    }
+}
 
 pub(crate) const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
 const NATPMP_PORT: u16 = 5351;
@@ -63,12 +169,13 @@ struct State {
     answers: VecDeque<Answer>,
     /// Every Map request with a non-zero lifetime, and each delete.
     maps: Vec<(SocketAddrV4, Request)>,
+    /// The engine's backend, on an exit with source-stable mappings.
+    engine: Option<Engine>,
 }
 
 /// One exit.
 pub(crate) struct Exit {
     pub(crate) ip: Ipv4Addr,
-    stable: bool,
     hairpin: bool,
     lifetime: u32,
     state: Mutex<State>,
@@ -93,12 +200,12 @@ impl Internet {
     ) -> Arc<Exit> {
         let exit = Arc::new(Exit {
             ip,
-            stable,
             hairpin,
             lifetime,
             state: Mutex::new(State {
                 next_client: 2,
                 next_port: 49_152,
+                engine: stable.then(|| Engine::new(ip)),
                 ..State::default()
             }),
             internet: self.clone(),
@@ -295,6 +402,9 @@ impl Exit {
                     if let Some(port) = state.by_socket.remove(&key) {
                         state.forwards.remove(&port);
                     }
+                    if let Some(engine) = state.engine.as_mut() {
+                        engine.release(*src.ip(), proto, internal_port);
+                    }
                     Response::Map {
                         proto,
                         result_code: ResultCode::Success,
@@ -310,10 +420,10 @@ impl Exit {
                     } else {
                         state.answers.front().copied().unwrap_or(Answer::Grant)
                     };
-                    let consent = self.stable
-                        && proto == MapProto::Udp
-                        && internal_port != 0
-                        && src.port() == internal_port;
+                    let consent = match (&answer, state.engine.as_mut()) {
+                        (Answer::Refuse(_), _) | (_, None) => false,
+                        (_, Some(engine)) => engine.consents(src, proto, internal_port),
+                    };
                     match answer {
                         Answer::Refuse(code) => {
                             if let Some(port) = state.by_socket.remove(&key) {
@@ -425,5 +535,46 @@ impl Exit {
         if let Some((tunnel, port)) = target {
             self.send_to_client(tunnel, src, SocketAddrV4::new(tunnel, port), payload);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warrenguard_natpmp_protocol::serialize_request;
+
+    fn map(internal_port: u16) -> Vec<u8> {
+        serialize_request(&Request::Map {
+            proto: MapProto::Udp,
+            internal_port,
+            suggested_external_port: 0,
+            lifetime_secs: 7200,
+        })
+    }
+
+    fn stable_forward(exit: &Exit, client: Ipv4Addr, internal_port: u16) -> bool {
+        let state = exit.state.lock().unwrap();
+        let port = state.by_socket[&(client, internal_port)];
+        state.forwards[&port].stable
+    }
+
+    #[tokio::test]
+    async fn the_engine_makes_a_mapping_requested_from_its_socket_source_stable() {
+        let exit = Internet::default().exit(Ipv4Addr::new(51, 15, 20, 1), true, false);
+        let client = Ipv4Addr::new(10, 66, 0, 2);
+
+        exit.natpmp(SocketAddrV4::new(client, 41_641), &map(41_641));
+
+        assert!(stable_forward(&exit, client, 41_641));
+    }
+
+    #[tokio::test]
+    async fn the_engine_leaves_a_mapping_requested_from_another_port_inbound_only() {
+        let exit = Internet::default().exit(Ipv4Addr::new(51, 15, 20, 1), true, false);
+        let client = Ipv4Addr::new(10, 66, 0, 2);
+
+        exit.natpmp(SocketAddrV4::new(client, 50_000), &map(41_641));
+
+        assert!(!stable_forward(&exit, client, 41_641));
     }
 }
