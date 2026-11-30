@@ -130,8 +130,9 @@ impl WarrenEndpointBuilder {
     }
 
     /// A relay map reached through `proxy`, with the tests' self-signed
-    /// certificate accepted.
-    #[cfg(test)]
+    /// certificate accepted (the leak test, which samples sockets on macOS
+    /// and Linux only).
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn test_relay_through_proxy(mut self, map: iroh::RelayMap, proxy: Url) -> Self {
         self.relay = Relay::ThroughProxy {
             mode: RelayMode::Custom(map),
