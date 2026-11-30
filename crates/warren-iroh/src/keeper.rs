@@ -44,8 +44,8 @@
 //!   one hello over the relay, and a move one on the control connection. A
 //!   hello only admits its sender's IP for a while, one slot per endpoint id,
 //!   if the application's introduction policy accepts that id or already
-//!   holds a connection with it; it never touches a route. Every hello draws
-//!   on one global budget.
+//!   holds a connection with it; it never touches a route. A hello spends
+//!   its sender's own budget, then a shared one.
 //!
 //! State is bounded (256 peers, one address of each kind per peer, 64
 //! introductions), every lookup is a hash lookup, nothing awaits under the

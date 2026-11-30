@@ -55,15 +55,28 @@ pub(crate) const INTRODUCTION_TTL: Duration = Duration::from_secs(120);
 /// Hellos accepted across all senders: a burst, then one per second.
 const HELLO_BURST: f64 = 16.0;
 const HELLO_PER_SECOND: f64 = 1.0;
+/// Hellos one endpoint id may send ahead of the shared budget: a burst, then
+/// one every ten seconds. A peer introduces each address it moves to, which
+/// happens rarely; one that repeats itself spends its own budget only.
+const PEER_HELLO_BURST: f64 = 3.0;
+const PEER_HELLOS_PER_SECOND: f64 = 0.1;
 
 struct State {
     policy: IngressPolicy,
     /// IPs admitted on behalf of peers, counted per reason that needs them.
     known: HashMap<Ipv4Addr, usize>,
-    /// One introduction per endpoint id: its IP and when it lapses.
-    introduced: HashMap<EndpointId, (Ipv4Addr, Instant)>,
+    /// One introduction per endpoint id.
+    introduced: HashMap<EndpointId, Slot>,
     /// How many live introductions name each IP.
     introduced_ips: HashMap<Ipv4Addr, usize>,
+    hellos: Bucket,
+}
+
+/// One endpoint id's introduction: its IP, when it lapses, and that id's own
+/// hello budget, which goes with the slot.
+struct Slot {
+    ip: Ipv4Addr,
+    until: Instant,
     hellos: Bucket,
 }
 
@@ -133,21 +146,36 @@ impl Ingress {
     }
 
     /// Admits `ip` for [`INTRODUCTION_TTL`] on behalf of `id`, replacing
-    /// `id`'s previous introduction. Refused when the global hello budget is
-    /// spent, or when the table is full and `id` holds no slot in it.
+    /// `id`'s previous introduction. A hello spends `id`'s own budget first,
+    /// then the shared one. Refused when either is spent, or when the table
+    /// is full and `id` holds no slot in it.
     pub(crate) fn introduce(&self, id: EndpointId, ip: Ipv4Addr) -> bool {
         let now = Instant::now();
         let mut state = self.write();
         Self::prune_locked(&mut state, now);
-        if !state.introduced.contains_key(&id) && state.introduced.len() >= MAX_INTRODUCED {
+        let own_budget = match state.introduced.get(&id) {
+            Some(slot) => slot.hellos.has(now),
+            None => state.introduced.len() < MAX_INTRODUCED,
+        };
+        if !own_budget || !state.hellos.take(now) {
             return false;
         }
-        if !state.hellos.take(now) {
-            return false;
-        }
-        if let Some((old, _)) = state.introduced.insert(id, (ip, now + INTRODUCTION_TTL)) {
-            Self::forget_ip(&mut state, old);
-        }
+        let mut hellos = match state.introduced.remove(&id) {
+            Some(old) => {
+                Self::forget_ip(&mut state, old.ip);
+                old.hellos
+            }
+            None => Bucket::new(PEER_HELLO_BURST, PEER_HELLOS_PER_SECOND),
+        };
+        hellos.take(now);
+        state.introduced.insert(
+            id,
+            Slot {
+                ip,
+                until: now + INTRODUCTION_TTL,
+                hellos,
+            },
+        );
         *state.introduced_ips.entry(ip).or_default() += 1;
         true
     }
@@ -162,8 +190,8 @@ impl Ingress {
         let lapsed: Vec<(EndpointId, Ipv4Addr)> = state
             .introduced
             .iter()
-            .filter(|(_, (_, until))| *until <= now)
-            .map(|(id, (ip, _))| (*id, *ip))
+            .filter(|(_, slot)| slot.until <= now)
+            .map(|(id, slot)| (*id, slot.ip))
             .collect();
         for (id, ip) in lapsed {
             state.introduced.remove(&id);
@@ -244,6 +272,28 @@ mod tests {
         assert!(ingress.admits(IP), "id 1's introduction stands");
         assert!(!ingress.admits(other), "id 2's previous one is gone");
         assert_eq!(ingress.len(), 2);
+    }
+
+    #[test]
+    fn one_peer_repeating_hellos_cannot_spend_the_budget_of_everyone_else() {
+        let ingress = Ingress::new(IngressPolicy::KnownPeers);
+        let mut accepted = 0;
+        for i in 0..40u32 {
+            if ingress.introduce(id(1), Ipv4Addr::from(0x2E00_0000 + i)) {
+                accepted += 1;
+            }
+        }
+
+        assert!(
+            accepted <= PEER_HELLO_BURST as usize,
+            "{accepted} hellos from one peer in one burst"
+        );
+        for seed in 2..12 {
+            assert!(
+                ingress.introduce(id(seed), Ipv4Addr::new(46, 101, 1, seed)),
+                "a stranger's first hello still finds budget"
+            );
+        }
     }
 
     #[test]
