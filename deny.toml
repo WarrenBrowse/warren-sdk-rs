@@ -50,6 +50,11 @@ ignore = [
     # the pinned stable toolchain, which compiles the serial or AVX2 backend,
     # both unaffected. The engine records the same. Leaves with ed25519-dalek 3.
     "RUSTSEC-2026-0620",
+    # chrono: unmaintained, no successor release. Reached only by the optional
+    # warren-iroh crate, through iroh's netwatch on Windows, which reads the
+    # interface table over WMI and formats its timestamps: local OS data, never
+    # bytes from the network. Goes when netwatch moves off chrono.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
@@ -75,6 +80,10 @@ allow = [
     "0BSD",
     # uniffi and its codegen dependency tree (Mozilla), the FFI binding layer.
     "MPL-2.0",
+    # Public-domain dedication of ws_stream_wasm, pharos and async_io_stream,
+    # the browser WebSocket client iroh-relay compiles only for wasm targets;
+    # reached by the optional warren-iroh crate, never built for a native one.
+    "Unlicense",
 ]
 confidence-threshold = 0.9
 

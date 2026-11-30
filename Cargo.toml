@@ -27,6 +27,7 @@ members = [
     "crates/warren-tun",
     "crates/warren-tun-core",
     "crates/warren-test-support",
+    "crates/warren-iroh",
 ]
 
 [workspace.package]

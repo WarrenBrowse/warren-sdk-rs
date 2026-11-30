@@ -62,6 +62,7 @@ portable in concept.
 | `warren-proxy` | daemon | SOCKS5 / HTTP CONNECT daemon over the supervised failover datapath, configured entirely from the environment | done |
 | `warren-bolthole-core` | gateway | The gateway's packet logic with no socket and no clock: the WireGuard-protocol responder over boringtun, the NAPT onto the exit's assigned address, the peer plan, the configuration format | done |
 | `warren-bolthole` | gateway | The async shell of the local gateway: sockets, epochs, the gate, provisioning, health and admin | done |
+| `warren-iroh` | optional | iroh over Warren: a custom iroh transport (id `0x57524E`, "WRN") on the SDK's forwarded UDP socket (`SupervisedUdpSocket`), a leak-free endpoint (no IP transport, no portmapper, refused DNS, relay only through the loopback proxy), QUIC sized from the live tunnel budget, and a keeper that regains the Warren path after exit failover. `warren-sdk` never depends on it | experimental |
 
 Every "done" crate is implemented in TDD with unit tests, golden vectors where a
 wire format is involved, and in-process end-to-end tests for the datapath. The
