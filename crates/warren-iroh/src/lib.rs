@@ -20,6 +20,31 @@
 //!   iroh 1.5 cannot do for a custom transport on its own, and accepts a
 //!   peer's address only from that peer, only once proven by a handshake.
 //!
+//! # Security goal
+//!
+//! A party that does not know your endpoint id learns nothing by scanning; a
+//! party the application's policy admits learns your one Warren address; no
+//! peer can make this endpoint hold unbounded state, run unbounded tasks, or
+//! send more than a small, rate-limited number of datagrams to an address it
+//! chose.
+//!
+//! - The ingress filter ([`IngressPolicy::KnownPeers`]) drops every Warren
+//!   datagram from an IP that is neither a peer's proven address nor
+//!   introduced, so a scan of the forwarded port gets no answer.
+//! - A stranger that knows the endpoint id can introduce itself over the
+//!   relay if [`WarrenEndpointBuilder::introductions`] accepts its id (by
+//!   default any authenticated id does), and then reach the endpoint over
+//!   Warren and see its address.
+//! - Per peer the keeper holds one address of each kind, at most one probe
+//!   and one dial-back at a time, and spends probes from token buckets that
+//!   only time refills; the peer table, the introductions and every queue are
+//!   bounded.
+//!
+//! The exit roster is not consulted: a forwarded address may sit on an exit
+//! IP the signed roster does not list (exits answer NAT-PMP with a separate
+//! forwarding IP), and the roster is held by the application's Warren
+//! client, not by the socket this crate is given.
+//!
 //! iroh 1.5 lists neither custom addresses in [`iroh::Endpoint::addr`] nor in
 //! its published records, so peers exchange [`WarrenEndpoint::addr`] out of
 //! band.
@@ -48,6 +73,7 @@
 //! targets; this crate logs nothing itself.
 
 mod addr;
+mod bucket;
 mod config;
 mod endpoint;
 mod ingress;
@@ -59,6 +85,8 @@ mod routes;
 mod selector;
 mod transport;
 
+#[cfg(test)]
+mod abuse_tests;
 #[cfg(test)]
 mod attack_tests;
 #[cfg(test)]

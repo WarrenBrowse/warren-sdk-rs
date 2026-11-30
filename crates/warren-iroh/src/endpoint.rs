@@ -17,8 +17,8 @@ use crate::addr::warren_transport_addr;
 use crate::config::{QUIC_MIN_DATAGRAM, quic_transport_config};
 use crate::ingress::IngressPolicy;
 use crate::keeper::{
-    Command, DIAL_BUDGET, Keeper, KeeperHooks, KeeperTask, PATH_ALPN, PathProtocol, introduce,
-    is_warren_direct,
+    Command, DIAL_BUDGET, IntroductionPolicy, Keeper, KeeperHooks, KeeperTask, PATH_ALPN,
+    PathProtocol, introduce, is_warren_direct,
 };
 use crate::plane::DatagramPlane;
 use crate::probe::ProbeKit;
@@ -76,6 +76,7 @@ impl std::fmt::Debug for Relay {
 pub struct WarrenEndpointBuilder {
     plane: Option<Box<dyn FnOnce(IngressPolicy) -> Arc<WarrenTransport> + Send>>,
     ingress: IngressPolicy,
+    introductions: IntroductionPolicy,
     secret_key: Option<SecretKey>,
     alpns: Vec<Vec<u8>>,
     relay: Relay,
@@ -107,6 +108,7 @@ impl WarrenEndpointBuilder {
                 WarrenTransport::with_ingress(plane, policy)
             })),
             ingress: IngressPolicy::KnownPeers,
+            introductions: Arc::new(|_| true),
             secret_key: None,
             alpns: Vec::new(),
             relay: Relay::Disabled,
@@ -123,6 +125,25 @@ impl WarrenEndpointBuilder {
     #[must_use]
     pub fn ingress(mut self, policy: IngressPolicy) -> Self {
         self.ingress = policy;
+        self
+    }
+
+    /// Which endpoint ids may introduce themselves under
+    /// [`IngressPolicy::KnownPeers`]: a peer the policy accepts gets its
+    /// Warren IP admitted for a while by one hello over the relay, so it can
+    /// reach this endpoint before the application ever talked to it.
+    ///
+    /// The default accepts any authenticated endpoint id. Under it, a party
+    /// that knows this endpoint's id and can reach its relay can have its own
+    /// exit IP admitted, then learn this endpoint's Warren address by dialing
+    /// it. An application that knows its peers in advance should accept only
+    /// their ids.
+    #[must_use]
+    pub fn introductions(
+        mut self,
+        accept: impl Fn(EndpointId) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.introductions = Arc::new(accept);
         self
     }
 
@@ -210,6 +231,7 @@ impl WarrenEndpointBuilder {
             transport.ingress(),
             names.clone(),
             lookup.clone(),
+            self.introductions,
         );
         let mut alpns = self.alpns;
         alpns.push(PATH_ALPN.to_vec());
@@ -518,7 +540,7 @@ impl WarrenEndpoint {
                     .filter(|a| matches!(a, TransportAddr::Relay(_)))
                     .cloned()
                     .collect();
-                introduce(
+                let _ = introduce(
                     &self.endpoint,
                     EndpointAddr::from_parts(addr.id, relays),
                     own,
@@ -591,6 +613,29 @@ impl WarrenEndpoint {
     #[cfg(test)]
     pub(crate) fn admits(&self, ip: std::net::Ipv4Addr) -> bool {
         self.keeper.admits(ip)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ingress_len(&self) -> usize {
+        self.keeper.ingress_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probes_started(&self) -> Vec<(EndpointId, SocketAddrV4)> {
+        self.keeper
+            .started
+            .probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dial_backs_started(&self) -> usize {
+        self.keeper
+            .started
+            .dial_backs
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

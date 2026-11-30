@@ -1,5 +1,5 @@
 //! Keeping the Warren path across exit failover, without letting anyone else
-//! steer it.
+//! steer it, fill it, or aim it.
 //!
 //! iroh 1.5 opens a path to a custom address only while a connection is being
 //! set up, sends a new connection's first datagrams along the selected path
@@ -13,32 +13,46 @@
 //!   application, held for as long as an application connection to that peer
 //!   lives. Like the application connection it holds a relay path beside the
 //!   Warren one, so it survives a failover.
-//! - **Announce.** Each side sends its own Warren address on the control
-//!   connection when it opens and every time the address actually moves,
-//!   again and again until delivered, for as long as the connection lives.
-//! - **Accept, narrowly.** An announcement counts only from a peer the
+//! - **Announce.** Each side sends its current Warren address (none when it
+//!   has none) on the control connection when it opens and every time the
+//!   address moves, until delivered, for as long as the connection lives. A
+//!   gap that gives the same address back is not a move.
+//! - **Accept, narrowly.** A peer has one forwarded socket, so one address: an
+//!   announcement carries zero or one. It counts only from a peer the
 //!   application holds a connection with on an application ALPN, only about
 //!   that peer's own address (state is keyed by the authenticated endpoint
 //!   id), and only for a global unicast IPv4 on a forwarded port. An address
-//!   another peer owns is refused.
-//! - **Prove before use.** The name iroh knows a peer under is re-pointed to
-//!   an announced address only after a QUIC handshake with that same endpoint
-//!   id completed over the new address ([`crate::probe`]).
+//!   that is another peer's name, proven address, claim or observed source is
+//!   refused, or waits while another peer's probe of it runs.
+//! - **Prove before use.** An announced address is admitted at the ingress
+//!   only once proven. For a peer the application dialed, whose name iroh
+//!   routes, the proof is a QUIC handshake with the same endpoint id over that
+//!   address alone ([`crate::probe`]), from a per-peer and a global token
+//!   bucket that only time refills. For a peer the application only accepted,
+//!   to which nothing is routed, the proof is its own connection's traffic
+//!   arriving from the announced IP; the peer's hello (below) lets that
+//!   traffic through first.
 //! - **Regain.** Once re-pointed, a control connection dialed by id goes out
 //!   along the kept Warren selection to the new address, and iroh reopens the
 //!   path on every client-side connection to that peer.
 //! - **Release.** If the peer announces it has no Warren address, or stays
 //!   unreachable over Warren past a limit, its name is withdrawn and the peer
-//!   is asked to dial back, which makes iroh select again: the relay.
+//!   is asked to dial back (at most one dial-back in flight per peer, and a
+//!   minimum interval between two), which makes iroh select the relay.
 //! - **Introduce.** Under [`crate::IngressPolicy::KnownPeers`] a peer drops
-//!   Warren datagrams from an IP it does not know, so a first contact sends a
-//!   hello over the relay first. A hello only admits its sender's IP for a
-//!   short while; it never touches a route.
+//!   Warren datagrams from an IP it does not know, so a first contact sends
+//!   one hello over the relay, and a move one on the control connection. A
+//!   hello only admits its sender's IP for a while, one slot per endpoint id,
+//!   if the application's introduction policy accepts that id or already
+//!   holds a connection with it; it never touches a route. Every hello draws
+//!   on one global budget.
 //!
-//! All state is bounded and goes with the peer's last application
+//! State is bounded (256 peers, one address of each kind per peer, 64
+//! introductions), every lookup is a hash lookup, nothing awaits under the
+//! keeper's lock, and a peer's state goes with its last application
 //! connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,6 +68,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::addr::{is_forwarded_addr, parse_warren_addr, warren_addrs, warren_transport_addr};
+use crate::bucket::Bucket;
 use crate::ingress::Ingress;
 use crate::probe::{ProbeKit, reaches};
 use crate::routes::Routes;
@@ -68,12 +83,14 @@ const MESSAGE_VERSION: u8 = 1;
 const KIND_ANNOUNCE: u8 = 1;
 const KIND_HELLO: u8 = 2;
 const KIND_POKE: u8 = 3;
-/// Most addresses one message carries.
-const MAX_ADDRS: usize = 4;
-/// Largest message read: version, kind, count, addresses.
-const MAX_MESSAGE_LEN: usize = 3 + MAX_ADDRS * 6;
-/// Most peers tracked at once; a peer beyond it gets no keeping.
+/// Largest message read: version, kind, count, one address.
+const MAX_MESSAGE_LEN: usize = 3 + 6;
+/// Most peers tracked at once.
 const MAX_PEERS: usize = 256;
+/// Depth of the queue from the hooks and the control protocol to the
+/// keeper's task; what does not fit is dropped (a closed connection is found
+/// again by the next pass, an accepted control connection is closed).
+const COMMAND_QUEUE: usize = 256;
 /// How long a peer the application named but never connected to is kept.
 const UNCONNECTED_GRACE: Duration = Duration::from_secs(60);
 
@@ -90,8 +107,19 @@ const HOLD_BUDGET: Duration = Duration::from_secs(10);
 /// How long an accepted control connection waits for an application
 /// connection from the same peer before it is closed.
 const PENDING_HOLD: Duration = Duration::from_secs(10);
-/// Probes one announced address gets before the keeper stops trying it.
-const PROBE_ATTEMPTS: u32 = 3;
+/// Most accepted control connections waiting for their peer's application
+/// connection.
+const MAX_PENDING: usize = 64;
+/// Probes per peer: a burst, then one a minute. A probe sends QUIC Initials
+/// to an address a peer only claims, so a peer may aim a few at a host of its
+/// choice, never more, whatever it announces.
+const PROBE_BURST: f64 = 3.0;
+const PROBES_PER_SECOND_PER_PEER: f64 = 1.0 / 60.0;
+/// Probes across all peers: a burst, then one every ten seconds.
+const PROBE_BURST_GLOBAL: f64 = 10.0;
+const PROBES_PER_SECOND: f64 = 0.1;
+/// Least time between two dial-backs to one peer.
+const DIAL_BACK_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a lost Warren path stays selected for a peer that does not come
 /// back (see [`crate::selector::keep_lost_warren`]).
 #[cfg(not(test))]
@@ -99,70 +127,64 @@ const LOST_LIMIT: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const LOST_LIMIT: Duration = Duration::from_secs(20);
 
-/// One control message (wire format v1: version, kind, address count, then
-/// each address as IPv4 and port in network order).
+/// Decides which endpoint ids may introduce themselves.
+pub(crate) type IntroductionPolicy = Arc<dyn Fn(EndpointId) -> bool + Send + Sync>;
+
+/// One control message (wire format v1: version, kind, address count of zero
+/// or one, then the address as IPv4 and port in network order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Message {
-    /// The sender's own Warren addresses, empty when it has none.
-    Announce(Vec<SocketAddrV4>),
+    /// The sender's own Warren address, `None` when it has none.
+    Announce(Option<SocketAddrV4>),
     /// A first contact: the sender's own Warren address, so the receiver
     /// admits its IP before the Warren path is tried.
-    Hello(Vec<SocketAddrV4>),
+    Hello(Option<SocketAddrV4>),
     /// Asks the receiver to dial a short control connection back, which makes
     /// the sender's iroh select a path again.
     Poke,
 }
 
-/// Encodes `message` (at most [`MAX_ADDRS`] addresses are kept).
+/// Encodes `message`.
 pub(crate) fn encode(message: &Message) -> Vec<u8> {
-    let (kind, addrs): (u8, &[SocketAddrV4]) = match message {
-        Message::Announce(addrs) => (KIND_ANNOUNCE, addrs),
-        Message::Hello(addrs) => (KIND_HELLO, addrs),
-        Message::Poke => (KIND_POKE, &[]),
+    let (kind, addr) = match message {
+        Message::Announce(addr) => (KIND_ANNOUNCE, *addr),
+        Message::Hello(addr) => (KIND_HELLO, *addr),
+        Message::Poke => (KIND_POKE, None),
     };
-    let addrs = &addrs[..addrs.len().min(MAX_ADDRS)];
-    let mut out = Vec::with_capacity(3 + addrs.len() * 6);
+    let mut out = Vec::with_capacity(MAX_MESSAGE_LEN);
     out.push(MESSAGE_VERSION);
     out.push(kind);
-    out.push(u8::try_from(addrs.len()).unwrap_or(0));
-    for addr in addrs {
+    out.push(u8::from(addr.is_some()));
+    if let Some(addr) = addr {
         out.extend_from_slice(&addr.ip().octets());
         out.extend_from_slice(&addr.port().to_be_bytes());
     }
     out
 }
 
-/// Decodes a control message; `None` for anything malformed (a peer's bytes
-/// are untrusted input).
+/// Decodes a control message; `None` for anything malformed, including more
+/// than one address (a peer's bytes are untrusted input).
 pub(crate) fn decode(bytes: &[u8]) -> Option<Message> {
-    let [version, kind, count, body @ ..] = bytes else {
-        return None;
+    let addr = match bytes {
+        [MESSAGE_VERSION, _, 0] => None,
+        [MESSAGE_VERSION, _, 1, a, b, c, d, p1, p2] => Some(SocketAddrV4::new(
+            Ipv4Addr::new(*a, *b, *c, *d),
+            u16::from_be_bytes([*p1, *p2]),
+        )),
+        _ => return None,
     };
-    let count = usize::from(*count);
-    if *version != MESSAGE_VERSION || count > MAX_ADDRS || body.len() != count * 6 {
-        return None;
-    }
-    let addrs: Vec<SocketAddrV4> = body
-        .chunks_exact(6)
-        .map(|c| {
-            SocketAddrV4::new(
-                Ipv4Addr::new(c[0], c[1], c[2], c[3]),
-                u16::from_be_bytes([c[4], c[5]]),
-            )
-        })
-        .collect();
-    match *kind {
-        KIND_ANNOUNCE => Some(Message::Announce(addrs)),
-        KIND_HELLO => Some(Message::Hello(addrs)),
-        KIND_POKE if addrs.is_empty() => Some(Message::Poke),
+    match bytes[1] {
+        KIND_ANNOUNCE => Some(Message::Announce(addr)),
+        KIND_HELLO => Some(Message::Hello(addr)),
+        KIND_POKE if addr.is_none() => Some(Message::Poke),
         _ => None,
     }
 }
 
-/// Encodes an announcement of `addrs`.
+/// Encodes an announcement of `addr`.
 #[cfg(test)]
 pub(crate) fn encode_announcement(addrs: &[SocketAddrV4]) -> Vec<u8> {
-    encode(&Message::Announce(addrs.to_vec()))
+    encode(&Message::Announce(addrs.first().copied()))
 }
 
 /// Whether the connection's selected path is a Warren path.
@@ -207,51 +229,66 @@ impl Retry {
 
 struct Peer {
     created: Instant,
+    /// When this peer last did something worth keeping it for; an inbound
+    /// peer with the oldest one is the first evicted from a full table.
+    last_useful: Instant,
+    /// The application dialed this peer (rather than only accepting it).
+    dialed: bool,
     /// Application connections (never the control ones).
     app: Vec<WeakConnectionHandle>,
     /// The Warren address iroh knows the peer under: the one the application
-    /// gave first. Routed to `current` by the transport.
+    /// gave. Routed to `proven` by the transport.
     name: Option<SocketAddrV4>,
-    /// Where `name` routes now: proven to reach the peer.
-    current: Option<SocketAddrV4>,
-    /// The peer's latest accepted announcement (empty: it has none).
-    announced: Vec<SocketAddrV4>,
-    /// IPs this peer has admitted at the ingress, withdrawn with it.
-    admitted: Vec<Ipv4Addr>,
+    /// The peer's one address admitted at the ingress: given by the
+    /// application, or proven by a handshake. Replaced when it changes.
+    proven: Option<SocketAddrV4>,
+    /// The peer's latest accepted announcement.
+    announced: Option<SocketAddrV4>,
+    /// The address its probe runs on.
+    probing: Option<SocketAddrV4>,
+    probes: Bucket,
     /// Since when a client-side application connection has had no Warren
     /// path.
     lost_since: Option<Instant>,
     /// The name is withdrawn and the peer must be poked until it dials back.
     release: bool,
     probe: Retry,
-    /// Probes spent on the latest announced address: a probe sends QUIC
-    /// Initials to an address the peer only claims, so a peer cannot make
-    /// this endpoint send more than a few to a host of its choice.
-    probes_spent: u32,
     regain: Retry,
     control: Retry,
     poke: Retry,
+    /// A dial-back is in flight, and when the last one started.
+    dial_back_busy: bool,
+    dial_back_at: Option<Instant>,
     /// Our announcement still has to reach this peer.
     announce_pending: bool,
+    /// Our new address still has to be introduced to this peer.
+    hello_pending: bool,
+    hello: Retry,
 }
 
 impl Peer {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, dialed: bool) -> Self {
         Self {
             created: now,
+            last_useful: now,
+            dialed,
             app: Vec::new(),
             name: None,
-            current: None,
-            announced: Vec::new(),
-            admitted: Vec::new(),
+            proven: None,
+            announced: None,
+            probing: None,
+            probes: Bucket::new(PROBE_BURST, PROBES_PER_SECOND_PER_PEER),
             lost_since: None,
             release: false,
             probe: Retry::default(),
-            probes_spent: 0,
             regain: Retry::default(),
             control: Retry::default(),
             poke: Retry::default(),
+            dial_back_busy: false,
+            dial_back_at: None,
             announce_pending: true,
+            hello_pending: false,
+            hello: Retry::default(),
         }
     }
 
@@ -266,12 +303,106 @@ impl Peer {
     }
 }
 
+/// Ingress and route changes decided under the lock, applied after it.
 #[derive(Default)]
+struct Effects {
+    admit: Vec<Ipv4Addr>,
+    withdraw: Vec<Ipv4Addr>,
+    names_add: Vec<SocketAddrV4>,
+    names_remove: Vec<SocketAddrV4>,
+    route: Vec<(SocketAddrV4, SocketAddrV4)>,
+}
+
 struct State {
     peers: HashMap<EndpointId, Peer>,
-    /// Which peer each name belongs to: a name is never taken over by another
-    /// endpoint id.
-    owners: HashMap<SocketAddrV4, EndpointId>,
+    /// Every address bound to a peer (its name, proven address, or probe):
+    /// an address bound to one endpoint id is never taken by another.
+    claims: HashMap<SocketAddrV4, EndpointId>,
+    probes: Bucket,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            peers: HashMap::new(),
+            claims: HashMap::new(),
+            probes: Bucket::new(PROBE_BURST_GLOBAL, PROBES_PER_SECOND),
+        }
+    }
+}
+
+impl State {
+    /// `id`'s entry, created when there is room. A full table makes room for
+    /// a peer the application dialed by evicting the inbound peer that was
+    /// useful longest ago; an inbound newcomer is refused.
+    fn entry(&mut self, id: EndpointId, dialed: bool, effects: &mut Effects) -> Option<&mut Peer> {
+        if !self.peers.contains_key(&id) {
+            if self.peers.len() >= MAX_PEERS {
+                if !dialed {
+                    return None;
+                }
+                let victim = self
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| !p.dialed)
+                    .min_by_key(|(_, p)| p.last_useful)
+                    .map(|(id, _)| *id)?;
+                self.remove(victim, effects);
+            }
+            self.peers.insert(id, Peer::new(Instant::now(), dialed));
+        }
+        let peer = self.peers.get_mut(&id)?;
+        peer.dialed |= dialed;
+        Some(peer)
+    }
+
+    /// `addr` reaches `id`: admit it as the peer's one proven address in
+    /// place of the previous one, and route the peer's name there.
+    fn prove(&mut self, id: EndpointId, addr: SocketAddrV4, effects: &mut Effects) {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return;
+        };
+        let old = peer.proven.replace(addr);
+        peer.probe.reset();
+        peer.regain.reset();
+        peer.lost_since = None;
+        peer.release = false;
+        peer.last_useful = Instant::now();
+        effects.admit.push(*addr.ip());
+        let name = peer.name;
+        if let Some(old) = old {
+            effects.withdraw.push(*old.ip());
+        }
+        if let Some(name) = name {
+            effects.route.push((name, addr));
+            effects.names_add.push(name);
+        }
+        if let Some(old) = old.filter(|o| Some(*o) != name && *o != addr)
+            && self.claims.get(&old) == Some(&id)
+        {
+            self.claims.remove(&old);
+        }
+        self.claims.insert(addr, id);
+    }
+
+    /// Removes `id` and everything bound to it.
+    fn remove(&mut self, id: EndpointId, effects: &mut Effects) {
+        let Some(peer) = self.peers.remove(&id) else {
+            return;
+        };
+        for addr in [peer.name, peer.proven, peer.probing].into_iter().flatten() {
+            if self.claims.get(&addr) == Some(&id) {
+                self.claims.remove(&addr);
+            }
+        }
+        if let Some(proven) = peer.proven {
+            effects.withdraw.push(*proven.ip());
+        }
+        if let Some(name) = peer.name {
+            effects.route.push((name, name));
+            effects.names_remove.push(name);
+        }
+    }
 }
 
 /// What the hooks and the control protocol ask of the keeper's task.
@@ -296,9 +427,21 @@ pub(crate) struct Keeper {
     ingress: Ingress,
     names: PeerNames,
     lookup: MemoryLookup,
-    commands: mpsc::UnboundedSender<Command>,
+    introductions: IntroductionPolicy,
+    commands: mpsc::Sender<Command>,
     /// Announcements received, refused or not (for the tests).
     received: Arc<std::sync::atomic::AtomicUsize>,
+    /// What the keeper started, for the tests that play an abuse.
+    #[cfg(test)]
+    pub(crate) started: Arc<Started>,
+}
+
+/// Probes and dial-backs started, with each probe's peer and target.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Started {
+    pub(crate) probes: Mutex<Vec<(EndpointId, SocketAddrV4)>>,
+    pub(crate) dial_backs: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Keeper {
@@ -313,8 +456,9 @@ impl Keeper {
         ingress: Ingress,
         names: PeerNames,
         lookup: MemoryLookup,
-    ) -> (Self, mpsc::UnboundedReceiver<Command>) {
-        let (commands, rx) = mpsc::unbounded_channel();
+        introductions: IntroductionPolicy,
+    ) -> (Self, mpsc::Receiver<Command>) {
+        let (commands, rx) = mpsc::channel(COMMAND_QUEUE);
         (
             Self {
                 state: Arc::default(),
@@ -322,16 +466,20 @@ impl Keeper {
                 ingress,
                 names,
                 lookup,
+                introductions,
                 commands,
                 received: Arc::default(),
+                #[cfg(test)]
+                started: Arc::default(),
             },
             rx,
         )
     }
 
-    /// Hands a command to the keeper's task; `false` once it is gone.
+    /// Hands a command to the keeper's task; `false` when it is gone or its
+    /// queue is full.
     pub(crate) fn send(&self, command: Command) -> bool {
-        self.commands.send(command).is_ok()
+        self.commands.try_send(command).is_ok()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -340,64 +488,72 @@ impl Keeper {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Runs `f` on `id`'s entry, creating it unless the table is full.
-    fn with_peer<T>(&self, id: EndpointId, f: impl FnOnce(&mut Peer) -> T) -> Option<T> {
-        let mut state = self.state();
-        if !state.peers.contains_key(&id) && state.peers.len() >= MAX_PEERS {
-            return None;
-        }
-        Some(f(state
-            .peers
-            .entry(id)
-            .or_insert_with(|| Peer::new(Instant::now()))))
-    }
-
-    /// Records Warren addresses the application gave for `id`: the first is
-    /// the name iroh will know the peer under, and every one is admitted at
-    /// the ingress. The application is trusted for what it passes; an address
-    /// another peer already owns is still refused.
-    pub(crate) fn app_supplied(&self, id: EndpointId, addrs: &[SocketAddrV4]) {
-        let mut state = self.state();
-        let free: Vec<SocketAddrV4> = addrs
-            .iter()
-            .copied()
-            .filter(|a| state.owners.get(a).is_none_or(|owner| *owner == id))
-            .collect();
-        let Some(&first) = free.first() else {
-            return;
-        };
-        if !state.peers.contains_key(&id) && state.peers.len() >= MAX_PEERS {
-            return;
-        }
-        let peer = state
-            .peers
-            .entry(id)
-            .or_insert_with(|| Peer::new(Instant::now()));
-        let mut fresh_name = None;
-        if peer.name.is_none() {
-            peer.name = Some(first);
-            peer.current = Some(first);
-            fresh_name = Some(first);
-        }
-        let mut admit = Vec::new();
-        for addr in &free {
-            if !peer.admitted.contains(addr.ip()) {
-                peer.admitted.push(*addr.ip());
-                admit.push(*addr.ip());
-            }
-        }
-        if let Some(name) = fresh_name {
-            state.owners.insert(name, id);
-        }
-        drop(state);
-        for ip in admit {
+    /// Applies what a locked section decided, after the lock is released.
+    fn apply(&self, effects: Effects) {
+        for ip in effects.admit {
             self.ingress.admit(ip);
         }
-        if let Some(name) = fresh_name {
-            self.names
+        for ip in effects.withdraw {
+            self.ingress.withdraw(ip);
+        }
+        for (name, target) in effects.route {
+            self.routes.point(name, target);
+        }
+        if !effects.names_add.is_empty() || !effects.names_remove.is_empty() {
+            let mut names = self
+                .names
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(name);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for name in effects.names_remove {
+                names.remove(&name);
+            }
+            for name in effects.names_add {
+                names.insert(name);
+            }
+        }
+    }
+
+    /// Records the Warren address the application gave for `id`: the name
+    /// iroh will know the peer under, and its admitted address. The
+    /// application is trusted for what it passes (one address: the first); an
+    /// address bound to another peer is still refused.
+    pub(crate) fn app_supplied(&self, id: EndpointId, addrs: &[SocketAddrV4]) {
+        let Some(&addr) = addrs.first() else {
+            return;
+        };
+        let mut effects = Effects::default();
+        let fresh = {
+            let mut state = self.state();
+            if state.claims.get(&addr).is_some_and(|owner| *owner != id) {
+                return;
+            }
+            let Some(peer) = state.entry(id, true, &mut effects) else {
+                drop(state);
+                self.apply(effects);
+                return;
+            };
+            peer.last_useful = Instant::now();
+            if peer.name.is_some() {
+                None
+            } else {
+                peer.name = Some(addr);
+                let old = peer.proven.replace(addr);
+                if let Some(old) = old {
+                    effects.withdraw.push(*old.ip());
+                }
+                effects.admit.push(*addr.ip());
+                effects.names_add.push(addr);
+                if let Some(old) = old.filter(|o| *o != addr)
+                    && state.claims.get(&old) == Some(&id)
+                {
+                    state.claims.remove(&old);
+                }
+                state.claims.insert(addr, id);
+                Some(addr)
+            }
+        };
+        self.apply(effects);
+        if let Some(name) = fresh {
             self.lookup
                 .add_endpoint_info(EndpointAddr::from_parts(id, [warren_transport_addr(name)]));
         }
@@ -413,15 +569,25 @@ impl Keeper {
         let id = conn.remote_id();
         let handle = conn.weak_handle();
         let watched = handle.clone();
-        let registered = self.with_peer(id, |peer| {
-            peer.app.push(handle);
-            peer.announce_pending = true;
-        });
-        if registered.is_some() {
+        let mut effects = Effects::default();
+        let registered = {
+            let mut state = self.state();
+            match state.entry(id, conn.side().is_client(), &mut effects) {
+                Some(peer) => {
+                    peer.app.push(handle);
+                    peer.announce_pending = true;
+                    peer.last_useful = Instant::now();
+                    true
+                }
+                None => false,
+            }
+        };
+        self.apply(effects);
+        if registered {
             let commands = self.commands.clone();
             tokio::spawn(async move {
                 let _ = watched.closed().await;
-                let _ = commands.send(Command::Closed(id));
+                let _ = commands.try_send(Command::Closed(id));
             });
         }
     }
@@ -434,123 +600,117 @@ impl Keeper {
             .is_some_and(|p| !p.live_app().is_empty())
     }
 
-    /// Handles one control message `from` sent us.
-    fn on_message(&self, from: EndpointId, message: Message) {
-        match message {
-            Message::Hello(addrs) => {
-                // A hello admits its sender's IP for a while and nothing else.
-                if let Some(addr) = addrs.into_iter().find(|a| is_forwarded_addr(*a)) {
-                    self.ingress.introduce(*addr.ip());
-                }
-            }
-            Message::Announce(addrs) => self.on_announce(from, &addrs),
-            Message::Poke => {}
+    /// A hello: admits the sender's IP for a while if the application's
+    /// policy accepts the sender, or already holds a connection with it (a
+    /// peer that moved introduces its new address).
+    fn on_hello(&self, from: EndpointId, addr: Option<SocketAddrV4>) {
+        if let Some(addr) = addr.filter(|a| is_forwarded_addr(*a))
+            && ((self.introductions)(from) || self.has_app(from))
+        {
+            self.ingress.introduce(from, *addr.ip());
         }
     }
 
-    fn on_announce(&self, from: EndpointId, addrs: &[SocketAddrV4]) {
+    fn on_announce(&self, from: EndpointId, addr: Option<SocketAddrV4>) {
         self.received
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut state = self.state();
-        let owners = state.owners.clone();
-        let Some(peer) = state.peers.get_mut(&from) else {
-            return;
-        };
-        if peer.live_app().is_empty() {
-            return;
-        }
-        let accepted: Vec<SocketAddrV4> = addrs
-            .iter()
-            .copied()
-            .filter(|a| is_forwarded_addr(*a))
-            .filter(|a| owners.get(a).is_none_or(|owner| *owner == from))
-            .take(MAX_ADDRS)
-            .collect();
-        let mut admit = Vec::new();
-        for addr in &accepted {
-            if !peer.admitted.contains(addr.ip()) {
-                peer.admitted.push(*addr.ip());
-                admit.push(*addr.ip());
+        let mut effects = Effects::default();
+        {
+            let mut state = self.state();
+            let taken = addr.is_some_and(|a| state.claims.get(&a).is_some_and(|o| *o != from));
+            let Some(peer) = state.peers.get_mut(&from) else {
+                return;
+            };
+            if peer.live_app().is_empty() || addr.is_some_and(|a| !is_forwarded_addr(a)) || taken {
+                return;
+            }
+            peer.last_useful = Instant::now();
+            peer.announced = addr;
+            peer.probe.reset();
+            peer.regain.reset();
+            if addr.is_none()
+                && let Some(name) = peer.name
+            {
+                // The peer has no Warren address now: stop holding its lost
+                // path.
+                peer.release = true;
+                effects.names_remove.push(name);
             }
         }
-        if peer.announced.first() != accepted.first() {
-            peer.probes_spent = 0;
-        }
-        peer.announced = accepted;
-        if addrs.is_empty() {
-            // The peer has no Warren address now: stop holding its lost path.
-            peer.release = peer.name.is_some();
-        }
-        peer.probe.reset();
-        peer.regain.reset();
-        drop(state);
-        for ip in admit {
-            self.ingress.admit(ip);
-        }
-        if addrs.is_empty()
-            && let Some(name) = self.name_of(from)
+        self.apply(effects);
+    }
+
+    /// A probe of `addr` for `id` ended; `reached` when it proved the address.
+    fn probe_done(&self, id: EndpointId, addr: SocketAddrV4, reached: bool) {
+        let mut effects = Effects::default();
         {
-            self.withdraw_name(name);
+            let mut state = self.state();
+            let Some(peer) = state.peers.get_mut(&id) else {
+                return;
+            };
+            if peer.probing != Some(addr) {
+                return;
+            }
+            peer.probing = None;
+            peer.probe.busy = false;
+            if reached {
+                state.prove(id, addr, &mut effects);
+            } else if peer.name != Some(addr)
+                && peer.proven != Some(addr)
+                && state.claims.get(&addr) == Some(&id)
+            {
+                state.claims.remove(&addr);
+            }
+        }
+        self.apply(effects);
+    }
+
+    /// Asks the task to dial `from` back, unless one is in flight or the last
+    /// started too recently.
+    fn request_dial_back(&self, from: EndpointId) {
+        {
+            let mut state = self.state();
+            let Some(peer) = state.peers.get_mut(&from) else {
+                return;
+            };
+            let now = Instant::now();
+            if peer.live_app().is_empty()
+                || peer.dial_back_busy
+                || peer
+                    .dial_back_at
+                    .is_some_and(|at| now < at + DIAL_BACK_INTERVAL)
+            {
+                return;
+            }
+            peer.dial_back_busy = true;
+            peer.dial_back_at = Some(now);
+        }
+        if !self.send(Command::DialBack(from)) {
+            self.dial_back_done(from);
         }
     }
 
-    fn name_of(&self, id: EndpointId) -> Option<SocketAddrV4> {
-        self.state().peers.get(&id).and_then(|p| p.name)
-    }
-
-    /// Stops holding a lost Warren selection on `name`.
-    fn withdraw_name(&self, name: SocketAddrV4) {
-        self.names
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&name);
-    }
-
-    /// A probe proved `addr` reaches `id`: route its name there.
-    fn proven(&self, id: EndpointId, addr: SocketAddrV4) {
-        let mut state = self.state();
-        let Some(peer) = state.peers.get_mut(&id) else {
-            return;
-        };
-        let Some(name) = peer.name else {
-            return;
-        };
-        peer.current = Some(addr);
-        peer.probe.reset();
-        peer.regain.reset();
-        peer.lost_since = None;
-        peer.release = false;
-        drop(state);
-        self.routes.point(name, addr);
-        self.names
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name);
+    fn dial_back_done(&self, id: EndpointId) {
+        if let Some(peer) = self.state().peers.get_mut(&id) {
+            peer.dial_back_busy = false;
+        }
     }
 
     /// Forgets `id` once its last application connection is gone.
     fn forget_if_idle(&self, id: EndpointId, force: bool) {
-        let mut state = self.state();
-        let Some(peer) = state.peers.get_mut(&id) else {
-            return;
-        };
-        if !force && (!peer.live_app().is_empty() || peer.created.elapsed() < UNCONNECTED_GRACE) {
-            return;
+        let mut effects = Effects::default();
+        {
+            let mut state = self.state();
+            let Some(peer) = state.peers.get_mut(&id) else {
+                return;
+            };
+            if !force && (!peer.live_app().is_empty() || peer.created.elapsed() < UNCONNECTED_GRACE)
+            {
+                return;
+            }
+            state.remove(id, &mut effects);
         }
-        let Some(peer) = state.peers.remove(&id) else {
-            return;
-        };
-        if let Some(name) = peer.name {
-            state.owners.remove(&name);
-        }
-        drop(state);
-        for ip in &peer.admitted {
-            self.ingress.withdraw(*ip);
-        }
-        if let Some(name) = peer.name {
-            self.routes.point(name, name);
-            self.withdraw_name(name);
-        }
+        self.apply(effects);
     }
 
     #[cfg(test)]
@@ -561,6 +721,11 @@ impl Keeper {
     #[cfg(test)]
     pub(crate) fn received(&self) -> usize {
         self.received.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ingress_len(&self) -> usize {
+        self.ingress.len()
     }
 
     #[cfg(test)]
@@ -580,7 +745,7 @@ impl EndpointHooks for KeeperHooks {
         alpn: &'a [u8],
     ) -> BeforeConnectOutcome {
         if alpn != PATH_ALPN {
-            let addrs: Vec<SocketAddrV4> = warren_addrs(&remote_addr.addrs).collect();
+            let addrs: Vec<SocketAddrV4> = warren_addrs(&remote_addr.addrs).take(1).collect();
             if !addrs.is_empty() {
                 self.0.app_supplied(remote_addr.id, &addrs);
             }
@@ -603,7 +768,8 @@ pub struct PathProtocol(pub(crate) Keeper);
 
 impl ProtocolHandler for PathProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let _ = self.0.commands.send(Command::Accepted(connection));
+        // A full queue drops the connection, which closes it.
+        let _ = self.0.send(Command::Accepted(connection));
         Ok(())
     }
 }
@@ -621,20 +787,25 @@ async fn send_message(conn: &Connection, message: &Message) -> bool {
     matches!(tokio::time::timeout(DIAL_BUDGET, send).await, Ok(Some(())))
 }
 
-/// Reads every message the peer sends on `conn` until it closes.
+/// Reads every message the peer sends on `conn` until it closes. One hello
+/// per connection counts, except from a peer the application holds a
+/// connection with: it introduces each new address it moves to.
 async fn read_messages(conn: Connection, keeper: Keeper) {
     let from = conn.remote_id();
+    let mut hello_seen = false;
     while let Ok(mut stream) = conn.accept_uni().await {
         let Ok(bytes) = stream.read_to_end(MAX_MESSAGE_LEN).await else {
             continue;
         };
-        let Some(message) = decode(&bytes) else {
-            continue;
-        };
-        if message == Message::Poke && keeper.has_app(from) {
-            let _ = keeper.commands.send(Command::DialBack(from));
+        match decode(&bytes) {
+            Some(Message::Hello(addr)) if !hello_seen || keeper.has_app(from) => {
+                hello_seen = true;
+                keeper.on_hello(from, addr);
+            }
+            Some(Message::Announce(addr)) => keeper.on_announce(from, addr),
+            Some(Message::Poke) => keeper.request_dial_back(from),
+            _ => {}
         }
-        keeper.on_message(from, message);
     }
 }
 
@@ -644,7 +815,7 @@ async fn read_messages(conn: Connection, keeper: Keeper) {
 pub(crate) struct KeeperTask {
     pub(crate) endpoint: Endpoint,
     pub(crate) keeper: Keeper,
-    pub(crate) commands: mpsc::UnboundedReceiver<Command>,
+    pub(crate) commands: mpsc::Receiver<Command>,
     pub(crate) kit: ProbeKit,
     pub(crate) own: watch::Receiver<Option<SocketAddrV4>>,
     pub(crate) can_dial: watch::Receiver<bool>,
@@ -657,7 +828,8 @@ enum Done {
     Control(EndpointId, Option<Connection>),
     Announce(EndpointId, bool),
     Poke(EndpointId, bool),
-    DialBack,
+    Hello(EndpointId, bool),
+    DialBack(EndpointId),
 }
 
 impl KeeperTask {
@@ -666,13 +838,19 @@ impl KeeperTask {
         let mut pending: Vec<(Connection, Instant)> = Vec::new();
         let mut readers: JoinSet<()> = JoinSet::new();
         let mut jobs: JoinSet<Done> = JoinSet::new();
-        let mut last_broadcast: Option<SocketAddrV4> = None;
+        // The last address announced, for change detection only: what an
+        // announcement says is the address at the time it is sent.
+        let mut last_announced: Option<SocketAddrV4> = None;
         let mut tick = tokio::time::interval(TICK);
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
                     None => return,
                     Some(Command::Accepted(conn)) => {
+                        if pending.len() >= MAX_PENDING {
+                            conn.close(0u32.into(), b"");
+                            continue;
+                        }
                         readers.spawn(read_messages(conn.clone(), self.keeper.clone()));
                         pending.push((conn, Instant::now() + PENDING_HOLD));
                     }
@@ -690,21 +868,24 @@ impl KeeperTask {
                         }
                     }
                     Some(Command::DialBack(id)) => {
-                        {
-                            let endpoint = self.endpoint.clone();
-                            jobs.spawn(async move {
-                                if let Ok(Ok(conn)) = tokio::time::timeout(
-                                    DIAL_BUDGET,
-                                    endpoint.connect(EndpointAddr::from_parts(id, []), PATH_ALPN),
-                                )
-                                .await
-                                {
-                                    tokio::time::sleep(Duration::from_millis(200)).await;
-                                    conn.close(0u32.into(), b"");
-                                }
-                                Done::DialBack
-                            });
-                        }
+                        #[cfg(test)]
+                        self.keeper
+                            .started
+                            .dial_backs
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let endpoint = self.endpoint.clone();
+                        jobs.spawn(async move {
+                            if let Ok(Ok(conn)) = tokio::time::timeout(
+                                DIAL_BUDGET,
+                                endpoint.connect(EndpointAddr::from_parts(id, []), PATH_ALPN),
+                            )
+                            .await
+                            {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                conn.close(0u32.into(), b"");
+                            }
+                            Done::DialBack(id)
+                        });
                     }
                 },
                 Some(done) = jobs.join_next(), if !jobs.is_empty() => {
@@ -714,21 +895,25 @@ impl KeeperTask {
                 }
                 Some(_) = readers.join_next(), if !readers.is_empty() => {}
                 _ = tick.tick() => {
-                    let own = *self.own.borrow();
-                    // Announce only a real move: the same address coming back
-                    // after a tunnel gap is not one.
-                    if let Some(addr) = own
-                        && last_broadcast != Some(addr)
+                    // A move is announced and introduced; a tunnel gap that
+                    // gives the same address back is not a move.
+                    if let Some(own) = *self.own.borrow()
+                        && last_announced != Some(own)
                     {
-                        last_broadcast = Some(addr);
+                        // A first address is introduced by `connect`.
+                        let moved = last_announced.is_some();
+                        last_announced = Some(own);
                         let mut state = self.keeper.state();
                         for peer in state.peers.values_mut() {
                             peer.announce_pending = true;
+                            peer.hello_pending = moved;
+                            peer.hello.reset();
                             peer.regain.reset();
                         }
                     }
+                    self.keeper.ingress.prune();
                     self.promote_pending(&mut controls, &mut pending);
-                    self.work(&controls, &mut jobs, last_broadcast);
+                    self.work(&controls, &mut jobs);
                 }
             }
         }
@@ -743,11 +928,11 @@ impl KeeperTask {
         if let Some(old) = controls.insert(id, conn) {
             old.close(0u32.into(), b"");
         }
-        self.keeper.with_peer(id, |peer| {
+        if let Some(peer) = self.keeper.state().peers.get_mut(&id) {
             peer.announce_pending = true;
             peer.control.reset();
             peer.control.busy = false;
-        });
+        }
     }
 
     /// Keeps an accepted control connection once the same peer holds an
@@ -779,54 +964,87 @@ impl KeeperTask {
 
     fn on_done(&self, controls: &mut HashMap<EndpointId, Connection>, done: Done) {
         match done {
-            Done::Probe(id, addr, reached) => {
-                if reached {
-                    self.keeper.proven(id, addr);
-                }
-                self.keeper.with_peer(id, |p| p.probe.busy = false);
-            }
+            Done::Probe(id, addr, reached) => self.keeper.probe_done(id, addr, reached),
             Done::Regain(id) => {
-                self.keeper.with_peer(id, |p| p.regain.busy = false);
+                if let Some(p) = self.keeper.state().peers.get_mut(&id) {
+                    p.regain.busy = false;
+                }
             }
             Done::Control(id, conn) => {
-                self.keeper.with_peer(id, |p| p.control.busy = false);
+                if let Some(p) = self.keeper.state().peers.get_mut(&id) {
+                    p.control.busy = false;
+                }
                 if let Some(conn) = conn {
                     self.adopt(controls, id, conn);
                 }
             }
             Done::Announce(id, delivered) => {
-                self.keeper.with_peer(id, |p| {
-                    p.announce_pending = !delivered;
-                });
+                if let Some(p) = self.keeper.state().peers.get_mut(&id) {
+                    p.announce_pending |= !delivered;
+                }
             }
             Done::Poke(id, delivered) => {
-                self.keeper.with_peer(id, |p| {
+                if let Some(p) = self.keeper.state().peers.get_mut(&id) {
                     p.poke.busy = false;
                     if delivered {
                         p.release = false;
                         p.lost_since = None;
                     }
-                });
+                }
             }
-            Done::DialBack => {}
+            Done::Hello(id, delivered) => {
+                if let Some(p) = self.keeper.state().peers.get_mut(&id) {
+                    p.hello.busy = false;
+                    if delivered {
+                        p.hello_pending = false;
+                    }
+                }
+            }
+            Done::DialBack(id) => self.keeper.dial_back_done(id),
         }
     }
 
     /// One pass over the peers, starting whatever is due. The table is
-    /// bounded ([`MAX_PEERS`]) and the lock is held only to plan; every dial,
-    /// probe and send runs outside it.
-    fn work(
-        &self,
-        controls: &HashMap<EndpointId, Connection>,
-        jobs: &mut JoinSet<Done>,
-        own: Option<SocketAddrV4>,
-    ) {
+    /// bounded ([`MAX_PEERS`]); the lock is held only to plan, never across
+    /// an await, and the addresses other peers are seen from are gathered
+    /// outside it.
+    fn work(&self, controls: &HashMap<EndpointId, Connection>, jobs: &mut JoinSet<Done>) {
         let now = Instant::now();
         let can_dial = *self.can_dial.borrow();
+        let own = *self.own.borrow();
+        // Where each peer's Warren paths are seen from: an address another
+        // peer's traffic comes from is never probed for someone else, and a
+        // peer's own traffic arriving from the IP it announced proves it holds
+        // that IP.
+        let snapshot: Vec<(EndpointId, Vec<Connection>)> = {
+            let mut state = self.keeper.state();
+            state
+                .peers
+                .iter_mut()
+                .map(|(id, p)| (*id, p.live_app()))
+                .collect()
+        };
+        let mut observed: HashMap<SocketAddrV4, EndpointId> = HashMap::new();
+        let mut seen_ips: HashSet<(EndpointId, Ipv4Addr)> = HashSet::new();
+        for (id, conns) in &snapshot {
+            for conn in conns {
+                for path in conn.paths().iter() {
+                    if let TransportAddr::Custom(custom) = path.remote_addr()
+                        && let Some(addr) = parse_warren_addr(custom)
+                    {
+                        observed.insert(addr, *id);
+                        seen_ips.insert((*id, *addr.ip()));
+                    }
+                }
+            }
+        }
         let mut idle = Vec::new();
         let mut plan: Vec<(EndpointId, Job)> = Vec::new();
+        let mut adopt: Vec<(EndpointId, SocketAddrV4)> = Vec::new();
+        let mut effects = Effects::default();
         {
-            let mut state = self.keeper.state();
+            let mut guard = self.keeper.state();
+            let state = &mut *guard;
             for (id, peer) in &mut state.peers {
                 let app = peer.live_app();
                 if app.is_empty() {
@@ -842,6 +1060,13 @@ impl KeeperTask {
                     plan.push((*id, Job::Control));
                 }
                 if let Some(control) = control {
+                    if peer.hello_pending
+                        && let Some(own) = own
+                        && peer.hello.due(now)
+                    {
+                        peer.hello.start(now);
+                        plan.push((*id, Job::Hello(control.clone(), own)));
+                    }
                     if peer.announce_pending {
                         peer.announce_pending = false;
                         plan.push((*id, Job::Announce(control.clone(), own)));
@@ -862,17 +1087,48 @@ impl KeeperTask {
                     let since = *peer.lost_since.get_or_insert(now);
                     if since.elapsed() >= LOST_LIMIT && !peer.release {
                         peer.release = true;
+                        if let Some(name) = peer.name {
+                            effects.names_remove.push(name);
+                        }
                     }
                 }
-                if let (Some(_), Some(&announced)) = (peer.name, peer.announced.first())
-                    && peer.current != Some(announced)
-                    && can_dial
-                    && peer.probe.due(now)
-                    && peer.probes_spent < PROBE_ATTEMPTS
+                if let Some(announced) = peer.announced
+                    && peer.proven != Some(announced)
                 {
-                    peer.probe.start(now);
-                    peer.probes_spent += 1;
-                    plan.push((*id, Job::Probe(announced)));
+                    let claimed_by_other = state
+                        .claims
+                        .get(&announced)
+                        .is_some_and(|owner| owner != id);
+                    let seen_from_other = observed.get(&announced).is_some_and(|o| o != id);
+                    let clock = now.into_std();
+                    if peer.name.is_none() {
+                        // Nothing is routed to a peer we only accepted: its
+                        // address is admitted once its own connection runs
+                        // from that IP, which the ingress let through only
+                        // because the peer introduced it.
+                        if seen_ips.contains(&(*id, *announced.ip())) && !claimed_by_other {
+                            adopt.push((*id, announced));
+                        }
+                    } else if peer.probing.is_none()
+                        && can_dial
+                        && peer.probe.due(now)
+                        // Our own new address is introduced first, or the
+                        // peer drops the probe and the token is lost.
+                        && !(peer.hello_pending && own.is_some())
+                        // A claimant of an address bound to another peer
+                        // waits: no token is spent, and the address is never
+                        // probed while it stays bound elsewhere.
+                        && !claimed_by_other
+                        && !seen_from_other
+                        && peer.probes.has(clock)
+                        && state.probes.take(clock)
+                    {
+                        peer.probes.take(clock);
+                        peer.probe.start(now);
+                        peer.probing = Some(announced);
+                        state.claims.insert(announced, *id);
+                        plan.push((*id, Job::Probe(announced)));
+                    }
                 }
                 if !direct
                     && we_dialed
@@ -887,24 +1143,16 @@ impl KeeperTask {
                     plan.push((*id, Job::Regain(clients)));
                 }
             }
+            for (id, addr) in adopt {
+                state.prove(id, addr, &mut effects);
+            }
         }
+        self.keeper.apply(effects);
         for id in idle {
             self.keeper.forget_if_idle(id, false);
         }
         for (id, job) in plan {
             self.spawn(jobs, id, job);
-        }
-        // Released names are withdrawn from the selector's hold.
-        let released: Vec<SocketAddrV4> = self
-            .keeper
-            .state()
-            .peers
-            .values()
-            .filter(|p| p.release)
-            .filter_map(|p| p.name)
-            .collect();
-        for name in released {
-            self.keeper.withdraw_name(name);
         }
     }
 
@@ -923,8 +1171,7 @@ impl KeeperTask {
             }
             Job::Announce(control, own) => {
                 jobs.spawn(async move {
-                    let addrs: Vec<SocketAddrV4> = own.into_iter().collect();
-                    let delivered = send_message(&control, &Message::Announce(addrs)).await;
+                    let delivered = send_message(&control, &Message::Announce(own)).await;
                     Done::Announce(id, delivered)
                 });
             }
@@ -934,6 +1181,13 @@ impl KeeperTask {
                 );
             }
             Job::Probe(addr) => {
+                #[cfg(test)]
+                self.keeper
+                    .started
+                    .probes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((id, addr));
                 let kit = self.kit.clone();
                 jobs.spawn(async move { Done::Probe(id, addr, reaches(&kit, id, addr).await) });
             }
@@ -941,6 +1195,12 @@ impl KeeperTask {
                 jobs.spawn(async move {
                     regain(&endpoint, id, &clients).await;
                     Done::Regain(id)
+                });
+            }
+            Job::Hello(control, own) => {
+                jobs.spawn(async move {
+                    let delivered = send_message(&control, &Message::Hello(Some(own))).await;
+                    Done::Hello(id, delivered)
                 });
             }
         }
@@ -953,6 +1213,7 @@ enum Job {
     Poke(Connection),
     Probe(SocketAddrV4),
     Regain(Vec<Connection>),
+    Hello(Connection, SocketAddrV4),
 }
 
 /// Dials a control connection to the peer by id. It goes out along the
@@ -978,17 +1239,24 @@ async fn regain(endpoint: &Endpoint, peer: EndpointId, clients: &[Connection]) {
     control.close(0u32.into(), b"");
 }
 
-/// The first-contact hello: sent over the relay before the Warren path is
-/// tried, so a peer under [`crate::IngressPolicy::KnownPeers`] admits our IP.
-pub(crate) async fn introduce(endpoint: &Endpoint, relay_only: EndpointAddr, own: SocketAddrV4) {
+/// The first-contact hello, on a control connection of its own over the
+/// relay, sent before the Warren path is first tried so a peer under
+/// [`crate::IngressPolicy::KnownPeers`] admits our IP. `true` once the peer
+/// read it.
+pub(crate) async fn introduce(
+    endpoint: &Endpoint,
+    relay_only: EndpointAddr,
+    own: SocketAddrV4,
+) -> bool {
     let Ok(Ok(conn)) =
         tokio::time::timeout(DIAL_BUDGET, endpoint.connect(relay_only, PATH_ALPN)).await
     else {
-        return;
+        return false;
     };
-    let _ = send_message(&conn, &Message::Hello(vec![own])).await;
+    let delivered = send_message(&conn, &Message::Hello(Some(own))).await;
     conn.close(0u32.into(), b"");
     let _ = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await;
+    delivered
 }
 
 #[cfg(test)]
@@ -1000,30 +1268,29 @@ mod tests {
     }
 
     #[test]
-    fn the_v1_wire_form_is_version_kind_count_then_addresses() {
-        let addrs = vec![a("95.216.30.1:50123"), a("51.15.20.1:61000")];
+    fn the_v1_wire_form_is_version_kind_count_then_one_address() {
+        let addr = a("95.216.30.1:50123");
 
         assert_eq!(
-            encode(&Message::Announce(addrs.clone())),
-            vec![
-                1, 1, 2, 95, 216, 30, 1, 0xC3, 0xCB, 51, 15, 20, 1, 0xEE, 0x48
-            ]
+            encode(&Message::Announce(Some(addr))),
+            vec![1, 1, 1, 95, 216, 30, 1, 0xC3, 0xCB]
         );
+        assert_eq!(encode(&Message::Announce(None)), vec![1, 1, 0]);
         assert_eq!(
-            encode(&Message::Hello(vec![a("95.216.30.1:50123")])),
+            encode(&Message::Hello(Some(addr))),
             vec![1, 2, 1, 95, 216, 30, 1, 0xC3, 0xCB]
         );
         assert_eq!(encode(&Message::Poke), vec![1, 3, 0]);
         assert_eq!(
-            decode(&encode(&Message::Announce(addrs.clone()))),
-            Some(Message::Announce(addrs))
+            decode(&encode(&Message::Announce(Some(addr)))),
+            Some(Message::Announce(Some(addr)))
         );
         assert_eq!(decode(&[1, 3, 0]), Some(Message::Poke));
     }
 
     #[test]
     fn an_empty_announcement_says_the_peer_has_no_warren_address() {
-        assert_eq!(decode(&[1, 1, 0]), Some(Message::Announce(vec![])));
+        assert_eq!(decode(&[1, 1, 0]), Some(Message::Announce(None)));
     }
 
     #[test]
@@ -1032,26 +1299,62 @@ mod tests {
         assert_eq!(decode(&[2, 1, 0]), None, "unknown version");
         assert_eq!(decode(&[1, 9, 0]), None, "unknown kind");
         assert_eq!(decode(&[1, 1, 1, 1, 2, 3]), None, "short body");
-        assert_eq!(decode(&[1, 1, 5]), None, "too many addresses");
         assert_eq!(
             decode(&[1, 3, 1, 1, 2, 3, 4, 5, 6]),
             None,
             "a poke carries no address"
         );
-        let mut long = encode(&Message::Announce(vec![a("95.216.30.1:50000")]));
+        let mut long = encode(&Message::Announce(Some(a("95.216.30.1:50000"))));
         long.push(0);
         assert_eq!(decode(&long), None, "trailing bytes");
     }
 
     #[test]
-    fn a_message_keeps_at_most_four_addresses() {
-        let addrs: Vec<SocketAddrV4> = (1..=6)
-            .map(|i| SocketAddrV4::new(Ipv4Addr::new(95, 216, 30, i), 50_000))
-            .collect();
+    fn a_message_with_more_than_one_address_is_refused() {
+        let two = [
+            1, 1, 2, 95, 216, 30, 1, 0xC3, 0xCB, 51, 15, 20, 1, 0xEE, 0x48,
+        ];
 
-        assert_eq!(
-            decode(&encode(&Message::Announce(addrs.clone()))),
-            Some(Message::Announce(addrs[..4].to_vec()))
+        assert_eq!(decode(&two), None, "one forwarded socket, one address");
+    }
+
+    fn nth(i: usize) -> EndpointId {
+        let mut bytes = [1u8; 32];
+        bytes[..8].copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
+        iroh::SecretKey::from_bytes(&bytes).public()
+    }
+
+    #[test]
+    fn a_full_table_evicts_the_stalest_inbound_peer_for_a_dialed_one() {
+        let mut state = State::default();
+        let mut effects = Effects::default();
+        for i in 0..MAX_PEERS {
+            assert!(state.entry(nth(i), i % 2 == 0, &mut effects).is_some());
+        }
+        let stalest = nth(1);
+        state.peers.get_mut(&stalest).unwrap().last_useful =
+            Instant::now() - Duration::from_secs(60);
+
+        assert!(
+            state.entry(nth(MAX_PEERS), false, &mut effects).is_none(),
+            "an inbound newcomer is refused"
+        );
+        assert!(
+            state
+                .entry(nth(MAX_PEERS + 1), true, &mut effects)
+                .is_some(),
+            "a dialed one gets room"
+        );
+        assert_eq!(state.peers.len(), MAX_PEERS);
+        assert!(
+            !state.peers.contains_key(&stalest),
+            "the stalest inbound peer went"
+        );
+        assert!(
+            (0..MAX_PEERS)
+                .step_by(2)
+                .all(|i| state.peers.contains_key(&nth(i))),
+            "no dialed peer went"
         );
     }
 

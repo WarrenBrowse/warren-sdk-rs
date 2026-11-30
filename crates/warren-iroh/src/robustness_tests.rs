@@ -64,9 +64,8 @@ async fn a_bare_keeper_connection_cannot_get_its_address_admitted() {
         .await
         .expect("relay");
     let mut stream = conn.open_uni().await.unwrap();
-    let announce = crate::keeper::encode(&crate::keeper::Message::Announce(vec![
-        mallory.ep.warren_addr().unwrap(),
-    ]));
+    let announce =
+        crate::keeper::encode(&crate::keeper::Message::Announce(mallory.ep.warren_addr()));
     stream.write_all(&announce).await.unwrap();
     stream.finish().unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(2), stream.stopped()).await;

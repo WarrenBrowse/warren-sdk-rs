@@ -4,9 +4,15 @@
 //! any host that sends a QUIC Initial with the keeper's ALPN to a forwarded
 //! port learns the endpoint id from the TLS handshake. Under
 //! [`IngressPolicy::KnownPeers`] the transport drops every datagram whose
-//! source IP is not the IP of an address this endpoint learned from an
-//! authenticated peer or was given by the application, before iroh sees it, so
-//! a scanner gets no answer at all.
+//! source IP is not admitted, before iroh sees it, so a scanner gets no answer
+//! at all. An IP is admitted for a peer only as:
+//!
+//! - the address the application gave for it;
+//! - its own address once proven (see [`crate::keeper`]), replaced when that
+//!   address changes;
+//! - its hello, for a while, one slot per endpoint id, if the application's
+//!   introduction policy accepts that id or already holds a connection with
+//!   it.
 //!
 //! The match is on the IP alone, on purpose: an exit without source-stable
 //! mappings sends a peer's datagrams from a fresh random port per destination.
@@ -15,18 +21,23 @@
 //! probe. The filter does nothing against a peer you talk to, or against the
 //! relay path.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+use iroh::EndpointId;
+
+use crate::bucket::Bucket;
 
 /// Who may reach the endpoint over the Warren path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum IngressPolicy {
-    /// Only source IPs of addresses learned from authenticated peers or given
-    /// by the application (the default). The first contact with a peer is
-    /// then introduced over the relay, so this needs a relay.
+    /// Only admitted source IPs (the default; see the module documentation).
+    /// The first contact with a peer is then introduced over the relay, so
+    /// this needs a relay.
     #[default]
     KnownPeers,
     /// Anyone. Needed when no relay is configured and peers find each other
@@ -35,72 +46,82 @@ pub enum IngressPolicy {
     Open,
 }
 
-/// Most source IPs admitted by an introduction at once.
+/// Most introductions held at once: one per endpoint id, and a new id is
+/// refused while the table is full, so no id can evict another's.
 const MAX_INTRODUCED: usize = 64;
 /// How long an introduction admits its IP when no application connection
 /// follows it.
 pub(crate) const INTRODUCTION_TTL: Duration = Duration::from_secs(120);
+/// Hellos accepted across all senders: a burst, then one per second.
+const HELLO_BURST: f64 = 16.0;
+const HELLO_PER_SECOND: f64 = 1.0;
 
-#[derive(Default)]
 struct State {
     policy: IngressPolicy,
-    /// IPs admitted on behalf of peers (by the application or an
-    /// authenticated announcement), counted per peer that needs them.
+    /// IPs admitted on behalf of peers, counted per reason that needs them.
     known: HashMap<Ipv4Addr, usize>,
-    /// IPs admitted by an introduction, with when the admission lapses.
-    introduced: VecDeque<(Ipv4Addr, Instant)>,
-    dropped: u64,
+    /// One introduction per endpoint id: its IP and when it lapses.
+    introduced: HashMap<EndpointId, (Ipv4Addr, Instant)>,
+    /// How many live introductions name each IP.
+    introduced_ips: HashMap<Ipv4Addr, usize>,
+    hellos: Bucket,
 }
 
 /// The admitted source IPs, shared by the transport and the keeper.
-#[derive(Clone, Default)]
-pub(crate) struct Ingress(Arc<RwLock<State>>);
+#[derive(Clone)]
+pub(crate) struct Ingress {
+    state: Arc<RwLock<State>>,
+    /// Counted outside the lock, so a flood of dropped datagrams cannot
+    /// serialise the receive path on it.
+    dropped: Arc<AtomicU64>,
+}
 
 impl Ingress {
     pub(crate) fn new(policy: IngressPolicy) -> Self {
-        let ingress = Self::default();
-        ingress.write().policy = policy;
-        ingress
+        Self {
+            state: Arc::new(RwLock::new(State {
+                policy,
+                known: HashMap::new(),
+                introduced: HashMap::new(),
+                introduced_ips: HashMap::new(),
+                hellos: Bucket::new(HELLO_BURST, HELLO_PER_SECOND),
+            })),
+            dropped: Arc::default(),
+        }
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, State> {
-        self.0
+        self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, State> {
-        self.0
+        self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether a datagram from `ip` reaches iroh; counts the ones dropped.
     pub(crate) fn admits(&self, ip: Ipv4Addr) -> bool {
-        {
+        let admitted = {
             let state = self.read();
-            if state.policy == IngressPolicy::Open || state.known.contains_key(&ip) {
-                return true;
-            }
-            let now = Instant::now();
-            if state
-                .introduced
-                .iter()
-                .any(|(i, until)| *i == ip && *until > now)
-            {
-                return true;
-            }
+            state.policy == IngressPolicy::Open
+                || state.known.contains_key(&ip)
+                || state.introduced_ips.contains_key(&ip)
+        };
+        if !admitted {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        self.write().dropped += 1;
-        false
+        admitted
     }
 
-    /// Admits `ip` for one more peer.
+    /// Admits `ip` for one more reason.
     pub(crate) fn admit(&self, ip: Ipv4Addr) {
         *self.write().known.entry(ip).or_default() += 1;
     }
 
-    /// Withdraws one peer's admission of `ip`.
+    /// Withdraws one reason to admit `ip`.
     pub(crate) fn withdraw(&self, ip: Ipv4Addr) {
         let mut state = self.write();
         if let Some(count) = state.known.get_mut(&ip) {
@@ -111,23 +132,57 @@ impl Ingress {
         }
     }
 
-    /// Admits `ip` for [`INTRODUCTION_TTL`], evicting the oldest introduction
-    /// past [`MAX_INTRODUCED`].
-    pub(crate) fn introduce(&self, ip: Ipv4Addr) {
-        let mut state = self.write();
+    /// Admits `ip` for [`INTRODUCTION_TTL`] on behalf of `id`, replacing
+    /// `id`'s previous introduction. Refused when the global hello budget is
+    /// spent, or when the table is full and `id` holds no slot in it.
+    pub(crate) fn introduce(&self, id: EndpointId, ip: Ipv4Addr) -> bool {
         let now = Instant::now();
-        state
-            .introduced
-            .retain(|(i, until)| *until > now && *i != ip);
-        if state.introduced.len() >= MAX_INTRODUCED {
-            state.introduced.pop_front();
+        let mut state = self.write();
+        Self::prune_locked(&mut state, now);
+        if !state.introduced.contains_key(&id) && state.introduced.len() >= MAX_INTRODUCED {
+            return false;
         }
-        state.introduced.push_back((ip, now + INTRODUCTION_TTL));
+        if !state.hellos.take(now) {
+            return false;
+        }
+        if let Some((old, _)) = state.introduced.insert(id, (ip, now + INTRODUCTION_TTL)) {
+            Self::forget_ip(&mut state, old);
+        }
+        *state.introduced_ips.entry(ip).or_default() += 1;
+        true
+    }
+
+    /// Drops the introductions that lapsed.
+    pub(crate) fn prune(&self) {
+        let mut state = self.write();
+        Self::prune_locked(&mut state, Instant::now());
+    }
+
+    fn prune_locked(state: &mut State, now: Instant) {
+        let lapsed: Vec<(EndpointId, Ipv4Addr)> = state
+            .introduced
+            .iter()
+            .filter(|(_, (_, until))| *until <= now)
+            .map(|(id, (ip, _))| (*id, *ip))
+            .collect();
+        for (id, ip) in lapsed {
+            state.introduced.remove(&id);
+            Self::forget_ip(state, ip);
+        }
+    }
+
+    fn forget_ip(state: &mut State, ip: Ipv4Addr) {
+        if let Some(count) = state.introduced_ips.get_mut(&ip) {
+            *count -= 1;
+            if *count == 0 {
+                state.introduced_ips.remove(&ip);
+            }
+        }
     }
 
     /// Datagrams dropped so far.
     pub(crate) fn dropped(&self) -> u64 {
-        self.read().dropped
+        self.dropped.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -143,6 +198,10 @@ mod tests {
 
     const IP: Ipv4Addr = Ipv4Addr::new(95, 216, 30, 1);
 
+    fn id(seed: u8) -> EndpointId {
+        iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
     #[test]
     fn known_peers_drops_an_unknown_source_and_counts_it() {
         let ingress = Ingress::new(IngressPolicy::KnownPeers);
@@ -154,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn an_admission_lasts_while_one_peer_still_needs_it() {
+    fn an_admission_lasts_while_one_reason_still_needs_it() {
         let ingress = Ingress::new(IngressPolicy::KnownPeers);
         ingress.admit(IP);
         ingress.admit(IP);
@@ -171,14 +230,37 @@ mod tests {
     }
 
     #[test]
-    fn introductions_are_bounded() {
+    fn one_id_holds_one_introduction_and_cannot_evict_another() {
         let ingress = Ingress::new(IngressPolicy::KnownPeers);
+        assert!(ingress.introduce(id(1), IP));
+        let other = Ipv4Addr::new(46, 101, 1, 1);
+
+        assert!(ingress.introduce(id(2), other));
+        assert!(
+            ingress.introduce(id(2), Ipv4Addr::new(46, 101, 1, 2)),
+            "its own slot, replaced"
+        );
+
+        assert!(ingress.admits(IP), "id 1's introduction stands");
+        assert!(!ingress.admits(other), "id 2's previous one is gone");
+        assert_eq!(ingress.len(), 2);
+    }
+
+    #[test]
+    fn a_full_table_refuses_a_new_id_and_the_hello_budget_is_global() {
+        let ingress = Ingress::new(IngressPolicy::KnownPeers);
+        let mut accepted = 0;
         for i in 0..200u32 {
-            ingress.introduce(Ipv4Addr::from(0x5F00_0000 + i));
+            let seed = u8::try_from(i % 250).unwrap();
+            if ingress.introduce(id(seed), Ipv4Addr::from(0x2E00_0000 + i)) {
+                accepted += 1;
+            }
         }
 
-        assert_eq!(ingress.len(), MAX_INTRODUCED);
-        assert!(ingress.admits(Ipv4Addr::from(0x5F00_0000 + 199)));
-        assert!(!ingress.admits(Ipv4Addr::from(0x5F00_0000)));
+        assert!(
+            accepted <= HELLO_BURST as usize + 1,
+            "{accepted} hellos in one burst"
+        );
+        assert!(ingress.len() <= MAX_INTRODUCED);
     }
 }

@@ -47,6 +47,17 @@ pub(crate) async fn peer(
     budget: usize,
     relay: Option<&RelayMap>,
 ) -> Peer {
+    peer_with(net, exit, budget, relay, |builder| builder).await
+}
+
+/// A peer whose builder `customize` adjusts before it binds.
+pub(crate) async fn peer_with(
+    net: &SimNet,
+    exit: Ipv4Addr,
+    budget: usize,
+    relay: Option<&RelayMap>,
+    customize: impl FnOnce(crate::WarrenEndpointBuilder) -> crate::WarrenEndpointBuilder,
+) -> Peer {
     let (socket, handle) = net.socket(exit, true, budget);
     let mut builder = WarrenEndpoint::builder(socket).alpns(vec![ECHO.to_vec()]);
     match relay {
@@ -55,7 +66,7 @@ pub(crate) async fn peer(
         // only by the addresses they are given.
         None => builder = builder.ingress(crate::IngressPolicy::Open),
     }
-    let ep = builder.bind().await.expect("bind");
+    let ep = customize(builder).bind().await.expect("bind");
     let router = Router::builder(ep.endpoint().clone())
         .accept(ECHO, Echo)
         .accept(PATH_ALPN, ep.path_protocol())
