@@ -386,6 +386,54 @@ async fn nothing_inside_the_endpoint_asks_for_dns() {
     assert_eq!(a.ep.dns_attempts() + b.ep.dns_attempts(), 0);
 }
 
+/// A plane whose send queue holds one datagram and is never drained.
+struct Clogged {
+    sender: tokio::sync::mpsc::Sender<(bytes::Bytes, SocketAddrV4)>,
+    _queue: tokio::sync::mpsc::Receiver<(bytes::Bytes, SocketAddrV4)>,
+}
+
+impl crate::DatagramPlane for Clogged {
+    fn sender(&self) -> tokio::sync::mpsc::Sender<(bytes::Bytes, SocketAddrV4)> {
+        self.sender.clone()
+    }
+    fn poll_recv_from(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<(bytes::Bytes, SocketAddrV4)>> {
+        std::task::Poll::Pending
+    }
+    fn watch_public_addr(&self) -> tokio::sync::watch::Receiver<Option<SocketAddrV4>> {
+        tokio::sync::watch::channel(Some(SocketAddrV4::new(EXIT_1, 50_000))).1
+    }
+    fn watch_max_datagram(&self) -> tokio::sync::watch::Receiver<Option<usize>> {
+        tokio::sync::watch::channel(Some(FULL_BUDGET)).1
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn datagrams_a_full_send_queue_refused_are_counted() {
+    let (sender, queue) = tokio::sync::mpsc::channel(1);
+    let ep = WarrenEndpoint::builder(Clogged {
+        sender,
+        _queue: queue,
+    })
+    .ingress(crate::IngressPolicy::Open)
+    .bind()
+    .await
+    .expect("bind");
+    let target = EndpointAddr::from_parts(
+        iroh::SecretKey::from_bytes(&[7; 32]).public(),
+        [warren_transport_addr(SocketAddrV4::new(EXIT_2, 50_000))],
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(3), ep.endpoint().connect(target, ECHO)).await;
+
+    assert!(
+        ep.tail_dropped() > 0,
+        "the Initials beyond the first were dropped and counted"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_endpoint_follows_its_socket_address() {
     let net = SimNet::new();

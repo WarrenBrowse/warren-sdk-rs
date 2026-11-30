@@ -600,6 +600,12 @@ impl WarrenEndpoint {
         self.transport.ingress_dropped()
     }
 
+    /// Datagrams dropped because the forwarded socket's send queue was full.
+    #[must_use]
+    pub fn tail_dropped(&self) -> u64 {
+        self.transport.tail_dropped()
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_peers(&self) -> usize {
         self.keeper.tracked()
