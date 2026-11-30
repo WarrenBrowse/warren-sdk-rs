@@ -642,8 +642,9 @@ async fn keep_mapped(
             return PortRelease::NoMapping;
         }
         let public_ip = tokio::select! {
-            ip = external_address(&mut flow, gateway) => ip.ok().filter(|ip| !ip.is_unspecified()),
+            biased;
             _ = &mut stop => return PortRelease::NoMapping,
+            ip = external_address(&mut flow, gateway) => ip.ok().filter(|ip| !ip.is_unspecified()),
         };
         let (credential, lease) = rule.provider(forwarder.entitlements.as_ref()).await.unzip();
         // Each epoch takes whatever this exit grants (no port follow);
@@ -739,15 +740,19 @@ async fn keep_mapped(
 
 /// One map (or renewal) of the UDP leg; `None` when told to stop meanwhile.
 /// Returns the granted external port and lifetime.
-async fn map_once(
-    flow: &mut GatewayFlow,
+async fn map_once<F: UdpFlow>(
+    flow: &mut F,
     gateway: Ipv4Addr,
     internal_port: u16,
     suggested: u16,
     credential: Option<&CredentialProvider>,
     stop: &mut oneshot::Receiver<()>,
 ) -> Option<Result<(u16, u32), warren_net::PortForwardError>> {
+    // The stop wins a tie: a reply that arrives with it must not publish an
+    // address the supervisor has just cleared.
     tokio::select! {
+        biased;
+        _ = stop => None,
         mapped = map_cycle(flow, gateway, &[MapProto::Udp], internal_port, suggested, MAP_LIFETIME_SECS, credential) => {
             Some(mapped.and_then(|legs| {
                 legs.first()
@@ -755,7 +760,6 @@ async fn map_once(
                     .ok_or(warren_net::PortForwardError::UnexpectedReply)
             }))
         }
-        _ = stop => None,
     }
 }
 
@@ -769,6 +773,44 @@ mod tests {
     use warrenguard_natpmp_protocol::{
         Request, Response, ResultCode, parse_request, serialize_response,
     };
+
+    /// A gateway flow whose reply is already waiting.
+    struct Answered(Option<Bytes>);
+
+    impl UdpFlow for Answered {
+        async fn send_to(&self, _data: Bytes, _dst: SocketAddr) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn recv_from(&mut self) -> Option<(Bytes, SocketAddr)> {
+            match self.0.take() {
+                Some(reply) => Some((reply, SocketAddr::from((GATEWAY, 5351)))),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_arrives_with_the_stop_publishes_nothing() {
+        for _ in 0..64 {
+            let reply = serialize_response(&Response::Map {
+                proto: MapProto::Udp,
+                result_code: ResultCode::Success,
+                epoch_secs: 1,
+                internal_port: PORT,
+                external_port: 50_000,
+                lifetime_secs: 60,
+                rate_limit: None,
+            });
+            let mut flow = Answered(Some(Bytes::from(reply)));
+            let (tx, mut stop) = oneshot::channel();
+            tx.send(()).unwrap();
+
+            let mapped = map_once(&mut flow, GATEWAY, PORT, 0, None, &mut stop).await;
+
+            assert!(mapped.is_none(), "the stop wins over a waiting reply");
+        }
+    }
 
     const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 2);
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
