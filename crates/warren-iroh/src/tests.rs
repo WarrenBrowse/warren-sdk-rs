@@ -409,3 +409,138 @@ async fn a_relay_proxy_off_loopback_is_refused_before_anything_binds() {
         Err(crate::WarrenIrohError::ProxyNotLoopback)
     ));
 }
+
+/// A Warren plane over a real loopback UDP socket: its public address is its
+/// own, as if a forwarded port on an exit were this socket.
+struct LoopbackPlane {
+    sender: tokio::sync::mpsc::Sender<(bytes::Bytes, SocketAddrV4)>,
+    inbound: tokio::sync::mpsc::Receiver<(bytes::Bytes, SocketAddrV4)>,
+    public: tokio::sync::watch::Receiver<Option<SocketAddrV4>>,
+    budget: tokio::sync::watch::Receiver<Option<usize>>,
+    _keep: (
+        tokio::sync::watch::Sender<Option<SocketAddrV4>>,
+        tokio::sync::watch::Sender<Option<usize>>,
+    ),
+}
+
+impl LoopbackPlane {
+    async fn bind() -> (Self, SocketAddrV4) {
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let std::net::SocketAddr::V4(local) = socket.local_addr().unwrap() else {
+            unreachable!("bound on v4")
+        };
+        let (sender, mut outbound) =
+            tokio::sync::mpsc::channel::<(bytes::Bytes, SocketAddrV4)>(1024);
+        let (inbound_tx, inbound) = tokio::sync::mpsc::channel(1024);
+        let tx = Arc::clone(&socket);
+        tokio::spawn(async move {
+            while let Some((data, dst)) = outbound.recv().await {
+                let _ = tx.send_to(&data, dst).await;
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, std::net::SocketAddr::V4(src))) = socket.recv_from(&mut buf).await {
+                let _ = inbound_tx.try_send((bytes::Bytes::copy_from_slice(&buf[..n]), src));
+            }
+        });
+        let (public_tx, public) = tokio::sync::watch::channel(Some(local));
+        let (budget_tx, budget) = tokio::sync::watch::channel(Some(FULL_BUDGET));
+        let plane = Self {
+            sender,
+            inbound,
+            public,
+            budget,
+            _keep: (public_tx, budget_tx),
+        };
+        (plane, local)
+    }
+}
+
+impl crate::DatagramPlane for LoopbackPlane {
+    fn sender(&self) -> tokio::sync::mpsc::Sender<(bytes::Bytes, SocketAddrV4)> {
+        self.sender.clone()
+    }
+
+    fn poll_recv_from(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<(bytes::Bytes, SocketAddrV4)>> {
+        self.inbound.poll_recv(cx)
+    }
+
+    fn watch_public_addr(&self) -> tokio::sync::watch::Receiver<Option<SocketAddrV4>> {
+        self.public.clone()
+    }
+
+    fn watch_max_datagram(&self) -> tokio::sync::watch::Receiver<Option<usize>> {
+        self.budget.clone()
+    }
+}
+
+/// A plain iroh endpoint: IP transport on loopback, no relay, no Warren.
+async fn plain_endpoint() -> (iroh::Endpoint, SocketAddrV4) {
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .expect("loopback bind address")
+        .relay_mode(iroh::RelayMode::Disabled)
+        .alpns(vec![ECHO.to_vec()])
+        .bind()
+        .await
+        .expect("plain bind");
+    let addr = ep
+        .bound_sockets()
+        .into_iter()
+        .find_map(|a| match a {
+            std::net::SocketAddr::V4(v4) => Some(v4),
+            std::net::SocketAddr::V6(_) => None,
+        })
+        .expect("a v4 socket");
+    (ep, addr)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_iroh_endpoint_dials_a_warren_one_at_its_public_address_as_ip() {
+    let (plane, warren_public) = LoopbackPlane::bind().await;
+    let warren = WarrenEndpoint::builder(plane)
+        .alpns(vec![ECHO.to_vec()])
+        .bind()
+        .await
+        .expect("bind");
+    let _router = Router::builder(warren.endpoint().clone())
+        .accept(ECHO, Echo)
+        .spawn();
+    let (plain, _) = plain_endpoint().await;
+
+    // The Warren peer's public address handed over as a plain IP address.
+    let addr = EndpointAddr::from_parts(
+        warren.id(),
+        [TransportAddr::Ip(std::net::SocketAddr::V4(warren_public))],
+    );
+    let conn = plain.connect(addr, ECHO).await.expect("plain to warren");
+
+    assert_eq!(echo_once(&conn, b"interop in").await, b"interop in");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warren_endpoint_dials_a_plain_one_by_its_ip_address_as_a_warren_address() {
+    let (plane, _) = LoopbackPlane::bind().await;
+    let warren = WarrenEndpoint::builder(plane)
+        .alpns(vec![ECHO.to_vec()])
+        .bind()
+        .await
+        .expect("bind");
+    let (plain, plain_ip) = plain_endpoint().await;
+    let _router = Router::builder(plain.clone()).accept(ECHO, Echo).spawn();
+
+    let addr = EndpointAddr::from_parts(plain.id(), [warren_transport_addr(plain_ip)]);
+    let conn = warren.connect(addr, ECHO).await.expect("warren to plain");
+
+    assert_eq!(echo_once(&conn, b"interop out").await, b"interop out");
+    assert!(is_warren_direct(&conn));
+}
