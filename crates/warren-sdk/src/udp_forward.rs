@@ -184,7 +184,56 @@ impl<T> Drop for Guard<T> {
 /// The handle's send queue, read by one epoch at a time.
 type SharedOutgoing = Arc<tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddrV4)>>>;
 
+/// One epoch of a datapath the socket can ride: its netstack and the
+/// exit-side gateway that answers NAT-PMP.
+#[derive(Clone)]
+pub struct UdpEpoch {
+    /// The epoch's netstack.
+    pub connector: warren_net::TunnelConnector,
+    /// The exit-side gateway (NAT-PMP server) of the epoch.
+    pub gateway: Ipv4Addr,
+}
+
+impl std::fmt::Debug for UdpEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The gateway is the exit-side half of this client's tunnel addressing.
+        f.debug_struct("UdpEpoch").finish_non_exhaustive()
+    }
+}
+
 impl SupervisedUdpSocket {
+    /// A socket over epochs a caller supervises itself (a custom datapath, or
+    /// a test harness): each `Some` is a new epoch, `None` the tunnel down.
+    /// Presents no port entitlement, so an exit that requires one refuses the
+    /// mapping (the socket still sends); the SDK's own datapaths use
+    /// [`SupervisedProxyHandle::forwarded_udp_socket`](crate::SupervisedProxyHandle::forwarded_udp_socket),
+    /// which does.
+    #[must_use]
+    pub fn over_netstack_epochs(
+        mut epochs: watch::Receiver<Option<UdpEpoch>>,
+        internal_port: u16,
+    ) -> Self {
+        let to_forwarder = |epoch: Option<UdpEpoch>| {
+            epoch.map(|e| ProxyForwarder {
+                connector: e.connector,
+                gateway: e.gateway,
+                port_forward_supported: true,
+                entitlements: None,
+            })
+        };
+        let (forwarder_tx, forwarder_rx) =
+            watch::channel(to_forwarder(epochs.borrow_and_update().clone()));
+        tokio::spawn(async move {
+            while epochs.changed().await.is_ok() {
+                let next = to_forwarder(epochs.borrow_and_update().clone());
+                if forwarder_tx.send(next).is_err() {
+                    return;
+                }
+            }
+        });
+        Self::spawn(forwarder_rx, internal_port)
+    }
+
     /// Starts the socket and its mapping over the epochs `forwarder_rx`
     /// publishes.
     pub(crate) fn spawn(
@@ -1257,6 +1306,33 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         assert_eq!(exit.deletes(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_socket_over_bare_netstack_epochs_maps_and_follows_them() {
+        let first_ip = Ipv4Addr::new(198, 51, 100, 7);
+        let second_ip = Ipv4Addr::new(192, 0, 2, 44);
+        let (_first, first_fwd) = FakeExit::granting(first_ip, 50_123);
+        let (second, second_fwd) = FakeExit::granting(second_ip, 61_000);
+        let epoch = |f: &ProxyForwarder| UdpEpoch {
+            connector: f.connector.clone(),
+            gateway: f.gateway,
+        };
+        let (epochs_tx, epochs_rx) = watch::channel(Some(epoch(&first_fwd)));
+        let mut socket = SupervisedUdpSocket::over_netstack_epochs(epochs_rx, PORT);
+        assert_eq!(
+            wait_public(&socket, mapped(first_ip, 50_123)).await,
+            mapped(first_ip, 50_123)
+        );
+
+        epochs_tx.send_replace(Some(epoch(&second_fwd)));
+
+        assert_eq!(
+            wait_public(&socket, mapped(second_ip, 61_000)).await,
+            mapped(second_ip, 61_000)
+        );
+        second.inject(PEER, b"second").await;
+        assert_eq!(recv(&mut socket).await.0, Bytes::from_static(b"second"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
