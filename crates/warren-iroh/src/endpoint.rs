@@ -658,6 +658,11 @@ impl WarrenEndpoint {
     }
 
     #[cfg(test)]
+    pub(crate) fn proven_of(&self, id: EndpointId) -> Option<SocketAddrV4> {
+        self.keeper.proven_of(id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn ingress_len(&self) -> usize {
         self.keeper.ingress_len()
     }

@@ -273,3 +273,121 @@ async fn a_peer_spending_its_probes_cannot_starve_another_peers_failover() {
     .await;
     assert!(flowing, "C is back on Warren and data flows");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_opening_control_connections_in_a_loop_keeps_one_alive() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    a.ep.endpoint().online().await;
+    // B dials A: A only accepted B's application connection.
+    let conn = b.ep.connect(a.ep.addr(), ECHO).await.expect("b to a");
+    assert_eq!(echo_once(&conn, b"x").await, b"x");
+
+    let mut surplus = Vec::new();
+    for _ in 0..30 {
+        surplus.push(control_over_relay(&b, &a).await);
+    }
+
+    let bounded = wait_until(Duration::from_secs(5), || {
+        surplus
+            .iter()
+            .filter(|c| c.close_reason().is_none())
+            .count()
+            <= 1
+    })
+    .await;
+    let live = surplus
+        .iter()
+        .filter(|c| c.close_reason().is_none())
+        .count();
+    assert!(
+        bounded,
+        "{live} control connections from one peer kept alive"
+    );
+}
+
+/// A stranger: a bare iroh endpoint that reaches `to` over the relay only.
+async fn stranger_control(map: &iroh::RelayMap, to: &Peer) -> (iroh::Endpoint, Connection) {
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .relay_mode(iroh::RelayMode::Custom(map.clone()))
+        .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+        .bind()
+        .await
+        .expect("stranger bind");
+    let relay_only = EndpointAddr::from_parts(
+        to.ep.id(),
+        to.ep
+            .endpoint()
+            .addr()
+            .addrs
+            .into_iter()
+            .filter(|a| matches!(a, TransportAddr::Relay(_))),
+    );
+    let conn = ep
+        .connect(relay_only, PATH_ALPN)
+        .await
+        .expect("stranger over the relay");
+    (ep, conn)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_spending_the_shared_hello_budget_cannot_deny_a_connected_peer() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    a.ep.endpoint().online().await;
+    let conn = b.ep.connect(a.ep.addr(), ECHO).await.expect("b to a");
+    assert_eq!(echo_once(&conn, b"x").await, b"x");
+    let mut strangers = Vec::new();
+    for i in 0..24 {
+        let (ep, control) = stranger_control(&map, &a).await;
+        send(&control, &Message::Hello(Some(fresh(i)))).await;
+        strangers.push((ep, control));
+    }
+
+    // B moved to an address on another exit and introduces it.
+    let moved = SocketAddrV4::new(Ipv4Addr::new(78, 46, 20, 1), 50_000);
+    let b_control = control_over_relay(&b, &a).await;
+    send(&b_control, &Message::Hello(Some(moved))).await;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || a.ep.admits(*moved.ip())).await,
+        "the connected peer's new address is admitted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_peer_cannot_claim_the_port_of_another_client_of_its_exit() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    // Another subscriber of B's exit, with its own forwarded port.
+    let (neighbour, _handle) = net.socket(EXIT_2, true, FULL_BUDGET);
+    let neighbour =
+        (*crate::DatagramPlane::watch_public_addr(&neighbour).borrow()).expect("neighbour address");
+    a.ep.endpoint().online().await;
+    let conn = b.ep.connect(a.ep.addr(), ECHO).await.expect("b to a");
+    assert_eq!(echo_once(&conn, b"x").await, b"x");
+    let control = control_over_relay(&b, &a).await;
+
+    send(&control, &Message::Announce(Some(neighbour))).await;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || a
+            .ep
+            .proven_of(b.ep.id())
+            .is_some())
+        .await,
+        "b's address is proven from its own traffic"
+    );
+    assert_ne!(
+        a.ep.proven_of(b.ep.id()),
+        Some(neighbour),
+        "the path b's traffic was seen on, never the port it named"
+    );
+}

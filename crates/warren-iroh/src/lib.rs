@@ -36,9 +36,22 @@
 //!   default any authenticated id does), and then reach the endpoint over
 //!   Warren and see its address.
 //! - Per peer the keeper holds one address of each kind, at most one probe
-//!   and one dial-back at a time, and spends probes from token buckets that
-//!   only time refills; the peer table, the introductions and every queue are
-//!   bounded.
+//!   and one dial-back at a time, at most one control connection it dialed
+//!   and one the peer dialed, and spends probes and hellos from token buckets
+//!   that only time refills and that outlive the peer's entry; the peer
+//!   table, the introductions and every queue are bounded.
+//!
+//! What a hello admits is not proven. A peer the application holds a
+//! connection with can keep one IPv4 address of its choice admitted at the
+//! ingress, one at a time, each hello admitting it for 120 s, at most three
+//! hellos at once then one every ten seconds; a stranger the introduction
+//! policy accepts can do the same through a shared table of 64. Datagrams
+//! from that address then reach iroh, which answers a handshake with this
+//! endpoint's id. Nothing can prove the address at hello time: a peer
+//! introduces the address it just moved to, while its Warren path is gone and
+//! the hello travels over the relay. What the keeper admits as a peer's
+//! proven address, by contrast, is always the address a validated path of
+//! that peer was seen on, or the one a handshake with its id completed over.
 //!
 //! The exit roster is not consulted: a forwarded address may sit on an exit
 //! IP the signed roster does not list (exits answer NAT-PMP with a separate

@@ -35,6 +35,14 @@ impl Bucket {
         }
     }
 
+    /// Whether the bucket holds its whole burst: nothing spent is pending.
+    pub(crate) fn full(&self, now: Instant) -> bool {
+        let refill = self.last.map_or(0.0, |last| {
+            now.saturating_duration_since(last).as_secs_f64() * self.per_second
+        });
+        self.tokens + refill >= self.burst
+    }
+
     /// Whether a token is there, without taking it.
     pub(crate) fn has(&self, now: Instant) -> bool {
         let refill = self.last.map_or(0.0, |last| {
@@ -73,5 +81,16 @@ mod tests {
         let later = t0 + Duration::from_secs(3600);
         assert!(bucket.take(later) && bucket.take(later));
         assert!(!bucket.take(later));
+    }
+
+    #[test]
+    fn full_means_the_whole_burst_is_back() {
+        let mut bucket = Bucket::new(2.0, 1.0);
+        let t0 = Instant::now();
+        assert!(bucket.full(t0));
+        assert!(bucket.take(t0));
+
+        assert!(!bucket.full(t0 + Duration::from_millis(500)));
+        assert!(bucket.full(t0 + Duration::from_secs(1)));
     }
 }
