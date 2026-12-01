@@ -203,7 +203,21 @@ impl SimNet {
         forwarded: bool,
         budget: usize,
     ) -> (SimSocket, SimHandle) {
-        let (sender, mut outbound) = mpsc::channel::<(Bytes, SocketAddrV4)>(1024);
+        self.socket_shaped(exit, forwarded, budget, 1024, None)
+    }
+
+    /// A socket whose datagrams leave as `shape` says, from a send queue of
+    /// `queue` datagrams: what does not fit is refused to the sender, as the
+    /// forwarded socket's queue in front of the tunnel does.
+    pub(crate) fn socket_shaped(
+        &self,
+        exit: Ipv4Addr,
+        forwarded: bool,
+        budget: usize,
+        queue: usize,
+        shape: Option<Shape>,
+    ) -> (SimSocket, SimHandle) {
+        let (sender, outbound) = mpsc::channel::<(Bytes, SocketAddrV4)>(queue);
         let (inbound_tx, inbound) = mpsc::channel(1024);
         let (public_tx, public_rx) = watch::channel(None);
         let (max_tx, max_rx) = watch::channel(Some(budget));
@@ -227,11 +241,10 @@ impl SimNet {
             id
         };
         let net = Arc::clone(&self.net);
-        tokio::spawn(async move {
-            while let Some((payload, dst)) = outbound.recv().await {
-                net.lock().unwrap().route(id, payload, dst);
-            }
-        });
+        match shape {
+            None => tokio::spawn(forward(net, id, outbound)),
+            Some(shape) => tokio::spawn(forward_shaped(net, id, outbound, shape)),
+        };
         (
             SimSocket {
                 sender,
@@ -244,6 +257,93 @@ impl SimNet {
                 net: Arc::clone(&self.net),
             },
         )
+    }
+}
+
+/// The link a shaped socket sends into.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(dead_code, reason = "only the queue bench shapes a link")
+)]
+#[derive(Clone)]
+pub(crate) struct Shape {
+    /// Bits per second the link carries, IPv4 and UDP headers included.
+    pub(crate) rate: u64,
+    /// Datagrams the link may hold waiting; what arrives beyond is dropped.
+    pub(crate) depth: usize,
+    /// A datagram that waited longer is dropped when it reaches the head
+    /// instead of being sent.
+    pub(crate) sojourn: Option<std::time::Duration>,
+    /// Datagrams the link dropped, full or stale.
+    pub(crate) dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+async fn forward(
+    net: Arc<Mutex<Net>>,
+    id: u64,
+    mut outbound: mpsc::Receiver<(Bytes, SocketAddrV4)>,
+) {
+    while let Some((payload, dst)) = outbound.recv().await {
+        net.lock().unwrap().route(id, payload, dst);
+    }
+}
+
+/// Moves datagrams from the socket's queue into the link at once, so their
+/// wait is measured from arrival, and out of the link at its rate.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(dead_code, reason = "only the queue bench shapes a link")
+)]
+async fn forward_shaped(
+    net: Arc<Mutex<Net>>,
+    id: u64,
+    mut outbound: mpsc::Receiver<(Bytes, SocketAddrV4)>,
+    shape: Shape,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::time::Instant;
+    let mut link: std::collections::VecDeque<(Instant, Bytes, SocketAddrV4)> =
+        std::collections::VecDeque::new();
+    let mut next = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            arrived = outbound.recv() => match arrived {
+                Some((payload, dst)) => {
+                    let now = Instant::now();
+                    // An idle link saves no sending time for later.
+                    if link.is_empty() {
+                        next = next.max(now);
+                    }
+                    if link.len() < shape.depth {
+                        link.push_back((now, payload, dst));
+                    } else {
+                        shape.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                None => return,
+            },
+            () = tokio::time::sleep_until(next), if !link.is_empty() => {}
+        }
+        // The timer ticks in milliseconds and wakes late: release what is
+        // owed up to a millisecond ahead, and count each datagram's time from
+        // the last one's, not from the late wake, or the link runs slow.
+        loop {
+            let now = Instant::now();
+            if next > now + std::time::Duration::from_millis(1) {
+                break;
+            }
+            let Some((since, payload, dst)) = link.pop_front() else {
+                break;
+            };
+            if shape.sojourn.is_some_and(|s| now - since > s) {
+                shape.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let bits = (payload.len() as u64 + 28) * 8;
+            next += std::time::Duration::from_nanos(bits * 1_000_000_000 / shape.rate);
+            net.lock().unwrap().route(id, payload, dst);
+        }
     }
 }
 

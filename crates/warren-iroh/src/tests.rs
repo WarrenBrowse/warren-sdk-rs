@@ -916,3 +916,182 @@ async fn a_peer_that_vanishes_from_warren_without_dialing_back_is_let_go_onto_th
         "a new connection to the peer: {second:?}"
     );
 }
+
+/// The queue bench: a download over a path shaped like the real one (the
+/// listener's tunnel carries `WARREN_BENCH_RATE_MBPS`, default 60, below what
+/// the in-process stack moves on one core, behind a queue of
+/// `WARREN_BENCH_QUEUE` datagrams, default 256, the forwarded socket's;
+/// `WARREN_BENCH_SOJOURN_MS` set, the queue drops at its head a datagram
+/// that waited longer; 24 ms and 33 ms between each client and its exit),
+/// with the congestion controller named by `WARREN_BENCH_CC` (`cubic`, the
+/// default, `newreno` or `bbr3`). `WARREN_BENCH_RUNS` runs of
+/// `WARREN_BENCH_MB` (default 60) each, each printing its throughput, the
+/// listener's queue drops, and the smoothed RTT during the transfer against
+/// the path's own.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a bench, run by hand"]
+async fn bench_shaped_queue() {
+    let env = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let rate = env("WARREN_BENCH_RATE_MBPS", 60) * 1_000_000;
+    let queue = usize::try_from(env("WARREN_BENCH_QUEUE", 256)).unwrap();
+    let sojourn = std::env::var("WARREN_BENCH_SOJOURN_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis);
+    let runs = env("WARREN_BENCH_RUNS", 6);
+    let bytes = env("WARREN_BENCH_MB", 60) * 1_000_000;
+    let cc = std::env::var("WARREN_BENCH_CC").unwrap_or_else(|_| "cubic".to_owned());
+    let controller = || -> std::sync::Arc<dyn iroh::endpoint::ControllerFactory + Send + Sync> {
+        match cc.as_str() {
+            "newreno" => std::sync::Arc::new(noq_proto::congestion::NewRenoConfig::default()),
+            "bbr3" => std::sync::Arc::new(noq_proto::congestion::Bbr3Config::default()),
+            _ => std::sync::Arc::new(noq_proto::congestion::CubicConfig::default()),
+        }
+    };
+    let (map, _relay) = relay().await;
+    for _ in 0..runs {
+        let net = SimNet::new();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let shaped = |exit, delay: Duration, shape: Option<crate::sim::Shape>| {
+            let (socket, handle) = net.socket_shaped(exit, true, FULL_BUDGET, 256, shape);
+            handle.set_delay(delay);
+            (socket, handle)
+        };
+        let (a_socket, a_handle) = shaped(EXIT_1, Duration::from_millis(24), None);
+        let (b_socket, b_handle) = shaped(
+            EXIT_2,
+            Duration::from_millis(33),
+            Some(crate::sim::Shape {
+                rate,
+                depth: queue,
+                sojourn,
+                dropped: Arc::clone(&dropped),
+            }),
+        );
+        let mut peers = Vec::new();
+        for (socket, handle, delay) in [
+            (a_socket, a_handle, Duration::from_millis(24)),
+            (b_socket, b_handle, Duration::from_millis(33)),
+        ] {
+            let ep = WarrenEndpoint::builder(socket)
+                .alpns(vec![ECHO.to_vec(), SINK.to_vec()])
+                .test_relay_through_proxy(map.clone(), delaying_proxy(delay).await)
+                .test_controller(controller())
+                .bind()
+                .await
+                .expect("bind");
+            let router = Router::builder(ep.endpoint().clone())
+                .accept(ECHO, Echo)
+                .accept(SINK, Source)
+                .accept(PATH_ALPN, ep.path_protocol())
+                .spawn();
+            ep.endpoint().online().await;
+            peers.push(Peer {
+                ep,
+                handle,
+                _router: router,
+            });
+        }
+        let (a, b) = (&peers[0], &peers[1]);
+        let conn = a.ep.connect(b.ep.addr(), SINK).await.expect("connect");
+        let base_rtt = selected_rtt(&conn);
+        let (mut send, mut recv) = conn.open_bi().await.expect("stream");
+        send.write_all(&bytes.to_be_bytes()).await.expect("ask");
+        send.finish().expect("finish");
+        let start = std::time::Instant::now();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut got = 0u64;
+        let mut rtts = Vec::new();
+        let mut last_sample = std::time::Instant::now();
+        let mut stalled = false;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), recv.read(&mut buf)).await {
+                Ok(Ok(Some(n))) => got += n as u64,
+                Ok(_) => break,
+                Err(_) => {
+                    stalled = true;
+                    let paths: Vec<String> = conn
+                        .paths()
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{:?}{}",
+                                p.remote_addr(),
+                                if p.is_selected() { "*" } else { "" }
+                            )
+                        })
+                        .collect();
+                    println!("STALL after {got} bytes, paths {paths:?}");
+                    break;
+                }
+            }
+            if last_sample.elapsed() >= Duration::from_millis(100) {
+                last_sample = std::time::Instant::now();
+                rtts.push(selected_rtt(&conn).as_millis());
+            }
+        }
+        if stalled {
+            continue;
+        }
+        let secs = start.elapsed().as_secs_f64();
+        rtts.sort_unstable();
+        println!(
+            "QUEUE cc={cc} queue={queue} sojourn_ms={} rate_mbps={} mbps={:.1} drops={} base_rtt_ms={} rtt_p50_ms={} rtt_p90_ms={}",
+            sojourn.map_or(0, |s| s.as_millis()),
+            rate / 1_000_000,
+            got as f64 * 8.0 / secs / 1e6,
+            dropped.load(Ordering::Relaxed) + b.ep.tail_dropped(),
+            base_rtt.as_millis(),
+            rtts.get(rtts.len() / 2).copied().unwrap_or(0),
+            rtts.get(rtts.len() * 9 / 10).copied().unwrap_or(0),
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SINK: &[u8] = b"warren-iroh/test/source";
+
+/// Sends as many bytes as the 8-byte request asks for.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone)]
+struct Source;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ProtocolHandler for Source {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            tokio::spawn(async move {
+                let mut ask = [0u8; 8];
+                if recv.read_exact(&mut ask).await.is_err() {
+                    return;
+                }
+                let mut left = u64::from_be_bytes(ask);
+                let chunk = vec![0x5Au8; 64 * 1024];
+                while left > 0 {
+                    let n = usize::try_from(left.min(chunk.len() as u64)).unwrap_or(chunk.len());
+                    if send.write_all(&chunk[..n]).await.is_err() {
+                        return;
+                    }
+                    left -= n as u64;
+                }
+                let _ = send.finish();
+                let _ = send.stopped().await;
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn selected_rtt(conn: &Connection) -> Duration {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map_or(Duration::ZERO, |p| p.rtt())
+}

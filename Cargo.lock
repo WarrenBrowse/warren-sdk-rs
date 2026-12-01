@@ -5463,6 +5463,7 @@ dependencies = [
  "n0-error",
  "n0-future",
  "n0-watcher",
+ "noq-proto",
  "noq-udp",
  "thiserror 2.0.21",
  "tokio",

@@ -45,6 +45,8 @@ futures = "0.3"
 # The live example's env readers and exit selection, shared with the daemons.
 warren-headless = { path = "../warren-headless" }
 tokio = { workspace = true, features = ["test-util"] }
+# The congestion controllers the queue bench compares.
+noq-proto = { version = "1.5", default-features = false }
 # An in-process relay server and the TLS override its self-signed certificate
 # needs, for the failover tests.
 iroh = { version = "=1.5.0", default-features = false, features = ["unstable-custom-transports", "tls-ring", "test-utils"] }
