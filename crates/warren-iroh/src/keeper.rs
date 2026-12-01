@@ -892,8 +892,14 @@ pub struct PathProtocol(pub(crate) Keeper);
 
 impl ProtocolHandler for PathProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        // A full queue drops the connection, which closes it.
-        let _ = self.0.send(Command::Accepted(connection));
+        // A connection from an id the application holds no connection with
+        // takes the queue only while half of it is free, so strangers dialing
+        // in a loop never crowd out a connected peer's control connection.
+        // A connection that finds no room is dropped, which closes it.
+        let id = connection.remote_id();
+        if self.0.has_app(id) || self.0.commands.capacity() > COMMAND_QUEUE / 2 {
+            let _ = self.0.send(Command::Accepted(connection));
+        }
         Ok(())
     }
 }
