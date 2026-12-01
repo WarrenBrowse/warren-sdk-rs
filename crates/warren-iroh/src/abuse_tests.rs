@@ -474,12 +474,14 @@ async fn a_control_connection_outlives_no_peer_entry() {
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
     // B accepts the control protocol but not the application's ALPN.
     let (socket, _handle) = net.socket(EXIT_2, true, FULL_BUDGET);
-    let b = crate::WarrenEndpoint::builder(socket)
-        .ingress(crate::IngressPolicy::Open)
-        .test_relay(map.clone())
-        .bind()
-        .await
-        .expect("bind");
+    let b = crate::tests::with_test_relay(
+        crate::WarrenEndpoint::builder(socket).ingress(crate::IngressPolicy::Open),
+        &map,
+    )
+    .await
+    .bind()
+    .await
+    .expect("bind");
     let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
     let _router = iroh::protocol::Router::builder(b.endpoint().clone())
         .accept(PATH_ALPN, Hold(held_tx))

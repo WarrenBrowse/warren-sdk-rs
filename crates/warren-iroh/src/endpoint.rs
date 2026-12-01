@@ -34,9 +34,9 @@ const BUDGET_WAIT: Duration = Duration::from_secs(10);
 /// How long [`WarrenEndpoint::connect`] gives the Warren path to answer before
 /// the application's connection races every path.
 const WARM_BUDGET: Duration = Duration::from_millis(1500);
-/// How long a closed connection is given to leave iroh's view of the peer,
-/// so the warm-up's first packets are not routed along the relay it used.
-const SETTLE_BUDGET: Duration = Duration::from_secs(1);
+/// How long a warm-up that landed on the relay is given to close before the
+/// next attempt, so that attempt races every path again.
+const RETRY_SETTLE: Duration = Duration::from_millis(200);
 
 /// Errors from building a Warren endpoint.
 #[derive(Debug, thiserror::Error)]
@@ -550,7 +550,6 @@ impl WarrenEndpoint {
                     own,
                 )
                 .await;
-                self.settled(addr.id).await;
             }
             let target = EndpointAddr::from_parts(
                 addr.id,
@@ -587,29 +586,11 @@ impl WarrenEndpoint {
                 Ok(Ok(warm)) if is_warren_direct(&warm) => return Some(warm),
                 Ok(Ok(warm)) => {
                     warm.close(0u32.into(), b"");
-                    self.settled(target.id).await;
+                    let _ = tokio::time::timeout(RETRY_SETTLE, warm.closed()).await;
                 }
                 Ok(Err(_)) | Err(_) => return None,
             }
         }
-    }
-
-    /// Waits until iroh holds no open path to `id`, so the next dial races
-    /// every path afresh instead of following the one just closed.
-    async fn settled(&self, id: EndpointId) {
-        let _ = tokio::time::timeout(SETTLE_BUDGET, async {
-            loop {
-                let busy = self.endpoint.remote_info(id).await.is_some_and(|info| {
-                    info.addrs()
-                        .any(|a| matches!(a.usage(), iroh::endpoint::TransportAddrUsage::Active))
-                });
-                if !busy {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
     }
 
     fn keeper_send(&self, command: Command) -> bool {

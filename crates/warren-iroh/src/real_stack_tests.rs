@@ -42,9 +42,9 @@ impl StackPeer {
         let tunnel = exit.attach(INNER);
         let (epochs, rx) = watch::channel(Some(tunnel.epoch.clone()));
         let socket = SupervisedUdpSocket::over_netstack_epochs(rx, PORT);
-        let ep = WarrenEndpoint::builder(socket)
-            .alpns(vec![ECHO.to_vec()])
-            .test_relay(relay.clone())
+        let builder = WarrenEndpoint::builder(socket).alpns(vec![ECHO.to_vec()]);
+        let ep = crate::tests::with_test_relay(builder, relay)
+            .await
             .bind()
             .await
             .expect("bind");

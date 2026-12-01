@@ -61,7 +61,7 @@ pub(crate) async fn peer_with(
     let (socket, handle) = net.socket(exit, true, budget);
     let mut builder = WarrenEndpoint::builder(socket).alpns(vec![ECHO.to_vec()]);
     match relay {
-        Some(map) => builder = builder.test_relay(map.clone()),
+        Some(map) => builder = with_test_relay(builder, map).await,
         // No relay to introduce a first contact over: peers find each other
         // only by the addresses they are given.
         None => builder = builder.ingress(crate::IngressPolicy::Open),
@@ -75,6 +75,27 @@ pub(crate) async fn peer_with(
         ep,
         handle,
         _router: router,
+    }
+}
+
+/// The relay leg is a few milliseconds longer than the Warren path, as it is
+/// through the tunnel (one more hop): a first dial then lands on Warren the
+/// way it does on real exits, whatever the load on the test host.
+pub(crate) const RELAY_LEG_DELAY: Duration = Duration::from_millis(5);
+
+/// `builder` with the in-process relay, reached through a proxy that adds
+/// [`RELAY_LEG_DELAY`] each way where the platform has the proxy hook.
+pub(crate) async fn with_test_relay(
+    builder: crate::WarrenEndpointBuilder,
+    map: &RelayMap,
+) -> crate::WarrenEndpointBuilder {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        builder.test_relay_through_proxy(map.clone(), delaying_proxy(RELAY_LEG_DELAY).await)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        builder.test_relay(map.clone())
     }
 }
 
@@ -681,4 +702,161 @@ async fn a_warren_endpoint_dials_a_plain_one_by_its_ip_address_as_a_warren_addre
 
     assert_eq!(echo_once(&conn, b"interop out").await, b"interop out");
     assert!(is_warren_direct(&conn));
+}
+
+/// A loopback `CONNECT` proxy that holds every byte for `delay` each way,
+/// so the relay leg rides the client-to-exit delay as it does through the
+/// tunnel.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn delaying_proxy(delay: Duration) -> url::Url {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    async fn pump(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        delay: Duration,
+    ) {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+        let writer = tokio::spawn(async move {
+            while let Some((at, bytes)) = rx.recv().await {
+                tokio::time::sleep_until(at).await;
+                if to.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n) = from.read(&mut buf).await {
+            if n == 0
+                || tx
+                    .send((tokio::time::Instant::now() + delay, buf[..n].to_vec()))
+                    .is_err()
+            {
+                break;
+            }
+        }
+        drop(tx);
+        let _ = writer.await;
+    }
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("proxy bind");
+    let addr = listener.local_addr().expect("proxy addr");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut client = BufReader::new(client);
+                let mut request = String::new();
+                if client.read_line(&mut request).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    match client.read_line(&mut header).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if header == "\r\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                let target = request
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let Ok(upstream) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let mut client = client.into_inner();
+                if client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err() {
+                    return;
+                }
+                let (cr, cw) = client.into_split();
+                let (ur, uw) = upstream.into_split();
+                tokio::join!(pump(cr, uw, delay), pump(ur, cw, delay));
+            });
+        }
+    });
+    url::Url::parse(&format!("http://{addr}")).expect("proxy url")
+}
+
+/// A peer behind an exit `delay` away, whose relay leg rides the same delay.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn delayed_peer(net: &SimNet, exit: Ipv4Addr, map: &RelayMap, delay: Duration) -> Peer {
+    let (socket, handle) = net.socket(exit, true, FULL_BUDGET);
+    handle.set_delay(delay);
+    let ep = WarrenEndpoint::builder(socket)
+        .alpns(vec![ECHO.to_vec()])
+        .test_relay_through_proxy(map.clone(), delaying_proxy(delay).await)
+        .bind()
+        .await
+        .expect("bind");
+    let router = Router::builder(ep.endpoint().clone())
+        .accept(ECHO, Echo)
+        .accept(PATH_ALPN, ep.path_protocol())
+        .spawn();
+    ep.endpoint().online().await;
+    Peer {
+        ep,
+        handle,
+        _router: router,
+    }
+}
+
+/// Four round trips between the peers: the relay handshake of the hello,
+/// the hello acknowledged, the Warren warm-up, the application handshake.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connect_over_real_exit_delays_takes_its_four_round_trips() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = delayed_peer(&net, EXIT_1, &map, Duration::from_millis(24)).await;
+    let b = delayed_peer(&net, EXIT_2, &map, Duration::from_millis(33)).await;
+    // One round trip between the peers, either way: 2 x (24 + 33) ms.
+    let rtt = Duration::from_millis(114);
+
+    let start = std::time::Instant::now();
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    let took = start.elapsed();
+
+    assert!(is_warren_direct(&conn), "the application starts on Warren");
+    assert!(
+        took < rtt * 8,
+        "connect took {took:?}, 8 round trips are {:?}",
+        rtt * 8
+    );
+}
+
+/// Connect time over exits that add the real one-way delays (24 ms and 33 ms
+/// between each client and its exit, on the Warren path and on the relay
+/// leg alike): `WARREN_BENCH_CONNECTS` connects, each between fresh peers,
+/// under the default known-peers ingress with a relay introduction.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a bench, run by hand"]
+async fn bench_connect_time() {
+    let runs: usize = std::env::var("WARREN_BENCH_CONNECTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
+    let (map, _relay) = relay().await;
+    let mut times = Vec::new();
+    let mut direct = 0;
+    for _ in 0..runs {
+        let net = SimNet::new();
+        let a = delayed_peer(&net, EXIT_1, &map, Duration::from_millis(24)).await;
+        let b = delayed_peer(&net, EXIT_2, &map, Duration::from_millis(33)).await;
+        let start = std::time::Instant::now();
+        let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+        times.push(start.elapsed().as_millis());
+        if is_warren_direct(&conn) {
+            direct += 1;
+        }
+    }
+    times.sort_unstable();
+    println!(
+        "CONNECT runs={runs} median_ms={} min_ms={} max_ms={} direct_at_connect={direct}",
+        times[times.len() / 2],
+        times[0],
+        times[times.len() - 1]
+    );
 }

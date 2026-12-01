@@ -41,6 +41,8 @@ struct Sock {
     max_tx: watch::Sender<Option<usize>>,
     /// Until when everything this socket sends is lost.
     silent_until: Option<std::time::Instant>,
+    /// The one-way delay between this socket and its exit, both ways.
+    delay: std::time::Duration,
 }
 
 #[derive(Default)]
@@ -100,6 +102,7 @@ impl Net {
         let (Some(exit_ip), forward) = (sock.exit, sock.forward) else {
             return;
         };
+        let sender_delay = sock.delay;
         if sock
             .silent_until
             .is_some_and(|until| std::time::Instant::now() < until)
@@ -147,7 +150,16 @@ impl Net {
             return;
         };
         if let Some(target) = self.socks.get(&to) {
-            let _ = target.inbound.try_send((payload, src));
+            let delay = sender_delay + target.delay;
+            if delay.is_zero() {
+                let _ = target.inbound.try_send((payload, src));
+            } else {
+                let inbound = target.inbound.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = inbound.try_send((payload, src));
+                });
+            }
         }
     }
 }
@@ -208,6 +220,7 @@ impl SimNet {
                     public_tx,
                     max_tx,
                     silent_until: None,
+                    delay: std::time::Duration::ZERO,
                 },
             );
             net.attach(id, exit, forwarded);
@@ -249,6 +262,14 @@ impl SimHandle {
         let mut net = self.net.lock().unwrap();
         if let Some(sock) = net.socks.get_mut(&self.id) {
             sock.silent_until = Some(std::time::Instant::now() + length);
+        }
+    }
+
+    /// The one-way delay between the socket and its exit, applied both ways.
+    pub(crate) fn set_delay(&self, delay: std::time::Duration) {
+        let mut net = self.net.lock().unwrap();
+        if let Some(sock) = net.socks.get_mut(&self.id) {
+            sock.delay = delay;
         }
     }
 
