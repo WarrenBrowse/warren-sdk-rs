@@ -844,11 +844,24 @@ pub async fn spawn_migratable_multihop_exit(
     exit_key: SigningKey,
     migration: bool,
 ) -> (SocketAddr, MultihopExitKeys, ExitObserver) {
+    spawn_observed_multihop_exit(exit_key, [0x11u8; EXIT_ID_LEN], migration).await
+}
+
+/// [`spawn_migratable_multihop_exit`] under the exit id `exit_id`, so a test
+/// can list several exits the client tells apart.
+///
+/// # Panics
+///
+/// Panics on any setup failure (test helper).
+pub async fn spawn_observed_multihop_exit(
+    exit_key: SigningKey,
+    exit_id: [u8; EXIT_ID_LEN],
+    migration: bool,
+) -> (SocketAddr, MultihopExitKeys, ExitObserver) {
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
     let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
-    let exit_id = [0x11u8; EXIT_ID_LEN];
 
     let mut cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
         .expect("server config");
@@ -886,11 +899,10 @@ pub async fn spawn_migratable_multihop_exit(
 }
 
 /// Spawns a loopback multihop exit drained for maintenance: it completes every
-/// QUIC handshake, then closes the connection with the engine's drain code
-/// (`WARREN_MH_DRAINING`) before reading any setup, which is what a real
-/// exit's admission gate does while it is drained. The client sees its setup
-/// round-trip closed by the peer. The [`ExitObserver`] counts the dials it
-/// refused.
+/// QUIC handshake, reads the setup request, then closes the connection with
+/// the engine's drain code (`WARREN_MH_DRAINING`) instead of answering it.
+/// The client always sees its setup round-trip closed by the peer, whatever
+/// the scheduling. The [`ExitObserver`] counts the dials it refused.
 ///
 /// # Panics
 ///
@@ -918,13 +930,57 @@ pub async fn spawn_draining_multihop_exit(
                 continue;
             };
             spawned.accepts.fetch_add(1, Ordering::SeqCst);
-            conn.close(
-                quinn::VarInt::from_u32(warrenguard_multihop::WARREN_MH_DRAINING),
-                &[],
-            );
+            tokio::spawn(async move {
+                if let Ok((_send, mut recv)) = conn.accept_bi().await {
+                    let _ = recv.read_to_end(65536).await;
+                }
+                conn.close(
+                    quinn::VarInt::from_u32(warrenguard_multihop::WARREN_MH_DRAINING),
+                    &[],
+                );
+            });
         }
     });
 
+    (
+        addr,
+        MultihopExitKeys {
+            ed25519_pubkey,
+            x25519_pubkey,
+            exit_id,
+        },
+        observer,
+    )
+}
+
+/// Spawns a loopback endpoint that refuses every QUIC connection at the
+/// handshake (`CONNECTION_REFUSED`), as an exit whose server is restarting
+/// does. The [`ExitObserver`] counts the attempts it refused.
+///
+/// # Panics
+///
+/// Panics on any setup failure (test helper).
+pub async fn spawn_refusing_multihop_exit(
+    exit_key: SigningKey,
+    exit_id: [u8; EXIT_ID_LEN],
+) -> (SocketAddr, MultihopExitKeys, ExitObserver) {
+    let ed25519_pubkey = exit_key.verifying_key().to_bytes();
+    let (_recipient_priv, recipient_pub) =
+        ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
+    let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
+    let cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
+        .expect("server config");
+    let endpoint = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap())
+        .expect("server endpoint binds");
+    let addr = endpoint.local_addr().expect("local addr");
+    let observer = ExitObserver::default();
+    let spawned = observer.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            spawned.accepts.fetch_add(1, Ordering::SeqCst);
+            incoming.refuse();
+        }
+    });
     (
         addr,
         MultihopExitKeys {

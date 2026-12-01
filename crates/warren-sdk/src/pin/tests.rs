@@ -419,7 +419,7 @@ async fn a_failed_exit_goes_behind_a_live_one_of_the_pin_until_its_avoid_window_
         "the shared pick: smallest id"
     );
 
-    pinned.dial_failed([1; 16]).await;
+    pinned.dial_failed([1; 16]);
     assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
 
     tokio::time::sleep(FAILED_EXIT_AVOID).await;
@@ -574,23 +574,27 @@ async fn an_exit_convicted_of_forwarding_nothing_goes_behind_a_live_one() {
     let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
     assert_eq!(pinned.next_exit().await.exit_id, [1; 16]);
 
-    pinned
-        .epoch_ended(crate::EpochEndCause::SessionClosed)
-        .await;
+    pinned.epoch_ended(&crate::EpochEnd::new(
+        crate::EpochEndCause::SessionClosed,
+        Some("app_closed"),
+        60,
+    ));
     assert_eq!(
         pinned.next_exit().await.exit_id,
         [1; 16],
         "a session that closed says nothing against its exit"
     );
 
-    pinned.epoch_ended(crate::EpochEndCause::EgressDead).await;
+    pinned.epoch_ended(&crate::EpochEnd::new(
+        crate::EpochEndCause::EgressDead,
+        None,
+        60,
+    ));
     assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_drain_refusal_reads_the_list_again_at_most_once_per_interval() {
-    // Every client of a drained exit is refused at its backoff rate, and the
-    // reads those refusals ask for land on the API during the rollout.
+/// A list that counts its reads, on one NL exit listed live.
+fn counted_list() -> (RosterFetch, Arc<AtomicUsize>) {
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let fetch: RosterFetch = Arc::new(move || {
@@ -603,23 +607,62 @@ async fn a_drain_refusal_reads_the_list_again_at_most_once_per_interval() {
             })
         })
     });
+    (fetch, reads)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_result_reads_the_list_again_at_most_once_per_interval() {
+    // Every client of a failing exit is asked at its backoff rate, and the
+    // reads those dial results ask for land on the API during the rollout.
+    let (fetch, reads) = counted_list();
     let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
     pinned.next_exit().await;
 
-    pinned.drain_refused();
+    pinned.dial_failed([1; 16]);
     pinned.next_exit().await;
-    assert_eq!(reads.load(Ordering::SeqCst), 2, "the first refusal reads");
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "a failed dial reads");
 
-    pinned.drain_refused();
+    pinned.read_asked("a node refused the dial for a drain");
     pinned.next_exit().await;
     assert_eq!(
         reads.load(Ordering::SeqCst),
         2,
-        "a second one within the floor does not"
+        "a second ask within the floor does not, whatever asks"
     );
 
-    tokio::time::advance(REFUSAL_READ_INTERVAL).await;
-    pinned.drain_refused();
+    tokio::time::advance(ASKED_READ_INTERVAL).await;
+    pinned.dial_failed([1; 16]);
     pinned.next_exit().await;
     assert_eq!(reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_held_past_its_age_is_read_again_before_a_pick() {
+    // The API deactivates an exit that stopped reporting, with no drain a
+    // client would hear of: only a read shows it.
+    let (fetch, reads) = counted_list();
+    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    pinned.next_exit().await;
+    pinned.next_exit().await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "a fresh list is reused");
+
+    tokio::time::advance(LIST_MAX_AGE).await;
+    pinned.next_exit().await;
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_the_exit_closed_for_a_drain_reads_the_list_before_the_redial() {
+    let (fetch, reads) = counted_list();
+    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    pinned.next_exit().await;
+
+    pinned.epoch_ended(&crate::EpochEnd::new(
+        crate::EpochEndCause::SessionClosed,
+        Some(warren_transport::DRAIN_CLOSE_LABEL),
+        60,
+    ));
+    pinned.next_exit().await;
+
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }

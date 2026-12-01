@@ -458,6 +458,9 @@ mod per_packet_tests {
 /// name), only the transport verdict, so they are safe on the no-log path.
 #[must_use]
 pub fn close_label(err: &quinn::ConnectionError) -> &'static str {
+    if is_exit_drain_close(err) {
+        return DRAIN_CLOSE_LABEL;
+    }
     match err {
         quinn::ConnectionError::TimedOut => "timed_out",
         quinn::ConnectionError::ApplicationClosed(_) => "app_closed",
@@ -469,6 +472,10 @@ pub fn close_label(err: &quinn::ConnectionError) -> &'static str {
         quinn::ConnectionError::CidsExhausted => "cids_exhausted",
     }
 }
+
+/// The [`close_label`] of the exit's maintenance-drain close: the exit is
+/// draining and the session will not come back on it.
+pub const DRAIN_CLOSE_LABEL: &str = "exit_draining";
 
 /// Whether a QUIC connection error is the exit's maintenance-drain application
 /// close (`WARREN_MH_DRAINING`): a reselect signal, not a transient loss. Reads

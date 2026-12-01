@@ -4887,6 +4887,208 @@ mod pinned_proxy {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_exit_refuses_the_dial_in_the_setup_round_trip_with_its_drain_code() {
+        // The shape the pinned proxy reads a drain refusal from, whatever
+        // the scheduling: the exit closes after reading the setup.
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x23; 32]);
+        let (addr, keys, _refusals) =
+            warren_test_support::spawn_draining_multihop_exit(key, [0x24; 16]).await;
+
+        let refused = test_client()
+            .connect_multihop(&fake_verified_exit(addr, &keys))
+            .await
+            .err()
+            .expect("a drained exit refuses the dial");
+
+        assert!(
+            matches!(
+                &refused,
+                SdkError::Multihop(warren_transport::MultihopError::SetupClosed(_))
+            ),
+            "got {refused:?}"
+        );
+        assert!(refused.is_drain_refusal());
+    }
+
+    /// A pin on an exit the API stopped listing after it failed: the list the
+    /// proxy read at start still lists it, every later read withdraws it.
+    fn listed_then_withdrawn(
+        pin: VerifiedExit,
+        others: Vec<VerifiedExit>,
+    ) -> crate::pin::RosterFetch {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::sync::Arc::new(move || {
+            let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let mut relays = vec![listing(&pin, first)];
+            relays.extend(others.iter().map(|e| listing(e, true)));
+            let mut directory = vec![pin.clone()];
+            directory.extend(others.iter().cloned());
+            let roster = crate::pin::Roster {
+                relays,
+                directory,
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move { Ok(roster) })
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_strict_pin_whose_exit_refuses_connections_waits_on_the_list() {
+        // An exit restarting refuses connections for minutes, and the API
+        // stops listing it: only a read of the list says so.
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x25; 32]);
+        let (addr, keys, refusals) =
+            warren_test_support::spawn_refusing_multihop_exit(key, [0x26; 16]).await;
+        let fetch = listed_then_withdrawn(fake_verified_exit(addr, &keys), Vec::new());
+        let listeners = socks_only_listeners().await;
+
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(keys.ed25519_pubkey),
+                crate::PinPolicy::Strict,
+                &listeners,
+                None,
+                fetch,
+            )
+            .await
+            .expect("the listeners bind");
+
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::PinnedLocationUnavailable,
+                Duration::from_secs(10)
+            )
+            .await
+        );
+        let refused = refusals.accepts();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            refusals.accepts(),
+            refused,
+            "a withdrawn pin is not dialled"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preferring_pin_whose_exit_never_answers_runs_through_another_exit() {
+        // A dial into silence fails only at the idle timeout, shortened here.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x27; 32]);
+        let silent_keys = warren_test_support::MultihopExitKeys {
+            ed25519_pubkey: key.verifying_key().to_bytes(),
+            x25519_pubkey: [0x28; 32],
+            exit_id: [0x29; 16],
+        };
+        let pin = fake_verified_exit(silent.local_addr().expect("addr"), &silent_keys);
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[0x32; 32]);
+        let (other_addr, other_keys) =
+            warren_test_support::spawn_fake_multihop_exit(other_key).await;
+        let fetch = listed_then_withdrawn(pin, vec![fake_verified_exit(other_addr, &other_keys)]);
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(
+            Duration::from_secs(2).try_into().expect("an idle timeout"),
+        ));
+        let (id, _m) = WarrenIdentity::generate();
+        let client = WarrenClient::builder()
+            .identity(id)
+            .api_base("https://api.example.test")
+            .allow_any_server_key()
+            .transport_config(std::sync::Arc::new(transport))
+            .build()
+            .expect("build");
+        let listeners = socks_only_listeners().await;
+
+        let handle = std::sync::Arc::new(client)
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(silent_keys.ed25519_pubkey),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fetch,
+            )
+            .await
+            .expect("the listeners bind");
+
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::OutsidePin,
+                Duration::from_secs(20)
+            )
+            .await
+        );
+        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
+        drop(silent);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_exit_convicted_of_egress_death_is_not_the_one_the_rebuild_dials() {
+        // After a healthy session the rebuild starts at once, and the pick
+        // reads the list again first: a conviction that waits for the pick to
+        // let go of the list reaches it too late.
+        let first_key = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+        let (first_addr, first_keys, first_seen) =
+            warren_test_support::spawn_observed_multihop_exit(first_key, [0x11; 16], true).await;
+        let second_key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let (second_addr, second_keys, second_seen) =
+            warren_test_support::spawn_observed_multihop_exit(second_key, [0x12; 16], true).await;
+        let exits = vec![
+            fake_verified_exit(first_addr, &first_keys),
+            fake_verified_exit(second_addr, &second_keys),
+        ];
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let roster = crate::pin::Roster {
+                relays: exits.iter().map(|e| listing(e, true)).collect(),
+                directory: exits.clone(),
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(roster)
+            })
+        });
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        let listeners = socks_only_listeners().await;
+
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_probed(
+                crate::ExitPin::Location {
+                    country: "zz".to_owned(),
+                    city: None,
+                },
+                crate::PinPolicy::Strict,
+                &listeners,
+                None,
+                fetch,
+                crate::supervisor::EgressProbeArm::Publish(probe_tx),
+            )
+            .await
+            .expect("the listeners bind");
+        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
+        assert_eq!((first_seen.accepts(), second_seen.accepts()), (1, 0));
+
+        let convict = tokio::time::timeout(Duration::from_secs(5), probe_rx.recv())
+            .await
+            .expect("the epoch armed its probe")
+            .expect("notifier");
+        convict.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while second_seen.accepts() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the rebuild dials the other exit");
+        assert_eq!(
+            first_seen.accepts(),
+            1,
+            "the convicted exit is not redialled"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_pinned_proxy_dials_its_servable_pin_and_stops_everything_on_drop() {
         let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;

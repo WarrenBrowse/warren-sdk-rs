@@ -1657,6 +1657,13 @@ impl EpochEnd {
     pub fn new(cause: EpochEndCause, close: Option<&'static str>, up_s: u64) -> Self {
         Self { cause, close, up_s }
     }
+
+    /// Whether the exit closed the session with its drain code: it is
+    /// draining, and a redial to it is refused.
+    #[must_use]
+    pub fn closed_for_drain(&self) -> bool {
+        self.close == Some(warren_transport::DRAIN_CLOSE_LABEL)
+    }
 }
 
 /// How a supervisor arms the per-epoch in-tunnel egress probe. Production only

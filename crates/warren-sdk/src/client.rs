@@ -1529,6 +1529,7 @@ impl<T: HttpTransport> WarrenClient<T> {
             // signed exit list consulted pins through
             // `start_proxy_supervised_pinned` instead.
             || {},
+            crate::supervisor::EgressProbeArm::Spawn,
         )
         .await
     }
@@ -1631,6 +1632,7 @@ impl<T: HttpTransport> WarrenClient<T> {
             move || {
                 drain_cursor.fetch_add(1, Ordering::Relaxed);
             },
+            crate::supervisor::EgressProbeArm::Spawn,
         )
         .await
     }
@@ -1866,6 +1868,7 @@ impl<T: HttpTransport> WarrenClient<T> {
         dns_server: Option<std::net::Ipv4Addr>,
         connect: F,
         on_drain: D,
+        egress_probe: crate::supervisor::EgressProbeArm,
     ) -> Result<SupervisedProxyHandle, SdkError>
     where
         F: FnMut() -> Fut + Send + 'static,
@@ -1925,7 +1928,7 @@ impl<T: HttpTransport> WarrenClient<T> {
                     migration_tx,
                     fatal_tx,
                     epoch_end_tx,
-                    egress_probe: crate::supervisor::EgressProbeArm::Spawn,
+                    egress_probe,
                     reconnect_request: supervisor_reconnect,
                     wake,
                 },
@@ -1987,10 +1990,13 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
     ///
     /// Unlike [`Self::start_proxy_supervised_on`], which redials one exit
     /// chosen up front, every (re)connect picks its exit from the signed exit
-    /// list, re-read after a drain (an advisory or a refused dial) and, while
-    /// the pin is withdrawn, on the pacing described on
-    /// [`PinPolicy`](crate::PinPolicy). An exit the list withdraws is never
-    /// dialled. [`SupervisedProxyHandle::watch_pin_state`] says when the pinned
+    /// list, re-read when the one held is two minutes old, after a failed dial
+    /// or a drain (an advisory, a refused dial, a drain close), and, while the
+    /// pin is withdrawn, on the pacing described on
+    /// [`PinPolicy`](crate::PinPolicy). An exit the list read last withdraws is
+    /// not dialled, until that list passes its signed expiry with no fresher
+    /// one readable (the pin then wins; see the `pin` module).
+    /// [`SupervisedProxyHandle::watch_pin_state`] says when the pinned
     /// location is under maintenance.
     ///
     /// # Errors
@@ -2033,6 +2039,28 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         dns_server: Option<std::net::Ipv4Addr>,
         fetch: crate::pin::RosterFetch,
     ) -> Result<SupervisedProxyHandle, SdkError> {
+        self.start_pinned_probed(
+            pin,
+            policy,
+            listeners,
+            dns_server,
+            fetch,
+            crate::supervisor::EgressProbeArm::Spawn,
+        )
+        .await
+    }
+
+    /// [`Self::start_pinned_with`] arming the egress probe as `egress_probe`
+    /// says.
+    pub(crate) async fn start_pinned_probed(
+        self: Arc<Self>,
+        pin: crate::ExitPin,
+        policy: crate::PinPolicy,
+        listeners: &crate::proxy::ProxyListeners,
+        dns_server: Option<std::net::Ipv4Addr>,
+        fetch: crate::pin::RosterFetch,
+        egress_probe: crate::supervisor::EgressProbeArm,
+    ) -> Result<SupervisedProxyHandle, SdkError> {
         let connector = Arc::new(crate::pin::PinnedConnector::new(
             pin,
             policy,
@@ -2046,6 +2074,16 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         let rtt_cache = Arc::clone(&self.rtt_cache);
         let picker = Arc::clone(&connector);
         let drained = Arc::clone(&connector);
+        // How the last epoch ended, read by the next dial before it picks:
+        // the supervisor publishes it before it redials, so the pick already
+        // knows an exit it convicted. Filled once the supervisor is spawned,
+        // before any epoch can have ended.
+        let epoch_ends: Arc<
+            std::sync::OnceLock<
+                std::sync::Mutex<tokio::sync::watch::Receiver<Option<crate::EpochEnd>>>,
+            >,
+        > = Arc::default();
+        let ended = Arc::clone(&epoch_ends);
         let mut handle = self
             .spawn_supervised(
                 listeners.clone(),
@@ -2055,6 +2093,19 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                     let picker = Arc::clone(&picker);
                     let transport_config = transport_config.clone();
                     let rtt_cache = Arc::clone(&rtt_cache);
+                    let last_end = ended.get().and_then(|ends| {
+                        let mut ends = ends
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if ends.has_changed().unwrap_or(false) {
+                            *ends.borrow_and_update()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(end) = last_end {
+                        picker.epoch_ended(&end);
+                    }
                     async move {
                         let exit = picker.next_exit().await;
                         let dialled = establish_multihop(
@@ -2067,38 +2118,29 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                         )
                         .await;
                         if let Err(error) = &dialled {
-                            picker.dial_failed(exit.exit_id).await;
                             if error.is_drain_refusal() {
-                                picker.drain_refused();
+                                picker.read_asked("a node refused the dial for a drain");
                             }
+                            picker.dial_failed(exit.exit_id);
                         }
                         dialled
                     }
                 },
-                // A drain advisory, or a dial the exit refused while draining:
-                // the next pick decides on a freshly read list.
-                move || drained.roster_due(),
+                // A drain advisory, an egress-dead conviction or a reselect
+                // verdict: the next pick decides on a freshly read list.
+                move || drained.read_asked("the exit is being left"),
+                egress_probe,
             )
             .await?;
+        let _ = epoch_ends.set(std::sync::Mutex::new(handle.watch_epoch_end()));
         handle.pin_state_rx = connector.watch_state();
         let reconnect = Arc::clone(&handle.reconnect_request);
-        let mut epoch_ends = handle.watch_epoch_end();
-        let convicted = Arc::clone(&connector);
-        handle.pin_task = Some(tokio::spawn(async move {
-            // The picker learns which epochs ended on a convicted exit.
-            let convictions = async move {
-                while epoch_ends.changed().await.is_ok() {
-                    let ended = *epoch_ends.borrow_and_update();
-                    if let Some(end) = ended {
-                        convicted.epoch_ended(end.cause).await;
-                    }
-                }
-            };
-            let returns = crate::pin::return_loop(connector, move || {
+        handle.pin_task = Some(tokio::spawn(crate::pin::return_loop(
+            connector,
+            move || {
                 reconnect.notify_one();
-            });
-            tokio::join!(convictions, returns);
-        }));
+            },
+        )));
         Ok(handle)
     }
 }

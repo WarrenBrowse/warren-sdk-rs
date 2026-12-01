@@ -33,6 +33,15 @@ the pre-release `0.0.x` line.
   pin a rollout withdrew is waited for instead of redialled, and a preferring
   one runs through another exit. The refusal used to leave the list unread:
   on a real exit a drained pin was redialled every 8 to 15 s for over 4 min.
+- A pinned proxy reads the signed exit list again before a dial whenever the
+  one held is two minutes old, and after any failed dial, a session the exit
+  closed with its drain code, an egress-dead conviction or a reselect verdict,
+  all under one 30 s floor. An exit that refuses or ignores connections while
+  it restarts, or that the API deactivated with no drain, is then left by a
+  preferring proxy and waited for by a strict one, instead of redialled with
+  the state still on the pin. An egress-dead conviction reaches the very next
+  pick. `EpochEnd::closed_for_drain` and `warren_transport::DRAIN_CLOSE_LABEL`
+  (the close label of the drain code) are new.
 - Pinned supervised proxy with an explicit pin policy:
   `WarrenClient::start_proxy_supervised_pinned` takes an `ExitPin` (one exit,
   or a country) and a `PinPolicy`. Every (re)connect picks its exit from the

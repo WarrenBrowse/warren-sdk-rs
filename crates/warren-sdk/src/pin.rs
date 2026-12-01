@@ -31,7 +31,21 @@
 //!   restart it once more, and each cycle would otherwise cost two moves. A
 //!   reconnect, which has no session to keep, dials a servable pin at once.
 //! - A list past its signed expiry withdraws nothing: re-reads that keep
-//!   failing must not keep the datapath off its pin on an outdated word.
+//!   failing must not keep the datapath off its pin on an outdated word. This
+//!   is the chosen behaviour, the pin winning over a list nobody can refresh:
+//!   while the API cannot be reached (blocked, or down), an exit the last
+//!   list marked inactive may be dialled again once that list expires, and
+//!   the held directory, which carries the exits' keys and endpoints and not
+//!   their service status, is used as long as it is held. A drained exit
+//!   still refuses that dial with its drain code, and a client that cannot
+//!   reach the API has no fresher word to act on: keeping it off its pin for
+//!   good would trade a refused dial for a datapath that never comes back.
+//!
+//! The list is read again before a dial whenever the one held is older than
+//! [`LIST_MAX_AGE`], and when a dial result asks for it (a failed dial, a drain
+//! refusal or drain close, an egress-dead conviction, a reselect verdict), at
+//! most once per [`ASKED_READ_INTERVAL`]: the API withdraws an exit that
+//! stopped serving whether or not it was drained, and only a read says so.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,28 +199,40 @@ pub(crate) struct PinnedConnector {
     /// Unix seconds, for the list's signed expiry.
     unix_now: fn() -> u64,
     /// The exit the last pick returned, which the epoch now ending ran on.
-    last_picked: tokio::sync::Mutex<Option<[u8; 16]>>,
-    /// When a drain refusal last asked for a read of the list.
-    refusal_read_at: std::sync::Mutex<Option<Instant>>,
+    last_picked: std::sync::Mutex<Option<[u8; 16]>>,
+    /// Exits whose dial failed or whose session was convicted, with when:
+    /// tried after the others until the entry lapses, so an exit listed live
+    /// but failing is not redialled for ever while another exit could serve.
+    /// Outside [`Inner`], which a pick holds through its re-read of the list:
+    /// a conviction recorded behind that lock would reach the pick too late.
+    failed: std::sync::Mutex<Vec<([u8; 16], Instant)>>,
+    /// When a dial result last asked for a read of the list.
+    asked_read_at: std::sync::Mutex<Option<Instant>>,
 }
 
 struct Inner {
     roster: Option<Roster>,
     pacing: PinReturn<()>,
     poll_at: Option<Instant>,
-    /// Exits whose dial failed, with when: tried after the others until the
-    /// entry lapses, so an exit listed live but failing is not redialled
-    /// for ever while another exit could serve.
-    failed: Vec<([u8; 16], Instant)>,
+    /// When the list was last read, or tried: past [`LIST_MAX_AGE`] a pick
+    /// tries again, and an API that cannot answer costs one wait per age.
+    read_at: Option<Instant>,
 }
 
 /// How long an exit whose dial failed goes to the back of the picks: the
 /// engine's drained-exit avoid window.
 pub(crate) const FAILED_EXIT_AVOID: Duration = crate::portfollow::DEFAULT_AVOID_TTL;
 
-/// Floor between two reads of the list a drain refusal asks for, the
-/// desktop daemon's.
-pub(crate) const REFUSAL_READ_INTERVAL: Duration = pacing::ROSTER_POLL_MIN;
+/// Floor between two reads of the list a dial result asks for (a failed dial,
+/// a drain refusal or close, an egress-dead conviction, a reselect verdict),
+/// the desktop daemon's: every client of a failing exit asks at its backoff
+/// rate, and those reads land on the API during the rollout itself.
+pub(crate) const ASKED_READ_INTERVAL: Duration = pacing::ROSTER_POLL_MIN;
+
+/// Age past which a pick reads the list again before deciding: the API
+/// deactivates an exit that stopped reporting without any drain a client
+/// would hear of.
+pub(crate) const LIST_MAX_AGE: Duration = pacing::ROSTER_POLL_MAX;
 
 /// How long a pick waits before trying again to read a list it never held.
 const FIRST_READ_RETRY: Duration = pacing::ROSTER_POLL_MIN;
@@ -228,13 +254,14 @@ impl PinnedConnector {
                 roster: None,
                 pacing: PinReturn::default(),
                 poll_at: None,
-                failed: Vec::new(),
+                read_at: None,
             }),
             state_tx: tokio::sync::watch::channel(PinState::OnPin).0,
             picks_tx: tokio::sync::watch::channel(0).0,
             unix_now: now_unix_secs,
-            last_picked: tokio::sync::Mutex::new(None),
-            refusal_read_at: std::sync::Mutex::new(None),
+            last_picked: std::sync::Mutex::new(None),
+            failed: std::sync::Mutex::new(Vec::new()),
+            asked_read_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -256,14 +283,19 @@ impl PinnedConnector {
     }
 
     /// The dial to `exit_id` failed: it goes to the back of the picks for
-    /// [`FAILED_EXIT_AVOID`].
-    pub(crate) async fn dial_failed(&self, exit_id: [u8; 16]) {
+    /// [`FAILED_EXIT_AVOID`], and the list is read again before the next
+    /// dial, which then decides on its word: the API withdraws an exit that
+    /// stopped serving, drained or not.
+    pub(crate) fn dial_failed(&self, exit_id: [u8; 16]) {
         let now = Instant::now();
-        let mut inner = self.inner.lock().await;
-        inner.failed.retain(|&(id, at)| {
-            id != exit_id && now.saturating_duration_since(at) < FAILED_EXIT_AVOID
-        });
-        inner.failed.push((exit_id, now));
+        {
+            let mut failed = lock(&self.failed);
+            failed.retain(|&(id, at)| {
+                id != exit_id && now.saturating_duration_since(at) < FAILED_EXIT_AVOID
+            });
+            failed.push((exit_id, now));
+        }
+        self.read_asked("a dial failed");
     }
 
     /// `exits` in the order a pick tries them: the exits whose dial did not
@@ -276,8 +308,7 @@ impl PinnedConnector {
         inner: &Inner,
         now: Instant,
     ) -> Vec<VerifiedExit> {
-        let failed: Vec<[u8; 16]> = inner
-            .failed
+        let failed: Vec<[u8; 16]> = lock(&self.failed)
             .iter()
             .filter(|(_, at)| now.saturating_duration_since(*at) < FAILED_EXIT_AVOID)
             .map(|(id, _)| *id)
@@ -316,17 +347,21 @@ impl PinnedConnector {
         self.picks_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// The epoch running on the last pick ended for `cause`. An egress-dead
+    /// The epoch running on the last pick ended as `end` says. Called by the
+    /// next dial before it picks, so the pick already knows. An egress-dead
     /// conviction (the exit stopped forwarding over a session the transport
-    /// still held) sends that exit behind the others like a failed dial, so
-    /// the rebuild does not land on it again while another can serve.
-    pub(crate) async fn epoch_ended(&self, cause: crate::EpochEndCause) {
-        if cause != crate::EpochEndCause::EgressDead {
-            return;
-        }
-        let last = *self.last_picked.lock().await;
-        if let Some(exit_id) = last {
-            self.dial_failed(exit_id).await;
+    /// still held) sends that exit behind the others like a failed dial. A
+    /// session the exit closed with the drain code, with no advisory first,
+    /// asks for the list like a drain refusal, instead of a dial wasted on
+    /// the draining exit.
+    pub(crate) fn epoch_ended(&self, end: &crate::EpochEnd) {
+        if end.cause == crate::EpochEndCause::EgressDead {
+            let last = *lock(&self.last_picked);
+            if let Some(exit_id) = last {
+                self.dial_failed(exit_id);
+            }
+        } else if end.closed_for_drain() {
+            self.read_asked("the exit closed the session for a drain");
         }
     }
 
@@ -341,21 +376,20 @@ impl PinnedConnector {
         self.roster_due.store(true, Ordering::SeqCst);
     }
 
-    /// A node of the last dial closed it with the drain code. The list, not
-    /// that node, says whether the exit is withdrawn: the next pick reads it
-    /// again, at most once per [`REFUSAL_READ_INTERVAL`], since every client
-    /// of a drained exit is refused at its backoff rate and those reads land
-    /// on the API during the rollout itself.
-    pub(crate) fn drain_refused(&self) {
+    /// A dial result asks for the list `why`: the next pick reads it again,
+    /// at most once per [`ASKED_READ_INTERVAL`]. The line says which path ran,
+    /// and names nothing.
+    pub(crate) fn read_asked(&self, why: &'static str) {
         let now = Instant::now();
-        let mut last = self
-            .refusal_read_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last.is_some_and(|at| now.saturating_duration_since(at) < REFUSAL_READ_INTERVAL) {
+        let mut last = lock(&self.asked_read_at);
+        if last.is_some_and(|at| now.saturating_duration_since(at) < ASKED_READ_INTERVAL) {
             return;
         }
         *last = Some(now);
+        drop(last);
+        tracing::info!(
+            "pinned datapath: {why}; reading the signed exit list again before the next dial"
+        );
         self.roster_due();
     }
 
@@ -368,6 +402,7 @@ impl PinnedConnector {
     /// Re-reads the list; `true` when the read succeeded.
     async fn refresh(&self, inner: &mut Inner) -> bool {
         self.roster_due.store(false, Ordering::SeqCst);
+        inner.read_at = Some(Instant::now());
         match tokio::time::timeout(ROSTER_FETCH_WAIT, (self.fetch)()).await {
             Ok(Ok(roster)) => {
                 inner.roster = Some(roster);
@@ -396,7 +431,10 @@ impl PinnedConnector {
     pub(crate) async fn next_exit(&self) -> VerifiedExit {
         loop {
             let mut inner = self.inner.lock().await;
-            if inner.roster.is_none() || self.roster_due.load(Ordering::SeqCst) {
+            let stale = inner
+                .read_at
+                .is_none_or(|at| Instant::now().saturating_duration_since(at) >= LIST_MAX_AGE);
+            if inner.roster.is_none() || stale || self.roster_due.load(Ordering::SeqCst) {
                 let _ = self.refresh(&mut inner).await;
             }
             let now = Instant::now();
@@ -426,7 +464,7 @@ impl PinnedConnector {
                 }
                 inner.poll_at = None;
                 self.set_state(PinState::OnPin);
-                *self.last_picked.lock().await = Some(on_pin.exit_id);
+                *lock(&self.last_picked) = Some(on_pin.exit_id);
                 self.picked();
                 return on_pin;
             }
@@ -441,7 +479,7 @@ impl PinnedConnector {
                          running through another exit until it is back"
                     );
                 }
-                *self.last_picked.lock().await = Some(elsewhere.exit_id);
+                *lock(&self.last_picked) = Some(elsewhere.exit_id);
                 self.picked();
                 return elsewhere;
             }
@@ -536,6 +574,14 @@ pub(crate) async fn return_loop(connector: Arc<PinnedConnector>, reconnect: impl
             return;
         }
     }
+}
+
+/// `mutex`, whatever a panicked holder left: its data is plain values, never
+/// half-written across an await.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// How long a pick waits for a list re-read before deciding without it.
