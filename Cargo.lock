@@ -5672,6 +5672,7 @@ dependencies = [
  "warren-transport",
  "warren-wire",
  "warrenguard-config",
+ "warrenguard-multihop",
  "warrenguard-natpmp-server",
  "warrenguard-token",
 ]

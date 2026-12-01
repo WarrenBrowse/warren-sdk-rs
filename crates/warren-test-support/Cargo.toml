@@ -12,6 +12,9 @@ publish = false
 [dependencies]
 warren-transport = { path = "../warren-transport" }
 warren-wire = { path = "../warren-wire" }
+# The engine's close codes, so a fake exit refuses a dial with the very code a
+# real one sends.
+warrenguard-multihop = { workspace = true }
 # Single home of the client ALPN, so the fake exit matches the real client.
 warrenguard-config = { workspace = true }
 ed25519-dalek = { workspace = true }

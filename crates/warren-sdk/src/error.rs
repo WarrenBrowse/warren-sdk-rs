@@ -118,6 +118,14 @@ impl SdkError {
         matches!(self, Self::PortForward(e) if e.is_suggested_port_conflict())
     }
 
+    /// Whether a node of the circuit refused the dial with the exit's
+    /// maintenance-drain code. See
+    /// [`MultihopError::is_drain_refusal`](warren_transport::MultihopError::is_drain_refusal).
+    #[must_use]
+    pub fn is_drain_refusal(&self) -> bool {
+        matches!(self, SdkError::Multihop(e) if e.is_drain_refusal())
+    }
+
     /// The engine's reconnect verdict for a (re)connect failure, mapped (never
     /// re-decided) from the transport error the engine classified. A supervisor
     /// consults it to STOP on a fatal business rejection, reselect a different

@@ -586,3 +586,40 @@ async fn an_exit_convicted_of_forwarding_nothing_goes_behind_a_live_one() {
     pinned.epoch_ended(crate::EpochEndCause::EgressDead).await;
     assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_refusal_reads_the_list_again_at_most_once_per_interval() {
+    // Every client of a drained exit is refused at its backoff rate, and the
+    // reads those refusals ask for land on the API during the rollout.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let fetch: RosterFetch = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(Roster {
+                directory: vec![exit(1, "NL")],
+                relays: vec![listed(1, true)],
+                expires_at: u64::MAX,
+            })
+        })
+    });
+    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    pinned.next_exit().await;
+
+    pinned.drain_refused();
+    pinned.next_exit().await;
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "the first refusal reads");
+
+    pinned.drain_refused();
+    pinned.next_exit().await;
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "a second one within the floor does not"
+    );
+
+    tokio::time::advance(REFUSAL_READ_INTERVAL).await;
+    pinned.drain_refused();
+    pinned.next_exit().await;
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+}

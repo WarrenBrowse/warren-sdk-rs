@@ -239,6 +239,24 @@ impl MultihopError {
         }
     }
 
+    /// Whether a node of the circuit closed the dial with the exit's
+    /// maintenance-drain code, at any step: during the setup round-trip (a
+    /// drained exit's admission gate closes there), or later on the session.
+    /// Distinct from [`Self::retryability`], which keeps a close during setup
+    /// on the same target: the node that closed then may be the entry relay,
+    /// whose word must not choose an exit. A caller that holds a signed exit
+    /// list may still take it as a reason to read that list again, which
+    /// decides on the exit's own signed status.
+    #[must_use]
+    pub fn is_drain_refusal(&self) -> bool {
+        match self {
+            MultihopError::SetupClosed(source)
+            | MultihopError::Quic { source, .. }
+            | MultihopError::ReadDatagram(source) => is_exit_drain_close(source),
+            _ => false,
+        }
+    }
+
     /// True when the failure refused ONE datagram over a session that is still
     /// usable, so a datapath drops and counts the packet instead of tearing the
     /// epoch down.
@@ -2861,6 +2879,18 @@ mod policy_tests {
             matches!(err.retryability(), Retryability::RetrySameTarget),
             "a close during setup must never reselect, got {err:?}"
         );
+    }
+
+    #[test]
+    fn a_drain_close_at_any_step_is_a_drain_refusal_and_nothing_else_is() {
+        assert!(map_engine_err(EngineMultihopError::SetupClosed(drain_close())).is_drain_refusal());
+        assert!(MultihopError::ReadDatagram(drain_close()).is_drain_refusal());
+        let lease = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: quinn::VarInt::from_u32(warrenguard_multihop::WARREN_MH_LEASE_EXPIRED),
+            reason: bytes::Bytes::new(),
+        });
+        assert!(!MultihopError::SetupClosed(lease).is_drain_refusal());
+        assert!(!MultihopError::SetupClosed(quinn::ConnectionError::Reset).is_drain_refusal());
     }
 
     #[test]

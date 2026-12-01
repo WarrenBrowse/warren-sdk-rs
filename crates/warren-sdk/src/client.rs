@@ -2066,8 +2066,11 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                             rtt_cache,
                         )
                         .await;
-                        if dialled.is_err() {
+                        if let Err(error) = &dialled {
                             picker.dial_failed(exit.exit_id).await;
+                            if error.is_drain_refusal() {
+                                picker.drain_refused();
+                            }
                         }
                         dialled
                     }

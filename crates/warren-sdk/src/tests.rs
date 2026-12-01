@@ -4776,6 +4776,116 @@ mod pinned_proxy {
         assert_ne!(handle.state(), ConnectionState::Connected);
     }
 
+    /// A pin on an exit a rollout drained: the exit refuses every dial with
+    /// the engine's drain code, and the list the proxy read at start, before
+    /// the drain, still lists it. Every later read withdraws it.
+    async fn drained_pin_read_before_the_drain(
+        others: Vec<VerifiedExit>,
+    ) -> (
+        crate::ExitPin,
+        crate::pin::RosterFetch,
+        warren_test_support::ExitObserver,
+    ) {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+        let (addr, keys, refusals) =
+            warren_test_support::spawn_draining_multihop_exit(key, [0x22; 16]).await;
+        let pin = fake_verified_exit(addr, &keys);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let mut relays = vec![listing(&pin, first)];
+            relays.extend(others.iter().map(|e| listing(e, true)));
+            let mut directory = vec![pin.clone()];
+            directory.extend(others.iter().cloned());
+            let roster = crate::pin::Roster {
+                relays,
+                directory,
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move { Ok(roster) })
+        });
+        (
+            crate::ExitPin::ExitKey(keys.ed25519_pubkey),
+            fetch,
+            refusals,
+        )
+    }
+
+    async fn reaches_pin_state(
+        handle: &SupervisedProxyHandle,
+        wanted: crate::PinState,
+        within: Duration,
+    ) -> bool {
+        let mut states = handle.watch_pin_state();
+        tokio::time::timeout(within, async {
+            while *states.borrow_and_update() != wanted {
+                if states.changed().await.is_err() {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_strict_pin_whose_exit_refuses_for_a_drain_waits_on_the_list_instead_of_redialling() {
+        // Real exit, 2026-12-01: the drained pin was redialled every 8 to
+        // 15 s for 4 min 37 s with the state still on the pin, because the
+        // refusal never made the proxy read the list again.
+        let (pin, fetch, refusals) = drained_pin_read_before_the_drain(Vec::new()).await;
+        let listeners = socks_only_listeners().await;
+
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(pin, crate::PinPolicy::Strict, &listeners, None, fetch)
+            .await
+            .expect("the listeners bind");
+
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::PinnedLocationUnavailable,
+                Duration::from_secs(10)
+            )
+            .await,
+            "the refusal sends the proxy to the list, which withdraws the pin"
+        );
+        let refused = refusals.accepts();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            refusals.accepts(),
+            refused,
+            "a withdrawn pin is not dialled again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preferring_pin_whose_exit_refuses_for_a_drain_runs_through_another_exit() {
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
+        let (other_addr, other_keys) =
+            warren_test_support::spawn_fake_multihop_exit(other_key).await;
+        let other = fake_verified_exit(other_addr, &other_keys);
+        let (pin, fetch, _refusals) = drained_pin_read_before_the_drain(vec![other]).await;
+        let listeners = socks_only_listeners().await;
+
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(pin, crate::PinPolicy::Prefer, &listeners, None, fetch)
+            .await
+            .expect("the listeners bind");
+
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::OutsidePin,
+                Duration::from_secs(10)
+            )
+            .await,
+            "the refusal sends the proxy to the list, which withdraws the pin"
+        );
+        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pinned_proxy_dials_its_servable_pin_and_stops_everything_on_drop() {
         let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);

@@ -186,6 +186,8 @@ pub(crate) struct PinnedConnector {
     unix_now: fn() -> u64,
     /// The exit the last pick returned, which the epoch now ending ran on.
     last_picked: tokio::sync::Mutex<Option<[u8; 16]>>,
+    /// When a drain refusal last asked for a read of the list.
+    refusal_read_at: std::sync::Mutex<Option<Instant>>,
 }
 
 struct Inner {
@@ -201,6 +203,10 @@ struct Inner {
 /// How long an exit whose dial failed goes to the back of the picks: the
 /// engine's drained-exit avoid window.
 pub(crate) const FAILED_EXIT_AVOID: Duration = crate::portfollow::DEFAULT_AVOID_TTL;
+
+/// Floor between two reads of the list a drain refusal asks for, the
+/// desktop daemon's.
+pub(crate) const REFUSAL_READ_INTERVAL: Duration = pacing::ROSTER_POLL_MIN;
 
 /// How long a pick waits before trying again to read a list it never held.
 const FIRST_READ_RETRY: Duration = pacing::ROSTER_POLL_MIN;
@@ -228,6 +234,7 @@ impl PinnedConnector {
             picks_tx: tokio::sync::watch::channel(0).0,
             unix_now: now_unix_secs,
             last_picked: tokio::sync::Mutex::new(None),
+            refusal_read_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -332,6 +339,24 @@ impl PinnedConnector {
     /// dial, which then decides on its word.
     pub(crate) fn roster_due(&self) {
         self.roster_due.store(true, Ordering::SeqCst);
+    }
+
+    /// A node of the last dial closed it with the drain code. The list, not
+    /// that node, says whether the exit is withdrawn: the next pick reads it
+    /// again, at most once per [`REFUSAL_READ_INTERVAL`], since every client
+    /// of a drained exit is refused at its backoff rate and those reads land
+    /// on the API during the rollout itself.
+    pub(crate) fn drain_refused(&self) {
+        let now = Instant::now();
+        let mut last = self
+            .refusal_read_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|at| now.saturating_duration_since(at) < REFUSAL_READ_INTERVAL) {
+            return;
+        }
+        *last = Some(now);
+        self.roster_due();
     }
 
     fn candidates(&self, roster: &Roster, pin: Option<&ExitPin>) -> Vec<VerifiedExit> {

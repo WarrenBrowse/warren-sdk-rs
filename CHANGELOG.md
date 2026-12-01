@@ -26,6 +26,13 @@ the pre-release `0.0.x` line.
 
 ### Added
 
+- `MultihopError::is_drain_refusal` and `SdkError::is_drain_refusal`: whether
+  a node of the circuit closed the dial with the exit's drain code, at any
+  step. A pinned proxy whose dial an exit refuses this way reads the signed
+  exit list again (at most once per 30 s) before its next dial, so a strict
+  pin a rollout withdrew is waited for instead of redialled, and a preferring
+  one runs through another exit. The refusal used to leave the list unread:
+  on a real exit a drained pin was redialled every 8 to 15 s for over 4 min.
 - Pinned supervised proxy with an explicit pin policy:
   `WarrenClient::start_proxy_supervised_pinned` takes an `ExitPin` (one exit,
   or a country) and a `PinPolicy`. Every (re)connect picks its exit from the
