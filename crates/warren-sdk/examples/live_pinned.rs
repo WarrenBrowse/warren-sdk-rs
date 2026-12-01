@@ -13,6 +13,11 @@
 //!
 //! - `WARREN_MNEMONIC_FILE` (or `WARREN_MNEMONIC`): a subscribed account.
 //! - `WARREN_API_URL`: the API to use instead of the build's product API.
+//! - `WARREN_SERVER_PUBKEY`: hex of the server key that signs the exit list
+//!   (default: the key of this build's channel).
+//! - `WARREN_MULTIHOP_ROOT_PUBKEY`: hex of the multi-hop directory root key,
+//!   comma-separated for several (default: the roots of this build's channel,
+//!   none where the channel has none provisioned).
 //! - `PIN_COUNTRY` (two letters) or `PIN_EXIT_ID` (32 hex characters).
 //! - `PIN_POLICY`: `strict` (default) or `prefer`.
 //! - `PIN_HOLD_SECS`: how long to watch.
@@ -22,7 +27,19 @@ use warren_sdk::net::ProxyConfig;
 use warren_sdk::{ExitPin, PinPolicy, ProxyListeners, WarrenClient};
 
 const API_BASE: &str = warren_sdk::product::API_URL;
-const SERVER_PUBKEY_PIN: &str = "4c2c9253c426ae4db4cc88703f9ac802a020420c7fea6479c87af530ada72c3e";
+
+/// The deployment this build's channel targets, for its key defaults.
+fn channel_environment() -> warren_sdk::product::Environment {
+    match warren_sdk::product::CHANNEL {
+        warren_sdk::product::Channel::Prod => warren_sdk::product::Environment::Prod,
+        warren_sdk::product::Channel::Beta => warren_sdk::product::Environment::Beta,
+    }
+}
+
+/// `name` from the environment, unless unset or blank.
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
 
 fn now_ms() -> u128 {
     std::time::SystemTime::now()
@@ -64,13 +81,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|secs| secs.parse::<u64>().ok())
         .unwrap_or(900);
 
-    let client = std::sync::Arc::new(
-        WarrenClient::builder()
-            .identity(identity)
-            .api_base(&api_base)
-            .server_pubkey_pin(SERVER_PUBKEY_PIN)
-            .build()?,
-    );
+    let environment = channel_environment();
+    let server_key = env("WARREN_SERVER_PUBKEY").unwrap_or_else(|| {
+        environment
+            .server_pubkeys_hex()
+            .ok()
+            .and_then(|keys| keys.first().copied())
+            .unwrap_or(warren_sdk::product::SERVER_PUBKEY_HEX)
+            .to_owned()
+    });
+    let roots: Vec<String> = match env(warren_sdk::product::MULTIHOP_ROOT_PUBKEY_ENV) {
+        Some(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => environment
+            .multihop_root_pubkeys_hex()
+            .unwrap_or(&[])
+            .iter()
+            .map(|root| (*root).to_owned())
+            .collect(),
+    };
+    let mut builder = WarrenClient::builder()
+        .identity(identity)
+        .api_base(&api_base)
+        .server_pubkey_pin(server_key.trim());
+    for root in roots {
+        builder = builder.multihop_root_pubkey_pin(root);
+    }
+    let client = std::sync::Arc::new(builder.build()?);
     let listeners = ProxyListeners::bind(&ProxyConfig {
         socks5: "127.0.0.1:0".parse()?,
         http: None,
