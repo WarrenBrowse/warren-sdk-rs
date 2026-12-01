@@ -237,9 +237,8 @@ impl WarrenEndpointBuilder {
     }
 
     /// A relay map reached through `proxy`, with the tests' self-signed
-    /// certificate accepted (the leak test, which samples sockets on macOS
-    /// and Linux only).
-    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    /// certificate accepted.
+    #[cfg(test)]
     pub(crate) fn test_relay_through_proxy(mut self, map: iroh::RelayMap, proxy: Url) -> Self {
         self.relay = Relay::ThroughProxy {
             mode: RelayMode::Custom(map),
@@ -254,7 +253,7 @@ impl WarrenEndpointBuilder {
     /// application's connection is up: a relay leg that honours it cannot win
     /// the handshake race the Warren path wins on real exits, however loaded
     /// the test host is.
-    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    #[cfg(test)]
     pub(crate) fn test_hold_relay_while_connecting(mut self, hold: watch::Sender<bool>) -> Self {
         self.relay_hold = Some(hold);
         self

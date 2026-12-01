@@ -71,21 +71,22 @@ pub(crate) async fn peer_with(
 }
 
 /// A peer whose first connection to another peer cannot land on the relay:
-/// its relay leg is held from the introduction until that connection is up
-/// (where the platform has the proxy hook; elsewhere a plain relay leg).
+/// its relay leg is held from the introduction until that connection is up.
 pub(crate) async fn peer_with_held_relay(net: &SimNet, exit: Ipv4Addr, map: &RelayMap) -> Peer {
-    let (socket, handle) = net.socket(exit, true, FULL_BUDGET);
-    let builder = WarrenEndpoint::builder(socket).alpns(vec![ECHO.to_vec()]);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let builder = {
-        let (hold, held) = tokio::sync::watch::channel(false);
-        builder
-            .test_relay_through_proxy(map.clone(), relay_proxy(RELAY_LEG_DELAY, held).await)
-            .test_hold_relay_while_connecting(hold)
-    };
+    let leg = RELAY_LEG_DELAY;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let builder = builder.test_relay(map.clone());
-    serve(builder.bind().await.expect("bind"), handle)
+    let leg = Duration::ZERO;
+    let (socket, handle) = net.socket(exit, true, FULL_BUDGET);
+    let (hold, held) = tokio::sync::watch::channel(false);
+    let ep = WarrenEndpoint::builder(socket)
+        .alpns(vec![ECHO.to_vec()])
+        .test_relay_through_proxy(map.clone(), relay_proxy(leg, held).await)
+        .test_hold_relay_while_connecting(hold)
+        .bind()
+        .await
+        .expect("bind");
+    serve(ep, handle)
 }
 
 fn serve(ep: WarrenEndpoint, handle: SimHandle) -> Peer {
@@ -735,9 +736,9 @@ async fn delaying_proxy(delay: Duration) -> url::Url {
     relay_proxy(delay, tokio::sync::watch::channel(false).1).await
 }
 
-/// [`delaying_proxy`], which also forwards nothing either way while `held`
-/// is raised (what it reads meanwhile waits, nothing is dropped).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// A loopback `CONNECT` proxy that holds every byte for `delay` each way,
+/// and forwards nothing either way while `held` is raised (what it reads
+/// meanwhile waits, nothing is dropped).
 async fn relay_proxy(delay: Duration, held: tokio::sync::watch::Receiver<bool>) -> url::Url {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     async fn pump(
