@@ -81,6 +81,7 @@ pub(crate) async fn peer_with(
 /// The relay leg is a few milliseconds longer than the Warren path, as it is
 /// through the tunnel (one more hop): a first dial then lands on Warren the
 /// way it does on real exits, whatever the load on the test host.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const RELAY_LEG_DELAY: Duration = Duration::from_millis(5);
 
 /// `builder` with the in-process relay, reached through a proxy that adds
