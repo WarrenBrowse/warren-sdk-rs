@@ -302,6 +302,8 @@ struct Peer {
     controls: Slots,
     /// Our own address as last delivered to this peer in an announcement.
     delivered_own: Option<Option<SocketAddrV4>>,
+    /// The peer ever held a control connection with us.
+    speaks_control: bool,
 }
 
 /// What a peer may spend, kept beyond its entry (see [`MAX_RETIRED_BUDGETS`]).
@@ -348,6 +350,7 @@ impl Peer {
             announce_pending: true,
             controls: Slots::default(),
             delivered_own: None,
+            speaks_control: false,
         }
     }
 
@@ -1152,6 +1155,7 @@ impl KeeperTask {
             held,
         );
         peer.announce_pending = true;
+        peer.speaks_control = true;
         if ours {
             peer.control.busy = false;
         }
@@ -1320,9 +1324,21 @@ impl KeeperTask {
                     let since = *peer.lost_since.get_or_insert(now);
                     if since.elapsed() >= LOST_LIMIT && !peer.release {
                         peer.release = true;
-                        if let Some(name) = peer.name {
-                            effects.names_remove.push(name);
-                        }
+                    }
+                }
+                // A lost Warren selection is held for a regain only for a peer
+                // that can take part in one: one that ever held a control
+                // connection with us, which carries its announcement, our poke
+                // and its dial-back. iroh 1.5 selects a path again only on a
+                // path event or a new connection, so a hold such a peer cannot
+                // end would outlive the path, and new connections to it would
+                // follow a path that is gone. For any other peer the path's
+                // own end lets iroh select the relay.
+                if let Some(name) = peer.name {
+                    if !peer.release && peer.speaks_control {
+                        effects.names_add.push(name);
+                    } else {
+                        effects.names_remove.push(name);
                     }
                 }
                 if let Some(announced) = peer.announced

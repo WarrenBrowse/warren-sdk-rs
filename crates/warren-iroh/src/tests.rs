@@ -861,3 +861,58 @@ async fn bench_connect_time() {
         times[times.len() - 1]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_vanishes_from_warren_without_dialing_back_is_let_go_onto_the_relay() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    // B keeps no control protocol: it can never be poked, never dials back.
+    let (socket, b_handle) = net.socket(EXIT_2, true, FULL_BUDGET);
+    let b = with_test_relay(
+        WarrenEndpoint::builder(socket)
+            .alpns(vec![ECHO.to_vec()])
+            .ingress(crate::IngressPolicy::Open),
+        &map,
+    )
+    .await
+    .bind()
+    .await
+    .expect("bind");
+    let _router = Router::builder(b.endpoint().clone())
+        .accept(ECHO, Echo)
+        .spawn();
+    b.endpoint().online().await;
+    let conn = a.ep.connect(b.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(
+        settled(&conn, &echoed).await,
+        "the connection settles first"
+    );
+
+    b_handle.down();
+
+    // The Warren path dies at its idle timeout and the relay, a backup path,
+    // carries the stream: no stall.
+    tokio::time::sleep(crate::PATH_IDLE_TIMEOUT + Duration::from_secs(2)).await;
+    let before = echoed.load(Ordering::Relaxed);
+    assert!(
+        wait_until(Duration::from_secs(5), || echoed.load(Ordering::Relaxed)
+            > before)
+        .await,
+        "the relay carries the stream"
+    );
+    // iroh selects the relay for the peer: the connection reports it, and a
+    // new connection to the peer goes through.
+    let released = wait_until(Duration::from_secs(40), || {
+        conn.paths().iter().any(|p| p.is_selected() && p.is_relay())
+    })
+    .await;
+    assert!(released, "selected: {:?}", selected(&conn));
+    let second = tokio::time::timeout(Duration::from_secs(10), a.ep.connect(b.addr(), ECHO)).await;
+    assert!(
+        matches!(second, Ok(Ok(_))),
+        "a new connection to the peer: {second:?}"
+    );
+}
