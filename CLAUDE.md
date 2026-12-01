@@ -93,6 +93,12 @@ must never go on a self-hosted macOS job.
   cargo test --workspace
   cargo deny check
   ```
+  A fifth runs by itself: `scripts/git-precommit.sh` (called by the shared
+  pre-commit hook on a commit that touches Rust or a manifest) lints the
+  workspace for `x86_64-pc-windows-gnu`, which catches code that is dead only
+  under the Windows cfg before CI's Windows job does. Once per machine:
+  `rustup target add x86_64-pc-windows-gnu --toolchain 1.91.0` and mingw-w64
+  (`brew install mingw-w64`); the first run takes about 6 minutes.
 - Coverage target: 80% line coverage on library code
   (`cargo llvm-cov --workspace --summary-only`).
 
