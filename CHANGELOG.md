@@ -337,6 +337,21 @@ the pre-release `0.0.x` line.
 
 ### Changed
 
+- Every session rotates its key on its own, on the engine's default policy
+  (10 million frames or 30 minutes on one key, whichever comes first), the
+  one the production apps run. The SDK used to switch the engine's trigger
+  off and leave rotation to a supervisor that nothing ran, so a session kept
+  one key for its whole life. A rotation is invisible to the traffic: no
+  packet lost, no redial, same inner address and forwarded port.
+  `transport::RekeyPolicy` is now the engine's policy type, which
+  `MultihopSession::rekey_policy` reads back; the 8 hour value with its
+  `doctrine`, `interval`, `overlap` and `is_due` is gone, since nothing drove
+  it. `MultihopSession::rekey` rotates ahead of the policy and changes
+  nothing while the previous rotation is not over (unacknowledged, or its
+  epoch still inside the overlap that lets in-flight replies open).
+  `MultihopMetricsSnapshot::epoch` follows the rotations the session makes on
+  its own, also on a detached `MultihopMetrics` handle, and
+  `MultihopMetricsSnapshot::rekeys` counts them.
 - `transport::Method` gains `Patch` (the device rename): a transport that
   matches on the method must map it. warren-contract moves to `7ba209a`,
   whose `TokenIssueRequest` gains `device_id: Option<DeviceId>`, absent from

@@ -37,16 +37,17 @@
 //!    datagram plane, forward seq continuing from `1` (the setup frame was the
 //!    first forward frame, `seq = 0`).
 //!
-//! The live [`MultihopSession`] can rotate its HPKE epoch in place
-//! ([`MultihopSession::rekey`]) without tearing down the connection: a fresh KEM
-//! (new `encapsulated_key`), epoch `+1`, the forward sequence restarted at `0`,
-//! and the previous epoch retained for an overlap window. The exit re-derives its
-//! receiver context implicitly on the new `encapsulated_key` (no rekey control
-//! message). [`RekeyPolicy`] carries the warren-core doctrine (rotate within 8 h,
-//! 5-second overlap); a supervisor drives it. The whole rotation is validated
-//! live against the real `warren-core` exit (see the `real_exit_tests` module).
-//! The reverse direction is anti-replay-protected by a per-epoch sliding window,
-//! so the new epoch's low sequence numbers are not mistaken for replays.
+//! Every [`MultihopSession`] rotates its HPKE key in place, on its own, on the
+//! engine's default [`RekeyPolicy`] (the one the production apps run), without
+//! tearing down the connection: a fresh KEM (new `encapsulated_key`), epoch
+//! `+1`, announced to the exit in a `SessionRekey` sealed under the current
+//! epoch. The forward sequence keeps running, data stays on the current epoch
+//! until the exit acknowledges the new one, and the previous epoch stays
+//! openable for an overlap so replies already in flight still open. The
+//! traffic riding the session sees none of it. [`MultihopSession::rekey`]
+//! rotates ahead of the policy; [`MultihopMetricsSnapshot::epoch`] and
+//! [`MultihopMetricsSnapshot::rekeys`] show the rotations. The reverse
+//! direction is anti-replay-protected by a per-epoch sliding window.
 //!
 //! The multihop wire protocol itself (HPKE seal/open, rekey/epoch, the
 //! setup-over-stream exchange, and the anti-replay window) is implemented once,
@@ -70,8 +71,7 @@ use warren_multihop::{ExitId, IpAssignment, SetupError};
 use warren_wire::control::{CONTROL_FIRST_BYTE, WarrenControlMessage, try_decode_control};
 use warren_wire::multihop::EXIT_ID_LEN;
 use warrenguard_transport::multihop::{
-    MultiHopClient, MultiHopError as EngineMultihopError, RekeyPolicy as EngineRekeyPolicy,
-    TokenRequestKind,
+    MultiHopClient, MultiHopError as EngineMultihopError, TokenRequestKind,
 };
 // The rebind escape contract is engine-owned (the dial builds the socket, so it
 // owns how a migration socket must be escaped); re-exported so a consumer names
@@ -593,6 +593,9 @@ pub struct MultihopClientTunnel {
     /// ServerIP fix). `None` (default) for the userland proxy (no OS tunnel) and
     /// mobile (`VpnService.protect`). Set via [`Self::with_socket_bypass`].
     socket_bypass: Option<SocketBypass>,
+    /// Test seam, see [`Self::with_rekey_policy_for_test`].
+    #[cfg(test)]
+    rekey_policy_for_test: Option<RekeyPolicy>,
     /// The dialed hop's address on the OTHER family, when the directory
     /// published one. A network that hands out no IPv4 can reach the hop only
     /// here, and the choice between the two is made by
@@ -681,7 +684,18 @@ impl MultihopClientTunnel {
             exits_retried_dated_setup: std::sync::Mutex::default(),
             setup_clock: None,
             clock_skew: ClockSkewWatch::process(),
+            #[cfg(test)]
+            rekey_policy_for_test: None,
         }
+    }
+
+    /// Test seam: the sessions this tunnel opens rotate on `policy` instead
+    /// of the engine's default.
+    #[cfg(test)]
+    #[must_use]
+    fn with_rekey_policy_for_test(mut self, policy: RekeyPolicy) -> Self {
+        self.rekey_policy_for_test = Some(policy);
+        self
     }
 
     /// Dates every setup with `clock` instead of the device clock. An exit
@@ -1279,7 +1293,7 @@ impl MultihopClientTunnel {
         // to the byte-identical classical `/v1` session inside the engine, so the
         // wire is unchanged until exits publish PQ descriptors.
         #[cfg(feature = "pq-hpke")]
-        let mut inner = MultiHopClient::from_established_connection_pq(
+        let inner = MultiHopClient::from_established_connection_pq(
             endpoint,
             conn.clone(),
             ExitId::from_bytes(exit_id),
@@ -1290,7 +1304,7 @@ impl MultihopClientTunnel {
         )
         .map_err(map_engine_err)?;
         #[cfg(not(feature = "pq-hpke"))]
-        let mut inner = MultiHopClient::from_established_connection(
+        let inner = MultiHopClient::from_established_connection(
             endpoint,
             conn.clone(),
             ExitId::from_bytes(exit_id),
@@ -1298,15 +1312,17 @@ impl MultihopClientTunnel {
             relay_auth_pubkey,
         )
         .map_err(map_engine_err)?;
-        // This SDK's rekey timing is caller-driven, via `RekeyPolicy` /
-        // `MultihopSession::rekey` below (warren-core's own 8h/5s doctrine), not
-        // the engine's internal frame-count/age auto-trigger (10M frames / 30 min
-        // by default): disable it so `setup_over_stream` / `send_packet` never
-        // rekey on our behalf, only when the caller asks.
-        inner.set_rekey_policy(EngineRekeyPolicy {
-            max_frames: u64::MAX,
-            max_age: Duration::MAX,
-        });
+        // The session keeps the engine's default rekey policy, the one the
+        // production apps run: it rotates on its own, invisibly to the
+        // traffic, with no caller action.
+        #[cfg(test)]
+        let inner = {
+            let mut inner = inner;
+            if let Some(policy) = self.rekey_policy_for_test {
+                inner.set_rekey_policy(policy);
+            }
+            inner
+        };
 
         // The negotiated DAITA model: `wants_daita` only advertises support;
         // the exit samples the machine and returns it in the assignment. A
@@ -1356,12 +1372,13 @@ impl MultihopClientTunnel {
         setup_reply_refusal(&opened).map_err(MultihopError::Setup)?;
         let assignment = inner.assignment().ok_or(MultihopError::MissingAssignment)?;
 
+        let inner = Arc::new(inner);
         let session = MultihopSession {
-            inner: Arc::new(inner),
+            metrics: Arc::new(MultihopMetrics::tracking(&inner)),
+            inner,
             conn,
             carrier,
             assignment,
-            metrics: Arc::new(MultihopMetrics::new(0)),
             drain_tx: tokio::sync::watch::channel(None).0,
             admission: Admission::on_wallet(),
             lease: None,
@@ -1380,7 +1397,11 @@ pub struct MultihopMetrics {
     packets_sent: AtomicU64,
     packets_recv: AtomicU64,
     cover_packets_sent: AtomicU64,
+    /// The epoch and rotation count last read from `engine`, which is where
+    /// they move: the session rotates inside the engine, on its own.
     epoch: AtomicU32,
+    rekeys: AtomicU64,
+    engine: std::sync::Weak<MultiHopClient>,
     connected_since: Instant,
     anonymous: std::sync::atomic::AtomicBool,
 }
@@ -1402,8 +1423,19 @@ impl MultihopMetrics {
             packets_recv: AtomicU64::new(0),
             cover_packets_sent: AtomicU64::new(0),
             epoch: AtomicU32::new(epoch),
+            rekeys: AtomicU64::new(0),
+            engine: std::sync::Weak::new(),
             connected_since: Instant::now(),
             anonymous: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Counters that read the epoch and the rotation count of `engine` for as
+    /// long as it lives, then keep the last values read.
+    fn tracking(engine: &Arc<MultiHopClient>) -> Self {
+        Self {
+            engine: Arc::downgrade(engine),
+            ..Self::new(engine.current_epoch())
         }
     }
 
@@ -1414,6 +1446,11 @@ impl MultihopMetrics {
     /// [`MultihopSession::metrics_snapshot`] for the complete view.
     #[must_use]
     pub fn snapshot(&self) -> MultihopMetricsSnapshot {
+        if let Some(engine) = self.engine.upgrade() {
+            self.epoch.store(engine.current_epoch(), Ordering::Relaxed);
+            self.rekeys
+                .store(engine.metrics().rekey_count, Ordering::Relaxed);
+        }
         MultihopMetricsSnapshot {
             bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
             bytes_recv: self.bytes_recv.load(Ordering::Relaxed),
@@ -1421,6 +1458,7 @@ impl MultihopMetrics {
             packets_recv: self.packets_recv.load(Ordering::Relaxed),
             cover_packets_sent: self.cover_packets_sent.load(Ordering::Relaxed),
             epoch: self.epoch.load(Ordering::Relaxed),
+            rekeys: self.rekeys.load(Ordering::Relaxed),
             uptime_secs: self.connected_since.elapsed().as_secs(),
             path: None,
             anonymous: self.anonymous.load(Ordering::Relaxed),
@@ -1540,8 +1578,10 @@ pub struct MultihopMetricsSnapshot {
     pub packets_recv: u64,
     /// Total DAITA cover-traffic (dummy) frames sent (not app data).
     pub cover_packets_sent: u64,
-    /// Current HPKE epoch (rotates on rekey).
+    /// Current HPKE epoch: `0` at setup, `+1` at each key rotation.
     pub epoch: u32,
+    /// Key rotations this session completed (automatic and explicit).
+    pub rekeys: u64,
     /// Seconds since the session was established.
     pub uptime_secs: u64,
     /// Live path quality, present only when the snapshot was taken from the live
@@ -1552,69 +1592,12 @@ pub struct MultihopMetricsSnapshot {
     pub anonymous: bool,
 }
 
-/// The session rekey doctrine (warren-core doc 19 § 11.6): rotate the HPKE
-/// context within `interval` to bound a long-lived session's AEAD exposure, and
-/// keep the previous epoch openable for `overlap` so in-flight reverse frames
-/// sealed just before the rotation still decrypt (the exit's session cache TTL).
-///
-/// This is a pure policy value; a supervisor drives it:
-/// `if policy.is_due(session.since_last_rekey()) { session.rekey()?;
-/// sleep(policy.overlap()); session.prune_old_epoch(); }`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RekeyPolicy {
-    interval: Duration,
-    overlap: Duration,
-}
-
-impl RekeyPolicy {
-    /// The warren-core doctrine: rekey before 8 hours, 5-second overlap (the
-    /// exit's `SESSION_CACHE_TTL`).
-    #[must_use]
-    pub const fn doctrine() -> Self {
-        Self {
-            interval: Duration::from_secs(8 * 60 * 60),
-            overlap: Duration::from_secs(5),
-        }
-    }
-
-    /// Override the rotation interval (kept at or below the 8-hour doctrine cap).
-    #[must_use]
-    pub const fn with_interval(mut self, interval: Duration) -> Self {
-        self.interval = interval;
-        self
-    }
-
-    /// Override the overlap window.
-    #[must_use]
-    pub const fn with_overlap(mut self, overlap: Duration) -> Self {
-        self.overlap = overlap;
-        self
-    }
-
-    /// The rotation interval.
-    #[must_use]
-    pub const fn interval(&self) -> Duration {
-        self.interval
-    }
-
-    /// The overlap window during which the previous epoch stays openable.
-    #[must_use]
-    pub const fn overlap(&self) -> Duration {
-        self.overlap
-    }
-
-    /// Whether a rekey is due given the time since the last rotation.
-    #[must_use]
-    pub fn is_due(&self, since_last_rekey: Duration) -> bool {
-        since_last_rekey >= self.interval
-    }
-}
-
-impl Default for RekeyPolicy {
-    fn default() -> Self {
-        Self::doctrine()
-    }
-}
+/// When a session rotates its key: after this many frames it sealed under
+/// one key, or this much time on it, whichever comes first. Every session
+/// this SDK opens runs the engine's default ([`RekeyPolicy::default`]), the
+/// one the production apps run; [`MultihopSession::rekey_policy`] reads it
+/// back.
+pub use warrenguard_transport::multihop::RekeyPolicy;
 
 /// Maintenance-drain advisory the exit emitted mid-session (ADR 36).
 ///
@@ -1826,49 +1809,46 @@ impl MultihopSession {
         Ok(())
     }
 
-    /// Rotate the HPKE context: a fresh KEM (new `encapsulated_key`), epoch `+1`,
-    /// the forward sequence restarted at `0` (warren-core doc 19 § 5.4), and the
-    /// previous epoch retained for the overlap so the exit's just-sent reverse
-    /// frames still open. The exit re-derives its receiver context implicitly on
-    /// the new `encapsulated_key`; there is no rekey control message.
+    /// Rotate the key now, ahead of [`Self::rekey_policy`]. The session rotates
+    /// on its own; this is for a caller with a reason of its own.
     ///
-    /// Close the overlap with [`prune_old_epoch`](Self::prune_old_epoch) once the
-    /// policy's overlap window elapses.
+    /// A fresh KEM (new `encapsulated_key`) and epoch `+1`, announced to the
+    /// exit under the current epoch; the forward sequence keeps running, and
+    /// data stays on the current epoch until the exit acknowledges the new
+    /// one. While the previous rotation is not over (unacknowledged, or its
+    /// epoch still inside the overlap that lets in-flight replies open) this
+    /// changes nothing and returns the current epoch.
     ///
     /// # Errors
     ///
     /// [`MultihopError::Setup`] if the fresh `setup_sender` fails.
     pub fn rekey(&self) -> Result<u32, MultihopError> {
-        let new_epoch = self.inner.rekey().map_err(map_engine_err)?;
-        self.metrics.epoch.store(new_epoch, Ordering::Relaxed);
-        Ok(new_epoch)
+        self.inner.rekey().map_err(map_engine_err)
     }
 
-    /// End the rekey overlap: drop the previous-epoch context so old-epoch reverse
-    /// frames no longer open. Call once the [`RekeyPolicy::overlap`] deadline
-    /// elapses. Idempotent.
-    ///
-    /// The engine also lazily auto-prunes the overlap on its own fixed 5-second
-    /// doctrine TTL (matching [`RekeyPolicy::doctrine`]'s default) the next time
-    /// [`Self::send_packet`] / [`Self::recv_packet`] runs; a caller that
-    /// configures a longer [`RekeyPolicy::with_overlap`] should still call this
-    /// explicitly at its own deadline; the engine's fixed 5 s floor is not
-    /// currently overridable from here.
+    /// End the previous epoch's overlap now instead of at the engine's 5 s:
+    /// old-epoch replies no longer open, and the next rotation may start.
+    /// A no-op until the exit acknowledged the current epoch. Idempotent.
     pub fn prune_old_epoch(&self) {
         self.inner.prune_old_epoch();
     }
 
-    /// The current HPKE epoch (starts at `0`, `+1` per [`rekey`](Self::rekey)).
+    /// The current HPKE epoch: `0` at setup, `+1` at each rotation.
     #[must_use]
     pub fn current_epoch(&self) -> u32 {
         self.inner.current_epoch()
     }
 
-    /// Time since the current epoch was installed (construction or last rekey).
-    /// Feed it to [`RekeyPolicy::is_due`] to decide when to rotate.
+    /// Time since the current epoch was installed (setup or last rotation).
     #[must_use]
     pub fn since_last_rekey(&self) -> Duration {
         self.inner.since_last_rekey()
+    }
+
+    /// The policy this session rotates its key on.
+    #[must_use]
+    pub fn rekey_policy(&self) -> RekeyPolicy {
+        self.inner.rekey_policy()
     }
 
     /// Sends a DAITA cover-traffic (dummy) frame: a sealed frame whose plaintext
@@ -2149,13 +2129,14 @@ impl MultihopSession {
             None,
         )
         .expect("from_established_connection");
+        let inner = Arc::new(inner);
         Self {
-            inner: Arc::new(inner),
+            metrics: Arc::new(MultihopMetrics::tracking(&inner)),
+            inner,
             conn,
             // The test constructor dials plain UDP QUIC, never the carrier.
             carrier: Carrier::Udp,
             assignment: IpAssignment::placeholder_for_test(),
-            metrics: Arc::new(MultihopMetrics::new(0)),
             drain_tx: tokio::sync::watch::channel(None).0,
             admission: Admission::on_wallet(),
             lease: None,
@@ -2421,7 +2402,7 @@ mod real_exit_tests {
         }
 
         // Rotate the live session in place under &self: fresh KEM, epoch+1, the
-        // forward sequence restarts at 0. The datapath must keep working without
+        // forward sequence keeps running. The datapath must keep working without
         // tearing down the connection.
         let new_epoch = session.rekey().expect("rekey");
         assert_eq!(new_epoch, 1);
@@ -2436,13 +2417,14 @@ mod real_exit_tests {
             session_echo(&session, &make_pkt(tag)).await;
         }
 
-        // A second rotation works too (epoch counter keeps climbing).
-        assert_eq!(session.rekey().expect("rekey 2"), 2);
-        session_echo(&session, &make_pkt(0xC3)).await;
-
-        // Pruning the overlap is safe and leaves the current epoch usable.
+        // Inside the previous epoch's overlap a second rotation waits.
+        assert_eq!(session.rekey().expect("rekey during the overlap"), 1);
+        // Pruning the overlap is safe, leaves the current epoch usable, and
+        // lets the next rotation start (the epoch counter keeps climbing).
         session.prune_old_epoch();
         session_echo(&session, &make_pkt(0xD4)).await;
+        assert_eq!(session.rekey().expect("rekey 2"), 2);
+        session_echo(&session, &make_pkt(0xC3)).await;
 
         session.disconnect();
     }
@@ -2760,6 +2742,74 @@ mod path_quality_tests {
 }
 
 #[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    async fn loopback_session(policy: Option<RekeyPolicy>) -> MultihopSession {
+        let exit_key = SigningKey::from_bytes(&[9u8; 32]);
+        let (exit_addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
+        let mut tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]));
+        if let Some(policy) = policy {
+            tunnel = tunnel.with_rekey_policy_for_test(policy);
+        }
+        tunnel
+            .connect(
+                keys.ed25519_pubkey,
+                keys.x25519_pubkey,
+                keys.exit_id,
+                exit_addr,
+            )
+            .await
+            .expect("loopback multihop connect")
+    }
+
+    fn packet() -> [u8; 20] {
+        [
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        ]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_session_rotates_on_the_engine_default_policy() {
+        // The production apps never touch the policy, so their sessions rotate
+        // on the engine's default: an SDK session must run the same one.
+        let session = loopback_session(None).await;
+        let running = session.rekey_policy();
+        let default = RekeyPolicy::default();
+        assert_eq!(running.max_frames, default.max_frames);
+        assert_eq!(running.max_age, default.max_age);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_automatic_rotation_shows_in_both_snapshots() {
+        // The setup frame and the first cover frame are the epoch's first
+        // two: the second send below is the one that crosses three.
+        let session = loopback_session(Some(RekeyPolicy {
+            max_frames: 3,
+            max_age: Duration::from_secs(3600),
+        }))
+        .await;
+        let before = session.metrics_snapshot();
+        assert_eq!((before.epoch, before.rekeys), (0, 0));
+
+        session.send_packet(&packet()).expect("first send");
+        session
+            .send_packet(&packet())
+            .expect("the second send crosses the policy");
+
+        let live = session.metrics_snapshot();
+        assert_eq!(live.epoch, 1, "the session rotated on its own");
+        assert_eq!(live.rekeys, 1);
+        let detached = session.metrics().snapshot();
+        assert_eq!(
+            (detached.epoch, detached.rekeys),
+            (1, 1),
+            "a handle held apart from the session sees the rotation too"
+        );
+    }
+}
+
+#[cfg(test)]
 mod policy_tests {
     use super::*;
 
@@ -2949,22 +2999,6 @@ mod policy_tests {
         assert!(drain_advisory_from_plaintext(&rejected).is_none());
         // ...and a raw IPv4 packet (first nibble 4) is not even a control frame.
         assert!(drain_advisory_from_plaintext(&[0x45, 0x00, 0x00, 0x14]).is_none());
-    }
-
-    #[test]
-    fn rekey_policy_doctrine_is_eight_hours_with_five_second_overlap() {
-        let p = RekeyPolicy::doctrine();
-        assert_eq!(p.interval(), Duration::from_secs(8 * 60 * 60));
-        assert_eq!(p.overlap(), Duration::from_secs(5));
-        assert_eq!(RekeyPolicy::default(), p);
-    }
-
-    #[test]
-    fn rekey_policy_is_due_only_past_the_interval() {
-        let p = RekeyPolicy::doctrine().with_interval(Duration::from_secs(100));
-        assert!(!p.is_due(Duration::from_secs(99)));
-        assert!(p.is_due(Duration::from_secs(100)));
-        assert!(p.is_due(Duration::from_secs(101)));
     }
 }
 
