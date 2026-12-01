@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::addr::warren_transport_addr;
-use crate::config::{QUIC_MIN_DATAGRAM, quic_transport_config};
+use crate::config::{QUIC_MIN_DATAGRAM, quic_transport_builder};
 use crate::ingress::IngressPolicy;
 use crate::keeper::{
     Command, DIAL_BUDGET, IntroductionPolicy, Keeper, KeeperHooks, KeeperTask, PATH_ALPN,
@@ -34,9 +34,6 @@ const BUDGET_WAIT: Duration = Duration::from_secs(10);
 /// How long [`WarrenEndpoint::connect`] gives the Warren path to answer before
 /// the application's connection races every path.
 const WARM_BUDGET: Duration = Duration::from_millis(1500);
-/// How long a warm-up that landed on the relay is given to close before the
-/// next attempt, so that attempt races every path again.
-const RETRY_SETTLE: Duration = Duration::from_millis(200);
 
 /// Errors from building a Warren endpoint.
 #[derive(Debug, thiserror::Error)]
@@ -80,12 +77,16 @@ pub struct WarrenEndpointBuilder {
     secret_key: Option<SecretKey>,
     alpns: Vec<Vec<u8>>,
     relay: Relay,
+    datagram_receive_buffer: Option<usize>,
     /// The in-process tests' relay has a self-signed certificate.
     #[cfg(test)]
     insecure_relay_tls: bool,
     /// The in-process tests' relay may be reached without the proxy.
     #[cfg(test)]
     relay_direct: bool,
+    /// The queue bench's congestion controller.
+    #[cfg(test)]
+    controller: Option<std::sync::Arc<dyn iroh::endpoint::ControllerFactory + Send + Sync>>,
 }
 
 impl std::fmt::Debug for WarrenEndpointBuilder {
@@ -112,11 +113,24 @@ impl WarrenEndpointBuilder {
             secret_key: None,
             alpns: Vec::new(),
             relay: Relay::Disabled,
+            datagram_receive_buffer: None,
             #[cfg(test)]
             insecure_relay_tls: false,
             #[cfg(test)]
             relay_direct: false,
+            #[cfg(test)]
+            controller: None,
         }
+    }
+
+    /// Another congestion controller, for the queue bench.
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn test_controller(
+        mut self,
+        controller: std::sync::Arc<dyn iroh::endpoint::ControllerFactory + Send + Sync>,
+    ) -> Self {
+        self.controller = Some(controller);
+        self
     }
 
     /// Who may reach the endpoint over the Warren path (see
@@ -142,6 +156,13 @@ impl WarrenEndpointBuilder {
     /// its choice admitted (nothing proves the IP a hello names), then learn
     /// this endpoint's Warren address by dialing it from there. An application
     /// that knows its peers in advance should accept only their ids.
+    ///
+    /// The policy is asked when a connection is accepted and when a hello
+    /// arrives, never again for what it already let in. To revoke an id, make
+    /// the policy refuse it and close every connection with it: the keeper
+    /// forgets a peer, and closes its control connections, when its last
+    /// application connection ends, and an introduction already admitted
+    /// lapses within 120 s.
     #[must_use]
     pub fn introductions(
         mut self,
@@ -163,6 +184,21 @@ impl WarrenEndpointBuilder {
     #[must_use]
     pub fn alpns(mut self, alpns: Vec<Vec<u8>>) -> Self {
         self.alpns = alpns;
+        self
+    }
+
+    /// Use QUIC datagrams on every connection, buffering at most `bytes` of
+    /// received ones unread per connection.
+    ///
+    /// Off by default, which also refuses to send them: the stack's default
+    /// lets a peer park 1.25 MB of datagrams on each connection nobody reads
+    /// them from. The setting is
+    /// endpoint-wide (QUIC fixes it in the handshake, before the ALPN is
+    /// known), so with it on, the keeper's control connections read and drop
+    /// theirs, and every application connection must read its own.
+    #[must_use]
+    pub fn datagram_receive_buffer(mut self, bytes: usize) -> Self {
+        self.datagram_receive_buffer = Some(bytes);
         self
     }
 
@@ -254,7 +290,16 @@ impl WarrenEndpointBuilder {
             .net_report_config(net_report)
             .add_custom_transport(Arc::clone(&transport) as Arc<_>)
             .path_selector(Arc::new(WarrenPathSelector::with_peer_names(names)))
-            .transport_config(quic_transport_config())
+            .transport_config({
+                let config = quic_transport_builder()
+                    .datagram_receive_buffer_size(self.datagram_receive_buffer);
+                #[cfg(test)]
+                let config = match self.controller.take() {
+                    Some(c) => config.congestion_controller_factory(c),
+                    None => config,
+                };
+                config.build()
+            })
             .hooks(KeeperHooks(keeper.clone()))
             .alpns(alpns);
         if let Some(key) = self.secret_key {
@@ -584,10 +629,12 @@ impl WarrenEndpoint {
             match tokio::time::timeout(left, self.endpoint.connect(target.clone(), PATH_ALPN)).await
             {
                 Ok(Ok(warm)) if is_warren_direct(&warm) => return Some(warm),
-                Ok(Ok(warm)) => {
-                    warm.close(0u32.into(), b"");
-                    let _ = tokio::time::timeout(RETRY_SETTLE, warm.closed()).await;
-                }
+                // A local close ends the connection at once, and iroh clears
+                // the remote's selected path when its actor takes that event,
+                // which it does after any message already queued: an attempt
+                // that still follows the relay selection lands on the relay
+                // and is retried within the budget.
+                Ok(Ok(warm)) => warm.close(0u32.into(), b""),
                 Ok(Err(_)) | Err(_) => return None,
             }
         }
@@ -675,6 +722,23 @@ impl WarrenEndpoint {
         self.keeper
             .started
             .dial_backs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The keeper's dial-back job toward `id`, to run as a task of the test.
+    #[cfg(test)]
+    pub(crate) fn dial_back_job(&self, id: EndpointId) -> impl Future<Output = ()> + use<> {
+        let job = crate::keeper::dial_back(self.endpoint.clone(), self.keeper.clone(), id);
+        async move {
+            let _ = job.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn control_datagrams_dropped(&self) -> usize {
+        self.keeper
+            .started
+            .datagrams_dropped
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 }

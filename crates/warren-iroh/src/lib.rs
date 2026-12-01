@@ -88,15 +88,30 @@
 //!
 //! # Status
 //!
-//! Experimental: leave the crate out of a release until its next audit
-//! passes. What the audits found so far is closed: a peer holds at most two
-//! control connections and they go with its entry, an accepted peer's
-//! address is the path its traffic was seen on, an id the introduction policy
-//! refuses gets no state and no announcement, and strangers and connected
-//! peers introduce themselves from separate budgets and tables. The
-//! residuals that remain by design are stated above: an introduction admits
-//! an IP nobody proved, and a connection buffers up to the flow-control
-//! windows ([`RECEIVE_WINDOW`], [`SEND_WINDOW`]).
+//! Beta, after a fifth audit passed. What the audits found is closed: a
+//! peer holds at most two control connections and they go with its entry,
+//! an accepted peer's address is the path its
+//! traffic was seen on, an id the introduction policy refuses gets no state
+//! and no announcement, strangers and connected peers introduce themselves
+//! from separate budgets and tables, control connections drop QUIC
+//! datagrams, and the endpoint refuses QUIC datagrams unless the application
+//! asks for them ([`WarrenEndpointBuilder::datagram_receive_buffer`]).
+//!
+//! The residuals, by design:
+//!
+//! - an introduction admits an IP nobody proved (above);
+//! - with the default introduction policy, which accepts any id, a party that
+//!   knows the endpoint id can hold one of the 16 slots where a first contact
+//!   waits for its application connection, so 16 such ids redialing can keep
+//!   every other first contact on the relay; nothing leaks, and a policy that
+//!   accepts only the application's peers closes it;
+//! - a connection buffers up to the flow-control windows
+//!   ([`RECEIVE_WINDOW`], [`SEND_WINDOW`]), control connections included: the
+//!   handshake grants 100 streams each way before the keeper knows the ALPN
+//!   and lowers what follows;
+//! - the introduction policy is asked when a connection is accepted and when
+//!   a hello arrives, not again later
+//!   ([`WarrenEndpointBuilder::introductions`] says how to revoke an id).
 
 mod addr;
 mod bucket;

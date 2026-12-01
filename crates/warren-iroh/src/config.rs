@@ -80,12 +80,19 @@ pub const SEND_WINDOW: u64 = 18_750_000;
 const _: () = assert!(RECEIVE_WINDOW > STREAM_RECEIVE_WINDOW);
 
 /// The QUIC transport configuration of a Warren endpoint: the same whatever
-/// the tunnel's budget at bind (see the module documentation).
+/// the tunnel's budget at bind (see the module documentation), and refusing
+/// QUIC datagrams (see [`crate::WarrenEndpointBuilder::datagram_receive_buffer`]).
 ///
 /// The configuration is endpoint-wide, so it also governs relay paths: the
 /// ceiling costs a relay path nothing, the relay carries whatever it gets.
 #[must_use]
 pub fn quic_transport_config() -> QuicTransportConfig {
+    quic_transport_builder()
+        .datagram_receive_buffer_size(None)
+        .build()
+}
+
+pub(crate) fn quic_transport_builder() -> iroh::endpoint::QuicTransportConfigBuilder {
     let floor = u16::try_from(QUIC_MIN_DATAGRAM).unwrap_or(u16::MAX);
     let mut discovery = MtuDiscoveryConfig::default();
     discovery
@@ -100,7 +107,6 @@ pub fn quic_transport_config() -> QuicTransportConfig {
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
         .send_window(SEND_WINDOW)
-        .build()
 }
 
 #[cfg(test)]
@@ -127,5 +133,15 @@ mod tests {
         );
         assert!(rendered.contains("receive_window: 18750000"), "{rendered}");
         assert!(rendered.contains("send_window: 18750000"), "{rendered}");
+    }
+
+    #[test]
+    fn the_shared_configuration_refuses_quic_datagrams() {
+        let rendered = format!("{:?}", quic_transport_config());
+
+        assert!(
+            rendered.contains("datagram_receive_buffer_size: None"),
+            "{rendered}"
+        );
     }
 }

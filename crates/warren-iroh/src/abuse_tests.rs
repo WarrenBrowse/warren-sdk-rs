@@ -535,3 +535,119 @@ async fn a_refused_id_holding_an_application_connection_hears_nothing() {
     );
     assert_eq!(a.ep.tracked_peers(), 0, "and keeps no state for it");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_cannot_park_datagrams_on_an_endpoint_that_does_not_take_them() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+
+    assert_eq!(conn.max_datagram_size(), None, "b grants no datagram room");
+    assert!(conn.send_datagram(vec![0u8; 100].into()).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn datagrams_on_a_control_connection_are_read_and_dropped() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    // An application that takes datagrams turns them on for every connection.
+    let a = peer_with(&net, EXIT_1, FULL_BUDGET, Some(&map), |builder| {
+        builder.datagram_receive_buffer(64 * 1024)
+    })
+    .await;
+    let b = peer_with(&net, EXIT_2, FULL_BUDGET, Some(&map), |builder| {
+        builder.datagram_receive_buffer(64 * 1024)
+    })
+    .await;
+    b.ep.endpoint().online().await;
+    let control = control_over_relay(&a, &b).await;
+
+    for _ in 0..100 {
+        control
+            .send_datagram_wait(vec![0u8; 1000].into())
+            .await
+            .expect("b grants datagram room");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let drained = wait_until(Duration::from_secs(5), || {
+        b.ep.control_datagrams_dropped() >= 90
+    })
+    .await;
+    assert!(
+        drained,
+        "the control reader drains what a peer sends: {}",
+        b.ep.control_datagrams_dropped()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_back_whose_job_is_aborted_closes_its_connection() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    // B holds every control connection it accepts: only A can end one.
+    let (socket, _handle) = net.socket(EXIT_2, true, FULL_BUDGET);
+    let b = crate::tests::with_test_relay(
+        crate::WarrenEndpoint::builder(socket).ingress(crate::IngressPolicy::Open),
+        &map,
+    )
+    .await
+    .bind()
+    .await
+    .expect("bind");
+    let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _router = iroh::protocol::Router::builder(b.endpoint().clone())
+        .accept(PATH_ALPN, Hold(held_tx))
+        .spawn();
+    b.endpoint().online().await;
+    a.ep.add_peer_addr(b.addr());
+
+    let job = tokio::spawn(a.ep.dial_back_job(b.id()));
+    let held = tokio::time::timeout(Duration::from_secs(5), held_rx.recv())
+        .await
+        .expect("the dial-back reached b")
+        .expect("held");
+    job.abort();
+
+    let closed = wait_until(Duration::from_secs(3), || held.close_reason().is_some()).await;
+    assert!(
+        closed,
+        "nothing outlives the aborted job to keep the connection open"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_the_policy_revokes_is_forgotten_once_its_connections_close() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let policy = std::sync::Arc::clone(&allowed);
+    let a = peer_with(&net, EXIT_1, FULL_BUDGET, Some(&map), move |builder| {
+        builder.introductions(move |_| policy.load(Ordering::Relaxed))
+    })
+    .await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    a.ep.endpoint().online().await;
+    let conn = b.ep.connect(a.ep.addr(), ECHO).await.expect("connect");
+    assert_eq!(echo_once(&conn, b"x").await, b"x");
+    assert!(wait_until(Duration::from_secs(3), || a.ep.tracked_peers() == 1).await);
+
+    allowed.store(false, Ordering::Relaxed);
+    conn.close(0u32.into(), b"");
+
+    let forgotten = wait_until(Duration::from_secs(5), || a.ep.tracked_peers() == 0).await;
+    assert!(
+        forgotten,
+        "a keeps nothing for a revoked id whose connections ended"
+    );
+    assert!(
+        b.ep.connect(a.ep.addr(), ECHO).await.is_ok(),
+        "the application decides on new connections itself"
+    );
+    assert_eq!(a.ep.tracked_peers(), 0, "but the keeper takes none from it");
+}

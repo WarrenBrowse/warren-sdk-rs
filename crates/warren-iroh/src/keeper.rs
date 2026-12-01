@@ -122,7 +122,10 @@ const PENDING_HOLD: Duration = Duration::from_secs(5);
 const MAX_PENDING: usize = 16;
 /// How long one control message may take to arrive once its stream opened.
 const MESSAGE_BUDGET: Duration = Duration::from_secs(2);
-/// Control message streams a peer may hold open at once on one connection.
+/// Control message streams a peer is granted, once the reader runs, beyond
+/// those it already holds open on one connection. The handshake grants the
+/// endpoint-wide credit first (100 streams each way): QUIC fixes it before
+/// the ALPN is known, and granted credit cannot be taken back.
 const MAX_MESSAGE_STREAMS: u32 = 4;
 /// Probes per peer: a burst, then one a minute. A probe sends QUIC Initials
 /// to an address a peer only claims, so a peer may aim a few at a host of its
@@ -540,6 +543,7 @@ pub(crate) struct Started {
     pub(crate) probes: Mutex<Vec<(EndpointId, SocketAddrV4)>>,
     pub(crate) probes_done: std::sync::atomic::AtomicUsize,
     pub(crate) dial_backs: std::sync::atomic::AtomicUsize,
+    pub(crate) datagrams_dropped: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for Keeper {
@@ -923,8 +927,11 @@ async fn send_message(conn: &Connection, message: &Message) -> bool {
 
 /// Reads every message the peer sends on `conn` until it closes. One hello
 /// per connection counts. A message is one short unidirectional stream that
-/// must arrive within [`MESSAGE_BUDGET`]; at most [`MAX_MESSAGE_STREAMS`]
-/// may be open at once, and a bidirectional stream is refused.
+/// must arrive within [`MESSAGE_BUDGET`], read one at a time; a
+/// bidirectional stream is reset and a QUIC datagram dropped. The peer may
+/// open the 100 streams of each kind the handshake granted, all held within
+/// the connection's receive window; after those, [`MAX_MESSAGE_STREAMS`]
+/// unidirectional ones at a time and no bidirectional one.
 async fn read_messages(conn: Connection, keeper: Keeper) {
     conn.set_max_concurrent_bi_streams(0u32.into());
     conn.set_max_concurrent_uni_streams(MAX_MESSAGE_STREAMS.into());
@@ -940,6 +947,20 @@ async fn read_messages(conn: Connection, keeper: Keeper) {
                 Ok((mut send, mut recv)) => {
                     let _ = send.reset(0u32.into());
                     let _ = recv.stop(0u32.into());
+                    continue;
+                }
+                Err(_) => return,
+            },
+            // The control protocol has no datagrams, and QUIC keeps unread
+            // ones up to the receive buffer when the application turned them
+            // on for the whole endpoint.
+            datagram = conn.read_datagram() => match datagram {
+                Ok(_) => {
+                    #[cfg(test)]
+                    keeper
+                        .started
+                        .datagrams_dropped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
                 Err(_) => return,
@@ -976,7 +997,7 @@ pub(crate) struct KeeperTask {
 }
 
 /// What a finished background job tells the task.
-enum Done {
+pub(crate) enum Done {
     Probe(EndpointId, SocketAddrV4, bool),
     Regain(EndpointId),
     Control(EndpointId, Option<Connection>),
@@ -1090,22 +1111,7 @@ impl KeeperTask {
                             .started
                             .dial_backs
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let endpoint = self.endpoint.clone();
-                        let keeper = self.keeper.clone();
-                        jobs.spawn(async move {
-                            if let Ok(Ok(conn)) = tokio::time::timeout(
-                                DIAL_BUDGET,
-                                endpoint.connect(EndpointAddr::from_parts(id, []), PATH_ALPN),
-                            )
-                            .await
-                            {
-                                let reader = tokio::spawn(read_messages(conn.clone(), keeper));
-                                tokio::time::sleep(Duration::from_millis(200)).await;
-                                conn.close(0u32.into(), b"");
-                                let _ = reader.await;
-                            }
-                            Done::DialBack(id)
-                        });
+                        jobs.spawn(dial_back(self.endpoint.clone(), self.keeper.clone(), id));
                     }
                 },
                 Some(done) = jobs.join_next(), if !jobs.is_empty() => {
@@ -1477,19 +1483,51 @@ async fn regain(endpoint: &Endpoint, keeper: &Keeper, peer: EndpointId, clients:
     else {
         return;
     };
-    // The peer may take this connection as its control one.
-    let reader = tokio::spawn(read_messages(control.clone(), keeper.clone()));
-    // Landed on the relay: it opened nothing.
-    if is_warren_direct(&control) {
-        let _ = tokio::time::timeout(HOLD_BUDGET, async {
-            while !clients.iter().any(is_warren_direct) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await;
-    }
+    // The peer may take this connection as its control one, so it is read.
+    // Landed on the relay, it opened nothing and is not held.
+    let warren = is_warren_direct(&control);
+    read_during(&control, keeper, async {
+        if warren {
+            let _ = tokio::time::timeout(HOLD_BUDGET, async {
+                while !clients.iter().any(is_warren_direct) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+        }
+    })
+    .await;
     control.close(0u32.into(), b"");
-    let _ = reader.await;
+}
+
+/// Dials the peer back by id, which reopens the Warren path on its
+/// connections, and reads what it sends for a moment.
+pub(crate) async fn dial_back(endpoint: Endpoint, keeper: Keeper, id: EndpointId) -> Done {
+    if let Ok(Ok(conn)) = tokio::time::timeout(
+        DIAL_BUDGET,
+        endpoint.connect(EndpointAddr::from_parts(id, []), PATH_ALPN),
+    )
+    .await
+    {
+        read_during(
+            &conn,
+            &keeper,
+            tokio::time::sleep(Duration::from_millis(200)),
+        )
+        .await;
+        conn.close(0u32.into(), b"");
+    }
+    Done::DialBack(id)
+}
+
+/// Reads `conn` while `hold` runs, inside the caller's task: a reader spawned
+/// apart would hold the connection open after the job that dialed it was
+/// aborted with the keeper.
+async fn read_during(conn: &Connection, keeper: &Keeper, hold: impl Future<Output = ()>) {
+    tokio::select! {
+        () = read_messages(conn.clone(), keeper.clone()) => {}
+        () = hold => {}
+    }
 }
 
 /// The first-contact hello, on a control connection of its own over the
@@ -1508,7 +1546,6 @@ pub(crate) async fn introduce(
     };
     let delivered = send_message(&conn, &Message::Hello(Some(own))).await;
     conn.close(0u32.into(), b"");
-    let _ = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await;
     delivered
 }
 
