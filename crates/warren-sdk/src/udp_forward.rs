@@ -851,6 +851,10 @@ mod tests {
     enum Answer {
         Grant(u16),
         Refuse(ResultCode),
+        /// Refuses, then answers nothing more until the test clears
+        /// `stalled`: what the client publishes between a refusal and its
+        /// next grant stays observable for as long as the test needs.
+        RefuseThenHold(ResultCode),
     }
 
     /// A Map request as the gateway received it, with the UDP source it came
@@ -980,6 +984,10 @@ mod tests {
                                 _ if lifetime_secs == 0 => (ResultCode::Success, 0),
                                 Answer::Grant(port) => (ResultCode::Success, port),
                                 Answer::Refuse(code) => (code, 0),
+                                Answer::RefuseThenHold(code) => {
+                                    task_stalled.store(true, Ordering::SeqCst);
+                                    (code, 0)
+                                }
                             };
                             Response::Map {
                                 proto,
@@ -1290,11 +1298,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_renewal_clears_the_address_and_the_socket_maps_again() {
         let public = Ipv4Addr::new(198, 51, 100, 7);
-        let (_exit, forwarder) = FakeExit::spawn(
+        let (exit, forwarder) = FakeExit::spawn(
             public,
             &[
                 Answer::Grant(50_123),
-                Answer::Refuse(ResultCode::NotAuthorized),
+                Answer::RefuseThenHold(ResultCode::NotAuthorized),
                 Answer::Grant(50_777),
             ],
             2,
@@ -1302,44 +1310,43 @@ mod tests {
         );
         let (_forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
         let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
-        // Every value the outcome and the address take, from the start: the
-        // refusal can be overtaken by the re-map within half a second.
-        let mut outcome = socket.watch_outcome();
-        let mut address = socket.watch_public_addr();
-        let history = tokio::spawn(async move {
-            let mut outcomes = Vec::new();
-            let mut addresses = Vec::new();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            loop {
-                tokio::select! {
-                    changed = outcome.changed() => {
-                        if changed.is_err() { break; }
-                        outcomes.push(*outcome.borrow_and_update());
-                    }
-                    changed = address.changed() => {
-                        if changed.is_err() { break; }
-                        addresses.push(*address.borrow_and_update());
-                    }
-                    () = tokio::time::sleep_until(deadline) => break,
-                }
-            }
-            (outcomes, addresses)
-        });
-
-        let (outcomes, addresses) = history.await.unwrap();
-
-        assert!(
-            outcomes
-                .iter()
-                .any(|o| matches!(o, Some(PortFollowOutcome::NotAuthorized { .. }))),
-            "the refusal reaches the outcome: {outcomes:?}"
+        assert_eq!(
+            wait_public(&socket, mapped(public, 50_123)).await,
+            mapped(public, 50_123)
         );
-        let first = addresses.iter().position(|a| *a == mapped(public, 50_123));
-        let cleared = addresses.iter().position(Option::is_none);
-        let again = addresses.iter().position(|a| *a == mapped(public, 50_777));
-        assert!(
-            matches!((first, cleared, again), (Some(f), Some(c), Some(g)) if f < c && c < g),
-            "mapped, cleared, mapped again: {addresses:?}"
+
+        // The socket re-maps at once after a refused renewal, and the watches
+        // keep only the latest value: the exit holds its next answer, so the
+        // refusal and the cleared address are what the socket shows until it
+        // is released.
+        let mut outcome = socket.watch_outcome();
+        let refused = tokio::time::timeout(
+            Duration::from_secs(8),
+            outcome.wait_for(|o| matches!(o, Some(PortFollowOutcome::NotAuthorized { .. }))),
+        )
+        .await
+        .is_ok();
+        assert!(refused, "the refusal reaches the outcome");
+        assert_eq!(
+            wait_public(&socket, None).await,
+            None,
+            "the refused port is no longer published"
+        );
+        let mut state = socket.watch_state();
+        let unmapped = tokio::time::timeout(
+            Duration::from_secs(8),
+            state.wait_for(|s| *s == UdpSocketState::Unmapped),
+        )
+        .await
+        .is_ok();
+        assert!(unmapped, "the socket says it is unmapped");
+
+        exit.stalled.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            wait_public(&socket, mapped(public, 50_777)).await,
+            mapped(public, 50_777),
+            "mapped again"
         );
     }
 
