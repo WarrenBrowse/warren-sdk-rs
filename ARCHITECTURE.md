@@ -52,6 +52,7 @@ portable in concept.
 | `warren-discovery` | core | Verify the signed relay list (v7) + weighted selection; verify the multihop directory PKI chain | done |
 | `warren-multihop` | core | Client HPKE session (X25519 / HKDF-SHA256 / ChaCha20Poly1305), sealed `IpRequest`/`IpAssign`, epoch/seq replay window | done |
 | `warren-daita` | core | DAITA uplink traffic-analysis defense: curated machine pool, scheduler state, padding/cover-traffic config | done |
+| `warren-pin-return` | core | When a client that left a withdrawn location pin goes back to it: the jittered re-read pacing of the signed exit list and the hold before the return, with no I/O. The one copy the SDK's pinned proxy and the Warren desktop daemon both run | done |
 | `warren-transport` | net | QUIC handshake (quinn + rustls raw public keys), multihop `MultihopSession` datagram plane, reconnect/backoff supervisor | done |
 | `warren-net` | net | `PacketSink` seam + QUIC plane + smoltcp userspace netstack (TCP/UDP, dual-stack IPv6) + SOCKS5/HTTP proxy (CONNECT tunnels, plain-HTTP forwarding) + DNS-over-tunnel + NAT-PMP port-forwarding (client + inbound listen/relay) + killswitch levels; per-OS privileged TUN backend feature-gated (todo) | done (proxy); TUN todo |
 | `warren-tun` | net | OS TUN datapath behind `experimental-tun`: device seam + framing, route/killswitch plan and apply, physical-gateway discovery (macOS), fail-safe revert | experimental |

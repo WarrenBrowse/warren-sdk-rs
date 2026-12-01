@@ -5520,6 +5520,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "warren-pin-return"
+version = "0.0.1"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "warren-proxy"
 version = "0.2.0"
 dependencies = [
@@ -5613,6 +5620,7 @@ dependencies = [
  "warren-discovery-core",
  "warren-identity",
  "warren-net",
+ "warren-pin-return",
  "warren-quinn",
  "warren-test-support",
  "warren-transport",

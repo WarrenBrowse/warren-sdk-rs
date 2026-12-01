@@ -353,6 +353,10 @@ the pre-release `0.0.x` line.
 
 ### Changed
 
+- The pacing of the way back to a withdrawn pin (the jittered re-reads of the
+  signed exit list and the hold before the return) moved into its own crate,
+  `warren-pin-return`, with its tests. The pinned proxy runs it unchanged, and
+  the Warren desktop daemon now runs the same copy instead of its own.
 - Breaking: every session rotates its key on its own, on the engine's default
   policy (10 million frames or 30 minutes on one key, whichever comes first),
   the one the production apps run. The SDK used to switch the engine's trigger

@@ -15,9 +15,8 @@
 //!
 //! Either way [`PinState`] says what is happening, for a host to show.
 //!
-//! The pacing and the return rule are the ones the Warren desktop daemon runs
-//! (warren-app `mullvad-daemon/src/warren_pin_return.rs`), carried over with
-//! the same tests:
+//! The pacing and the return rule are the shared ones of
+//! [`warren_pin_return`], which the Warren desktop daemon runs too:
 //!
 //! - While off the pin, the list is re-read 30 s after leaving, then 60 s
 //!   later, then every 120 s, each period jittered by +/-20 % so the clients a
@@ -162,7 +161,7 @@ pub(crate) type RosterFetch = Arc<
         + Sync,
 >;
 
-pub(crate) mod pacing;
+pub(crate) use warren_pin_return as pacing;
 
 use pacing::{Pace, PinReturn};
 
