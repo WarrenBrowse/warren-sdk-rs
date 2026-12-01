@@ -381,7 +381,12 @@ the pre-release `0.0.x` line.
   variant. The FFI's `FfiPinState` gains `Connecting`, appended, so the
   ordinals the bindings carry stay put.
 - `warren_pin_return::PinReturn::with_hold` sets the first hold of an episode.
-
+- `BondedPacketSink::max_payload` reads its members' budgets each time it is
+  asked, instead of the smallest one they had when the bond was built. A
+  member's budget falls with a black-hole verdict on its outer connection and
+  comes back with the next MTU search; the frozen value kept the TUN pump
+  clamping and reflecting fragmentation-needed against a budget the member no
+  longer had.
 - The pacing of the way back to a withdrawn pin (the jittered re-reads of the
   signed exit list and the hold before the return) moved into its own crate,
   `warren-pin-return`, with its tests. The pinned proxy runs it unchanged, and

@@ -346,7 +346,6 @@ pub struct BondedPacketSink<S = MultihopPacketSink> {
     members: Vec<Arc<S>>,
     next: AtomicUsize,
     inbound: Mutex<mpsc::Receiver<Result<Bytes, NetError>>>,
-    max_payload: usize,
     readers: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -360,7 +359,6 @@ impl<S: PacketSink + 'static> BondedPacketSink<S> {
     #[must_use]
     pub fn new(members: Vec<S>) -> Self {
         assert!(!members.is_empty(), "a bond needs at least one session");
-        let max_payload = members.iter().map(S::max_payload).min().expect("non-empty");
         let members: Vec<Arc<S>> = members.into_iter().map(Arc::new).collect();
         let (tx, rx) = mpsc::channel(BOND_INBOUND_DEPTH);
         let readers = members
@@ -385,7 +383,6 @@ impl<S: PacketSink + 'static> BondedPacketSink<S> {
             members,
             next: AtomicUsize::new(0),
             inbound: Mutex::new(rx),
-            max_payload,
             readers,
         }
     }
@@ -429,7 +426,14 @@ impl<S: PacketSink + 'static> PacketSink for BondedPacketSink<S> {
     }
 
     fn max_payload(&self) -> usize {
-        self.max_payload
+        // Read live: a member's budget falls with a black-hole verdict and
+        // comes back with the next MTU search, and the TUN pump clamps and
+        // reflects against this on every packet.
+        self.members
+            .iter()
+            .map(|m| m.max_payload())
+            .min()
+            .unwrap_or(0)
     }
 
     fn drain_watch(
@@ -476,6 +480,45 @@ mod tests {
         fn max_payload(&self) -> usize {
             self.payload
         }
+    }
+
+    /// A sink whose budget the test moves, as a black-hole verdict moves a
+    /// session's.
+    struct MovingSink {
+        payload: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PacketSink for MovingSink {
+        async fn send_packet(&self, _packet: &[u8]) -> Result<(), NetError> {
+            Ok(())
+        }
+        async fn recv_packet(&self) -> Result<Bytes, NetError> {
+            std::future::pending().await
+        }
+        fn max_payload(&self) -> usize {
+            self.payload.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bond_reports_its_members_budget_as_it_is_now() {
+        // The TUN pump clamps and reflects against this on every packet: a
+        // value frozen at bonding keeps naming a budget a member lost, and the
+        // reflection it builds is ignored by the inner stack.
+        let moving = Arc::new(std::sync::atomic::AtomicUsize::new(1300));
+        let bond = BondedPacketSink::new(vec![
+            MovingSink {
+                payload: Arc::new(std::sync::atomic::AtomicUsize::new(1300)),
+            },
+            MovingSink {
+                payload: Arc::clone(&moving),
+            },
+        ]);
+        assert_eq!(bond.max_payload(), 1300);
+        moving.store(1076, Ordering::Relaxed);
+        assert_eq!(bond.max_payload(), 1076, "a member's budget fell");
+        moving.store(1300, Ordering::Relaxed);
+        assert_eq!(bond.max_payload(), 1300, "and came back");
     }
 
     /// A sink that answers every optional method, so a delegating wrapper is
