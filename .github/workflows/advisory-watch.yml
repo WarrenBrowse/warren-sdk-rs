@@ -11,7 +11,10 @@
 # that changes the dependency set.
 #
 # Accepting an advisory is one decision recorded in both lists at once:
-# deny.toml and .cargo/audit.toml.
+# deny.toml and .cargo/audit.toml. Both scanners read the same lock in one
+# invocation of the script, so an advisory both report is one issue, and the
+# two lists apply to both: cargo-audit reads RustSec alone, osv-scanner also
+# carries the GitHub-only advisories with no RUSTSEC id.
 name: Advisory watch
 
 on:
@@ -27,6 +30,10 @@ concurrency:
   group: advisory-watch
   cancel-in-progress: false
 
+env:
+  OSV_SCANNER_VERSION: 2.3.2
+  OSV_SCANNER_SHA256: 03d800073a330d053047b26ff4484136d866aee4f486e12fb82aa452bd4002ca
+
 jobs:
   watch:
     name: Scan the lockfile and sync the advisory issues
@@ -40,15 +47,40 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      # Cargo.lock is the only lockfile the repository commits.
+      # A pinned release binary, checked against its sha256.
+      - name: Install osv-scanner
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$bin/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "$OSV_SCANNER_SHA256  $bin/osv-scanner" | sha256sum -c -
+          chmod 755 "$bin/osv-scanner"
+          echo "$bin" >> "$GITHUB_PATH"
       - name: scan and sync the advisory issues
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/audit-Cargo.lock.json"
-          # Exit 1 means findings; an unreadable report still fails below.
-          cargo audit --json --file Cargo.lock > "$out" || true
+          args=()
+          # Every Rust lock the repository commits.
+          for lock in Cargo.lock; do
+            tag="${lock//\//_}"
+            out="$RUNNER_TEMP/audit-$tag.json"
+            # Exit 1 means findings; an unreadable report still fails below.
+            cargo audit --json --file "$lock" > "$out" || true
+            args+=(--cargo-audit "$lock=$out")
+            osv="$RUNNER_TEMP/osv-$tag.json"
+            rc=0
+            # Its stderr names the lock and the package count it read.
+            osv-scanner scan source --format json --lockfile "$lock" > "$osv" || rc=$?
+            # 0: nothing found, 1: findings. Anything else is a scan that failed.
+            if [ "$rc" -gt 1 ]; then
+              echo "::error::osv-scanner exited $rc for $lock"
+              exit "$rc"
+            fi
+            args+=(--osv "$osv")
+          done
           python3 scripts/ci/advisory_watch.py --scope cargo-main \
-            --accept-from deny.toml --accept-from .cargo/audit.toml \
-            --cargo-audit "Cargo.lock=$out"
+            --accept-from deny.toml --accept-from .cargo/audit.toml "${args[@]}"
