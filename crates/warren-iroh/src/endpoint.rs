@@ -87,6 +87,9 @@ pub struct WarrenEndpointBuilder {
     /// The queue bench's congestion controller.
     #[cfg(test)]
     controller: Option<std::sync::Arc<dyn iroh::endpoint::ControllerFactory + Send + Sync>>,
+    /// Holds the tests' relay leg while a first connection is set up.
+    #[cfg(test)]
+    relay_hold: Option<watch::Sender<bool>>,
 }
 
 impl std::fmt::Debug for WarrenEndpointBuilder {
@@ -120,6 +123,8 @@ impl WarrenEndpointBuilder {
             relay_direct: false,
             #[cfg(test)]
             controller: None,
+            #[cfg(test)]
+            relay_hold: None,
         }
     }
 
@@ -244,6 +249,17 @@ impl WarrenEndpointBuilder {
         self
     }
 
+    /// Raises `hold` while [`WarrenEndpoint::connect`] sets up a first
+    /// connection to a peer, from the end of the introduction until the
+    /// application's connection is up: a relay leg that honours it cannot win
+    /// the handshake race the Warren path wins on real exits, however loaded
+    /// the test host is.
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn test_hold_relay_while_connecting(mut self, hold: watch::Sender<bool>) -> Self {
+        self.relay_hold = Some(hold);
+        self
+    }
+
     /// Binds the endpoint.
     ///
     /// Leak-free by construction: no IP transport (iroh opens no OS socket for
@@ -353,6 +369,8 @@ impl WarrenEndpointBuilder {
             has_relay,
             ingress: self.ingress,
             tasks: vec![follower, keeper_task],
+            #[cfg(test)]
+            relay_hold: self.relay_hold,
         })
     }
 }
@@ -449,6 +467,27 @@ pub struct WarrenEndpoint {
     has_relay: bool,
     ingress: IngressPolicy,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    #[cfg(test)]
+    relay_hold: Option<watch::Sender<bool>>,
+}
+
+/// Lowers the tests' relay hold however the connect it covers ends.
+#[cfg(test)]
+struct RelayHeld<'a>(&'a watch::Sender<bool>);
+
+#[cfg(test)]
+impl<'a> RelayHeld<'a> {
+    fn raise(hold: &'a watch::Sender<bool>) -> Self {
+        hold.send_replace(true);
+        Self(hold)
+    }
+}
+
+#[cfg(test)]
+impl Drop for RelayHeld<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 impl std::fmt::Debug for WarrenEndpoint {
@@ -578,6 +617,8 @@ impl WarrenEndpoint {
         // A remote with a live connection has a selected path, which every
         // new connection's first packets follow: nothing to warm up.
         let fresh = !self.keeper.has_app(addr.id);
+        #[cfg(test)]
+        let mut _relay_held = None;
         if !warren.is_empty() && can_dial && fresh {
             if self.ingress == IngressPolicy::KnownPeers
                 && self.has_relay
@@ -595,6 +636,10 @@ impl WarrenEndpoint {
                     own,
                 )
                 .await;
+            }
+            #[cfg(test)]
+            {
+                _relay_held = self.relay_hold.as_ref().map(RelayHeld::raise);
             }
             let target = EndpointAddr::from_parts(
                 addr.id,
@@ -709,12 +754,21 @@ impl WarrenEndpoint {
             .clone()
     }
 
+    /// Every announcement the keeper accepted, in the order it applied them.
     #[cfg(test)]
-    pub(crate) fn probes_finished(&self) -> usize {
+    pub(crate) fn announcements_applied(&self) -> Vec<(EndpointId, Option<SocketAddrV4>)> {
         self.keeper
             .started
-            .probes_done
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .announced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether no probe of `claim` for `id` runs and none can start.
+    #[cfg(test)]
+    pub(crate) fn probing_settled(&self, id: EndpointId, claim: SocketAddrV4) -> bool {
+        self.keeper.probing_settled(id, claim)
     }
 
     #[cfg(test)]

@@ -67,6 +67,28 @@ pub(crate) async fn peer_with(
         None => builder = builder.ingress(crate::IngressPolicy::Open),
     }
     let ep = customize(builder).bind().await.expect("bind");
+    serve(ep, handle)
+}
+
+/// A peer whose first connection to another peer cannot land on the relay:
+/// its relay leg is held from the introduction until that connection is up
+/// (where the platform has the proxy hook; elsewhere a plain relay leg).
+pub(crate) async fn peer_with_held_relay(net: &SimNet, exit: Ipv4Addr, map: &RelayMap) -> Peer {
+    let (socket, handle) = net.socket(exit, true, FULL_BUDGET);
+    let builder = WarrenEndpoint::builder(socket).alpns(vec![ECHO.to_vec()]);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = {
+        let (hold, held) = tokio::sync::watch::channel(false);
+        builder
+            .test_relay_through_proxy(map.clone(), relay_proxy(RELAY_LEG_DELAY, held).await)
+            .test_hold_relay_while_connecting(hold)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let builder = builder.test_relay(map.clone());
+    serve(builder.bind().await.expect("bind"), handle)
+}
+
+fn serve(ep: WarrenEndpoint, handle: SimHandle) -> Peer {
     let router = Router::builder(ep.endpoint().clone())
         .accept(ECHO, Echo)
         .accept(PATH_ALPN, ep.path_protocol())
@@ -710,11 +732,19 @@ async fn a_warren_endpoint_dials_a_plain_one_by_its_ip_address_as_a_warren_addre
 /// tunnel.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn delaying_proxy(delay: Duration) -> url::Url {
+    relay_proxy(delay, tokio::sync::watch::channel(false).1).await
+}
+
+/// [`delaying_proxy`], which also forwards nothing either way while `held`
+/// is raised (what it reads meanwhile waits, nothing is dropped).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn relay_proxy(delay: Duration, held: tokio::sync::watch::Receiver<bool>) -> url::Url {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     async fn pump(
         mut from: tokio::net::tcp::OwnedReadHalf,
         mut to: tokio::net::tcp::OwnedWriteHalf,
         delay: Duration,
+        mut held: tokio::sync::watch::Receiver<bool>,
     ) {
         let (tx, mut rx) =
             tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
@@ -728,6 +758,8 @@ async fn delaying_proxy(delay: Duration) -> url::Url {
         });
         let mut buf = vec![0u8; 64 * 1024];
         while let Ok(n) = from.read(&mut buf).await {
+            // A dropped hold is a lowered one: the watch keeps its last value.
+            let _ = held.wait_for(|held| !*held).await;
             if n == 0
                 || tx
                     .send((tokio::time::Instant::now() + delay, buf[..n].to_vec()))
@@ -745,6 +777,7 @@ async fn delaying_proxy(delay: Duration) -> url::Url {
     let addr = listener.local_addr().expect("proxy addr");
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
+            let held = held.clone();
             tokio::spawn(async move {
                 let mut client = BufReader::new(client);
                 let mut request = String::new();
@@ -773,11 +806,48 @@ async fn delaying_proxy(delay: Duration) -> url::Url {
                 }
                 let (cr, cw) = client.into_split();
                 let (ur, uw) = upstream.into_split();
-                tokio::join!(pump(cr, uw, delay), pump(ur, cw, delay));
+                tokio::join!(pump(cr, uw, delay, held.clone()), pump(ur, cw, delay, held));
             });
         }
     });
     url::Url::parse(&format!("http://{addr}")).expect("proxy url")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_relay_leaves_a_first_connection_to_a_slower_warren_path() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer_with_held_relay(&net, EXIT_1, &map).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    a.ep.endpoint().online().await;
+    b.ep.endpoint().online().await;
+    // The Warren path is 80 ms longer each way than the relay leg, so the
+    // relay wins every handshake race it is allowed to run.
+    a.handle.set_delay(Duration::from_millis(40));
+    b.handle.set_delay(Duration::from_millis(40));
+
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+
+    assert!(is_warren_direct(&conn), "selected: {:?}", selected(&conn));
+    // The hold ends with that connect: the relay carries again.
+    let c = peer(&net, EXIT_3, FULL_BUDGET, Some(&map)).await;
+    c.ep.endpoint().online().await;
+    let relay_only = EndpointAddr::from_parts(
+        c.ep.endpoint().id(),
+        c.ep.endpoint()
+            .addr()
+            .addrs
+            .iter()
+            .filter(|addr| matches!(addr, TransportAddr::Relay(_)))
+            .cloned(),
+    );
+    let over_relay = tokio::time::timeout(
+        Duration::from_secs(10),
+        a.ep.endpoint().connect(relay_only, ECHO),
+    )
+    .await;
+    assert!(matches!(over_relay, Ok(Ok(_))), "the relay leg is released");
 }
 
 /// A peer behind an exit `delay` away, whose relay leg rides the same delay.

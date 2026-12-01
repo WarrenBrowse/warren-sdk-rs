@@ -11,7 +11,9 @@ use iroh::{EndpointAddr, RelayMap, TransportAddr};
 
 use crate::keeper::encode_announcement;
 use crate::sim::{FULL_BUDGET, SimNet};
-use crate::tests::{ECHO, EXIT_1, EXIT_2, EXIT_3, Peer, echo_once, peer, relay, wait_until};
+use crate::tests::{
+    ECHO, EXIT_1, EXIT_2, EXIT_3, Peer, echo_once, peer, peer_with_held_relay, relay, wait_until,
+};
 use crate::{PATH_ALPN, is_warren_direct};
 
 /// A host on the simulated internet that counts what it is sent: the
@@ -56,7 +58,9 @@ async fn announce_over_relay(from: &Peer, to: &Peer, addrs: &[SocketAddrV4]) {
 }
 
 async fn connected_pair(map: &RelayMap, net: &SimNet) -> (Peer, Peer, iroh::endpoint::Connection) {
-    let a = peer(net, EXIT_1, FULL_BUDGET, Some(map)).await;
+    // The attacks need a live Warren connection to attack, so the pair's
+    // first connection is never left to the handshake race with the relay.
+    let a = peer_with_held_relay(net, EXIT_1, map).await;
     let b = peer(net, EXIT_2, FULL_BUDGET, Some(map)).await;
     a.ep.endpoint().online().await;
     b.ep.endpoint().online().await;
@@ -104,29 +108,37 @@ async fn a_peer_cannot_point_its_name_at_a_host_that_is_not_it() {
     let (a, b, conn) = connected_pair(&map, &net).await;
     let (target, seen) = victim(&net, Ipv4Addr::new(46, 101, 50, 1));
 
-    // The peer's keeper announces its real address first, so the claim below
-    // is the peer's latest word.
-    assert!(
-        crate::tests::wait_until(Duration::from_secs(10), || a.ep.announcements_received()
-            >= 1)
-        .await
-    );
+    let b_id = b.ep.endpoint().id();
     announce_over_relay(&b, &a, &[target]).await;
-    // Probes try the claimed address until the peer's probe budget is spent:
-    // a bounded handful of QUIC Initials reach it, never the connection's
-    // traffic. The next token is a minute away.
-    let spent = crate::tests::wait_until(Duration::from_secs(60), || {
-        let started = a.ep.probes_started().len();
-        started >= 3 && a.ep.probes_finished() == started
+    assert!(
+        crate::tests::wait_until(Duration::from_secs(10), || a
+            .ep
+            .announcements_applied()
+            .contains(&(b_id, Some(target))))
+        .await,
+        "the claim is applied"
+    );
+    // Probes try the claimed address until the peer's probe budget is spent,
+    // or until the claim stops being the peer's latest word: its keeper
+    // announces its real address on every control connection it adopts, and
+    // one sent before the claim can still be applied after it, which ends the
+    // probing at any point. Then no probe runs and none can start; the next
+    // token is a minute away.
+    let settled = crate::tests::wait_until(Duration::from_secs(60), || {
+        a.ep.probing_settled(b_id, target)
     })
     .await;
-    assert!(spent, "the probe budget is spent");
+    assert!(settled, "the probes gave up");
     let probed = seen.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(10)).await;
 
     assert!(
         probed <= 30,
         "a bounded probe, not a redirect: {probed} datagrams"
+    );
+    assert!(
+        a.ep.probes_started().len() <= 3,
+        "a burst of three probes at most"
     );
     assert_eq!(
         seen.load(Ordering::Relaxed),

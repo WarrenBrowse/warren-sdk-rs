@@ -542,7 +542,8 @@ pub(crate) struct Keeper {
 #[derive(Default)]
 pub(crate) struct Started {
     pub(crate) probes: Mutex<Vec<(EndpointId, SocketAddrV4)>>,
-    pub(crate) probes_done: std::sync::atomic::AtomicUsize,
+    /// Every announcement accepted, in the order the keeper applied it.
+    pub(crate) announced: Mutex<Vec<(EndpointId, Option<SocketAddrV4>)>>,
     pub(crate) dial_backs: std::sync::atomic::AtomicUsize,
     pub(crate) datagrams_dropped: std::sync::atomic::AtomicUsize,
 }
@@ -737,6 +738,12 @@ impl Keeper {
             let now = Instant::now();
             peer.last_useful = now;
             peer.announced = addr;
+            #[cfg(test)]
+            self.started
+                .announced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((from, addr));
             peer.probe.reset();
             peer.regain.reset();
             // The announcement introduces the address it names: a peer that
@@ -843,6 +850,19 @@ impl Keeper {
     #[cfg(test)]
     pub(crate) fn tracked(&self) -> usize {
         self.state().peers.len()
+    }
+
+    /// Whether no probe of `claim` for `id` runs and none can start: the
+    /// claim is no longer the peer's latest word, or its probe budget is
+    /// spent. Read under one lock, as the keeper plans a probe.
+    #[cfg(test)]
+    pub(crate) fn probing_settled(&self, id: EndpointId, claim: SocketAddrV4) -> bool {
+        let state = self.state();
+        state.peers.get(&id).is_none_or(|peer| {
+            peer.probing.is_none()
+                && (peer.announced != Some(claim)
+                    || !peer.budgets.probes.has(Instant::now().into_std()))
+        })
     }
 
     #[cfg(test)]
@@ -1193,14 +1213,7 @@ impl KeeperTask {
 
     fn on_done(&self, readers: &mut JoinSet<()>, done: Done) {
         match done {
-            Done::Probe(id, addr, reached) => {
-                self.keeper.probe_done(id, addr, reached);
-                #[cfg(test)]
-                self.keeper
-                    .started
-                    .probes_done
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            Done::Probe(id, addr, reached) => self.keeper.probe_done(id, addr, reached),
             Done::Regain(id) => {
                 if let Some(p) = self.keeper.state().peers.get_mut(&id) {
                     p.regain.busy = false;
