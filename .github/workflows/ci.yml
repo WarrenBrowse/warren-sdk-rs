@@ -211,6 +211,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: runner-retry classifier tests
         run: bash scripts/ci/test-run-with-runner-retry.sh
+      - name: Windows lint commit gate tests
+        run: bash scripts/test-git-precommit.sh
       # The guard every Windows step runs under, and the check that no step
       # of the workflows escapes it.
       - name: Windows step watchdog tests

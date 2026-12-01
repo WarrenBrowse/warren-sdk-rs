@@ -18,7 +18,13 @@
 # The first run builds the dependency tree for the target (about 6 min on the
 # Mac Studio); later runs take seconds.
 #
+# Fails open on a machine that cannot run it (no Rust toolchain, no Windows
+# target, no mingw-w64): a warning names what to install and the commit goes
+# through, since ci.yml's Windows job enforces the same check. A clippy finding
+# on a machine that can run it refuses the commit.
+#
 # Bypass for one commit: WARREN_SKIP_WINDOWS_LINT=1 git commit ...
+# Tested by scripts/test-git-precommit.sh.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 
@@ -41,18 +47,22 @@ fi
 
 target=x86_64-pc-windows-gnu
 channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-sysroot=$(rustc --print sysroot)
 missing=""
-[ -d "$sysroot/lib/rustlib/$target" ] ||
-    missing="${missing}
+if sysroot=$(rustc --print sysroot 2> /dev/null); then
+    [ -d "$sysroot/lib/rustlib/$target" ] ||
+        missing="${missing}
     rustup target add $target --toolchain $channel"
+else
+    missing="${missing}
+    rustup toolchain install $channel --target $target"
+fi
 command -v x86_64-w64-mingw32-gcc > /dev/null 2>&1 ||
     missing="${missing}
     brew install mingw-w64   (Debian/Ubuntu: apt install gcc-mingw-w64-x86-64)"
 if [ -n "$missing" ]; then
-    echo "ERROR: the Windows lint gate needs, once per machine:$missing" >&2
-    echo "  (bypass for one commit: WARREN_SKIP_WINDOWS_LINT=1)" >&2
-    exit 1
+    echo "pre-commit: WARNING: skipping the Windows lint, this machine lacks what it needs:$missing" >&2
+    echo "  CI still enforces it (ci.yml's windows job); install the above to catch it before the push." >&2
+    exit 0
 fi
 
 echo "pre-commit: cargo clippy --target $target (the Windows cfg)" >&2
