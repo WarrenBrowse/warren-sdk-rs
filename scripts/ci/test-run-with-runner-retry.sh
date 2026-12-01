@@ -101,6 +101,24 @@ Caused by:
 expect "the toolchain binary vanished between two attempts" plain \
 	"scripts/ci/run-with-runner-retry.sh: line 85: cargo: command not found" 127
 expect "the same, with only the exit code to go on" plain "" 127
+# Windows spawn failure, second errno seen on the hosted runners: the same
+# `(never executed)` marker, so it classifies like os error 267.
+expect "cargo could not spawn rustc on windows, file busy" plain \
+	"error: could not execute process \`C:\\Users\\runneradmin\\.rustup\\toolchains\\1.91.0-x86_64-pc-windows-msvc\\bin\\rustc.exe --crate-name uniffi --edition=2021\` (never executed)
+
+Caused by:
+  Device or resource busy (os error 16)"
+# Run 31894669132, job "cargo test (macos)": cargo printed Finished, then
+# nextest could not run the test binary it was told to list, because the
+# persistent target/ no longer held it while cargo believed it fresh. A plain
+# retry finds the same tree; only a clean rebuilds the binary.
+expect "nextest cannot find the test binary cargo just reported built" clean \
+	"    Finished \`test\` profile [unoptimized + debuginfo] target(s) in 41.20s
+error: creating test list failed
+
+Caused by:
+  running command \`/Users/axiom/actions-runner-2/_work/warren-sdk-rs/warren-sdk-rs/target/debug/deps/warren_api-5a1e --list --format terse\` failed to execute
+  No such file or directory (os error 2)" 104
 # A wedged cargo (a zombie rustc holding its jobserver token) prints nothing
 # at all, so the exit code of the watchdog or the timeout wrapper is the only
 # evidence there is.
@@ -136,6 +154,16 @@ expect "a test binary killed by SIGKILL is not a compiler crash" "" \
 
 Caused by:
   process didn't exit successfully: \`/home/runner/actions-runner/_work/warren-sdk-rs/warren-sdk-rs/target/debug/deps/warren_net-3f1c\` (signal: 9, SIGKILL: kill)" 101
+# A test binary that exists and crashes while listing its tests is the code's
+# own failure (a panicking static, a broken harness), even though nextest
+# words it under the same "creating test list failed" heading.
+expect "a test binary that crashes while listing is not a lost binary" "" \
+	"error: creating test list failed
+
+Caused by:
+  for \`warren-net\`, command \`/home/runner/work/warren-sdk-rs/warren-sdk-rs/target/debug/deps/warren_net-3f1c --list --format terse\` exited with code 101
+--- stderr:
+thread 'main' panicked at crates/warren-net/src/lib.rs:12:5" 104
 expect "an empty log retries nothing" "" ""
 
 # A log carrying both takes the clean path: a clean also fixes the spawn case,
@@ -144,6 +172,27 @@ echo "precedence"
 expect "a log carrying both takes the clean path" clean \
 	"error: could not execute process \`rustc.exe\` (never executed)
 LINK : fatal error LNK1181: cannot open input file 'windows.0.52.0.lib'"
+
+# The classifier protects only the steps that go through it. Every clippy,
+# nextest and coverage command of the CI gates, the Windows leg included,
+# names the wrapper on its own line or on the line above (a folded YAML run:).
+echo "wiring"
+root="$(cd "$SCRIPT_DIR/../.." && pwd)"
+checks=$((checks + 1))
+unwrapped="$(for f in "$root/.github/workflows/ci.yml" "$root/scripts/ci/windows/windows-ci.sh"; do
+	awk -v f="${f#"$root"/}" '
+		/^[[:space:]]*(#|-? *name:)/ { next }
+		/cargo (clippy|nextest|llvm-cov)/ && $0 !~ /run-with-runner-retry/ && prev !~ /run-with-runner-retry/ {
+			print "       " f ":" NR ": " $0
+		}
+		{ prev = $0 }' "$f"
+done)"
+if [ -z "$unwrapped" ]; then
+	printf '  ok   every CI clippy, nextest and coverage command runs under the classifier\n'
+else
+	printf '  FAIL a CI cargo command escapes the classifier\n%s\n' "$unwrapped"
+	failures=$((failures + 1))
+fi
 
 printf '\n%d checks, %d failure(s)\n' "$checks" "$failures"
 [ "$failures" -eq 0 ]

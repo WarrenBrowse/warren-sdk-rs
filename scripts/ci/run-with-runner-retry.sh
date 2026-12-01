@@ -18,9 +18,11 @@
 #            unlinks the binary this one is using), a compiler killed
 #            mid-compile, or a wedge with nothing but an exit code. Retry the
 #            same command after a pause.
-#   clean    a corrupt persistent target directory (dep-info gone), or LNK1181,
-#            the windows-rs import lib briefly unopenable at link time. Both
-#            need a `cargo clean` for the retry to land on a fresh state.
+#   clean    a corrupt persistent target directory (dep-info gone, or a test
+#            binary nextest cannot find after cargo reported it built), or
+#            LNK1181, the windows-rs import lib briefly unopenable at link
+#            time. They need a `cargo clean` for the retry to land on a fresh
+#            state.
 #   nothing  everything else, which fails on the first attempt: a real compile
 #            error, lint or test failure must not cost three builds before it
 #            is reported, and must never be able to read as intermittent.
@@ -47,6 +49,16 @@ warren_flake_class() { # warren_flake_class <logfile> [exit-code]
 	# hits the same missing file; only a clean recovers it. ci.yml's rust-cache
 	# step carries the same signature in its comment.
 	if grep -q "could not parse/generate dep info" "$1"; then
+		echo clean
+		return
+	fi
+	# The same disagreement seen from nextest, after cargo printed Finished:
+	# the test binary it was told to list is not on disk. Anchored on the
+	# missing file: a binary that exists and crashes while listing is the
+	# code's own failure under the same heading.
+	if grep -q "creating test list failed" "$1" &&
+		grep -q "failed to execute" "$1" &&
+		grep -q "No such file or directory (os error 2)" "$1"; then
 		echo clean
 		return
 	fi

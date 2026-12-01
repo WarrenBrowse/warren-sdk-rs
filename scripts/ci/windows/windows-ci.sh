@@ -22,14 +22,17 @@ case "${1:?usage: windows-ci.sh <prepare|clippy|test>}" in
         ;;
     clippy)
         install_rustup
-        timed cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        # The Windows runners fail cargo's spawn of rustc the way the macOS
+        # ones do (`(never executed)`, os error 267): the classifier retries
+        # that class and fails a real lint or test on the first attempt.
+        timed bash scripts/ci/run-with-runner-retry.sh cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
         ;;
     test)
         install_rustup
         # --retries 2 re-runs a test that ran and failed: the in-process quinn
         # loopback tunnel tests can hit a quinn Drop/UDP-bind race on slower
         # machines.
-        timed cargo nextest run --locked --workspace --all-targets --all-features --retries 2
+        timed bash scripts/ci/run-with-runner-retry.sh cargo nextest run --locked --workspace --all-targets --all-features --retries 2
         ;;
     *) echo "unknown phase: $1" >&2; exit 2 ;;
 esac
