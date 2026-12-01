@@ -567,20 +567,17 @@ async fn serve_epoch(
     loop {
         tokio::select! {
             // A stop wins a tie: an owner that closes the socket and drops the
-            // epoch watch at once must still get the mapping deleted.
+            // epoch watch at once gets the outcome of the delete. A supervisor
+            // that went away is a stop too: the mapping still holds one of the
+            // wallet's port entitlements until it is deleted.
             biased;
             () = stop.requested() => {
-                let _ = stop_map_tx.send(());
-                let outcome = tokio::time::timeout(RELEASE_BUDGET, &mut mapping.0)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(PortRelease::TimedOut);
-                stop.answer(outcome);
+                stop.answer(release(stop_map_tx, &mut mapping).await);
                 return EpochEnd::Stopped;
             }
             changed = forwarder_rx.changed() => {
                 if changed.is_err() {
+                    stop.answer(release(stop_map_tx, &mut mapping).await);
                     return EpochEnd::Stopped;
                 }
                 break;
@@ -599,8 +596,7 @@ async fn serve_epoch(
             sent = &mut send.0 => {
                 let end = sent.unwrap_or(EpochEnd::Gone);
                 if end == EpochEnd::Stopped {
-                    let _ = stop_map_tx.send(());
-                    let _ = tokio::time::timeout(RELEASE_BUDGET, &mut mapping.0).await;
+                    release(stop_map_tx, &mut mapping).await;
                 }
                 return end;
             }
@@ -625,6 +621,17 @@ async fn serve_epoch(
         let _ = tokio::time::timeout(RELEASE_BUDGET, &mut mapping.0).await;
     });
     EpochEnd::Replaced
+}
+
+/// Tells the mapping task to delete the mapping and waits, bounded, for its
+/// outcome.
+async fn release(stop_map: oneshot::Sender<()>, mapping: &mut Guard<PortRelease>) -> PortRelease {
+    let _ = stop_map.send(());
+    tokio::time::timeout(RELEASE_BUDGET, &mut mapping.0)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(PortRelease::TimedOut)
 }
 
 /// Maps the port and keeps it mapped for the epoch: renews at half the
@@ -1430,6 +1437,21 @@ mod tests {
 
         assert_eq!(exit.deletes(), 1, "the mapping was deleted");
         assert_eq!(exit.seen().len(), after_drop, "no renewal after the drop");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_supervisor_going_away_deletes_the_mapping() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (exit, forwarder) = FakeExit::granting(public, 50_123);
+        let (forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+
+        drop(forwarder_tx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(exit.deletes(), 1, "the mapping was deleted");
+        drop(socket);
     }
 
     #[tokio::test(flavor = "multi_thread")]
