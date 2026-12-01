@@ -170,27 +170,51 @@ fn map_pin_policy(policy: FfiPinPolicy) -> warren_sdk::PinPolicy {
 
 fn map_pin_state(state: warren_sdk::PinState) -> FfiPinState {
     match state {
+        warren_sdk::PinState::OnPin => FfiPinState::OnPin,
         warren_sdk::PinState::PinnedLocationUnavailable => FfiPinState::PinnedLocationUnavailable,
         warren_sdk::PinState::OutsidePin => FfiPinState::OutsidePin,
-        _ => FfiPinState::OnPin,
     }
 }
 
-/// The pin a host names: one exit by its directory id, else a country.
-fn ffi_pin(
-    exit_id_hex: Option<String>,
-    country: Option<String>,
-) -> Result<warren_sdk::ExitPin, FfiError> {
-    match (exit_id_hex, country) {
-        (Some(hex), None) => Ok(warren_sdk::ExitPin::ExitId(hex16(&hex)?)),
-        (None, Some(country)) if country.len() == 2 => Ok(warren_sdk::ExitPin::Location {
-            country,
-            city: None,
-        }),
-        _ => Err(FfiError::Client {
-            message: "pin exactly one exit id or one two-letter country".to_owned(),
+/// The exit, or the country, a pinned proxy keeps to.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiExitPin {
+    /// One exit, by its directory id (32 hex characters).
+    ExitId {
+        /// The exit id, hex.
+        hex: String,
+    },
+    /// Any exit of one country.
+    Country {
+        /// ISO 3166-1 alpha-2, two ASCII letters, any case.
+        code: String,
+    },
+}
+
+fn ffi_pin(pin: FfiExitPin) -> Result<warren_sdk::ExitPin, FfiError> {
+    match pin {
+        FfiExitPin::ExitId { hex } => Ok(warren_sdk::ExitPin::ExitId(hex16(&hex)?)),
+        FfiExitPin::Country { code }
+            if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) =>
+        {
+            Ok(warren_sdk::ExitPin::Location {
+                country: code.to_ascii_lowercase(),
+                city: None,
+            })
+        }
+        FfiExitPin::Country { .. } => Err(FfiError::Client {
+            message: "a pinned country is two ASCII letters".to_owned(),
         }),
     }
+}
+
+/// Receives where a pinned proxy stands (see
+/// [`WarrenFfiClient::start_proxy_supervised_pinned`]), so a host shows
+/// "your location is under maintenance" without polling.
+#[uniffi::export(callback_interface)]
+pub trait PinStateObserver: Send + Sync {
+    /// Called with the current state, then with each change, in order.
+    fn on_pin_state(&self, state: FfiPinState);
 }
 
 /// Connection lifecycle state reported to a [`ConnectionObserver`]. Mirrors
@@ -1305,8 +1329,9 @@ impl WarrenFfiClient {
         Ok(wrap_supervised(handle, observer))
     }
 
-    /// A self-healing SOCKS5 proxy pinned to one exit (`exit_id_hex`) or one
-    /// country (`country`, two letters), under an explicit `policy`. Every
+    /// A self-healing SOCKS5 proxy pinned to one exit or one country
+    /// (`pin`), under an explicit `policy`; `pin_observer` hears where it
+    /// stands. Every
     /// (re)connect picks its exit from the signed exit list, so an exit a
     /// rollout withdraws is never dialled; [`FfiPinPolicy`] says whether the
     /// proxy waits for the pin or runs elsewhere meanwhile, and
@@ -1315,19 +1340,18 @@ impl WarrenFfiClient {
     ///
     /// # Errors
     ///
-    /// [`FfiError::InvalidHex`] for a malformed `exit_id_hex`;
-    /// [`FfiError::Client`] unless exactly one of `exit_id_hex` and `country`
-    /// is given, or for a bad listen address.
+    /// [`FfiError::InvalidHex`] for a malformed exit id; [`FfiError::Client`]
+    /// for a country that is not two ASCII letters, or a bad listen address.
     pub async fn start_proxy_supervised_pinned(
         &self,
-        exit_id_hex: Option<String>,
-        country: Option<String>,
+        pin: FfiExitPin,
         policy: FfiPinPolicy,
         socks5_listen: String,
         options: Option<FfiProxyOptions>,
         observer: Option<Box<dyn ConnectionObserver>>,
+        pin_observer: Option<Box<dyn PinStateObserver>>,
     ) -> Result<Arc<WarrenFfiSupervisedProxy>, FfiError> {
-        let pin = ffi_pin(exit_id_hex, country)?;
+        let pin = ffi_pin(pin)?;
         let socks5: SocketAddr = socks5_listen.parse().map_err(|_| FfiError::Client {
             message: "invalid socks5 listen address".to_owned(),
         })?;
@@ -1339,7 +1363,9 @@ impl WarrenFfiClient {
             .start_proxy_supervised_pinned(pin, map_pin_policy(policy), &listeners, cfg.dns_server)
             .await
             .map_err(map_sdk_error)?;
-        Ok(wrap_supervised(handle, observer))
+        let proxy = wrap_supervised(handle, observer);
+        proxy.observe_pin_state(pin_observer);
+        Ok(proxy)
     }
 
     /// Like [`start_proxy_supervised`](Self::start_proxy_supervised) but with exit
@@ -1420,7 +1446,38 @@ fn wrap_supervised(
         credentials: handle.credentials().clone(),
         handle: Mutex::new(Some(handle)),
         observer_task: Mutex::new(observer_task),
+        pin_observer_task: Mutex::new(None),
     })
+}
+
+impl WarrenFfiSupervisedProxy {
+    /// Forwards the pin state to `observer`, the current one first. Aborted
+    /// with the state observer, so it never calls an observer the app
+    /// released.
+    fn observe_pin_state(&self, observer: Option<Box<dyn PinStateObserver>>) {
+        let Some(observer) = observer else {
+            return;
+        };
+        let Some(mut rx) = self
+            .handle
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(SupervisedProxyHandle::watch_pin_state))
+        else {
+            return;
+        };
+        let task = tokio::spawn(async move {
+            loop {
+                observer.on_pin_state(map_pin_state(*rx.borrow_and_update()));
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        if let Ok(mut slot) = self.pin_observer_task.lock() {
+            *slot = Some(task);
+        }
+    }
 }
 
 /// A running non-root SOCKS5 proxy over a multihop tunnel.
@@ -1570,6 +1627,8 @@ pub struct WarrenFfiSupervisedProxy {
     // The state-forwarding task, aborted on shutdown/drop so it cannot invoke the
     // foreign observer after the app has released the proxy.
     observer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    // The pin-state forwarding task, aborted with the one above.
+    pin_observer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[uniffi::export]
@@ -1654,10 +1713,12 @@ impl WarrenFfiSupervisedProxy {
     /// Aborts the state-forwarding task so it cannot call the foreign observer
     /// after teardown. Idempotent (a poisoned lock is recovered, not propagated).
     fn abort_observer(&self) {
-        if let Ok(mut guard) = self.observer_task.lock()
-            && let Some(task) = guard.take()
-        {
-            task.abort();
+        for slot in [&self.observer_task, &self.pin_observer_task] {
+            if let Ok(mut guard) = slot.lock()
+                && let Some(task) = guard.take()
+            {
+                task.abort();
+            }
         }
     }
 }
@@ -1767,21 +1828,45 @@ fn hex16(s: &str) -> Result<[u8; 16], FfiError> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_pin_names_exactly_one_exit_or_one_country() {
+    fn a_pin_names_one_exit_or_one_country_of_two_ascii_letters() {
+        use super::FfiExitPin;
         assert_eq!(
-            super::ffi_pin(Some("01".repeat(16)), None).ok(),
+            super::ffi_pin(FfiExitPin::ExitId {
+                hex: "01".repeat(16)
+            })
+            .ok(),
             Some(warren_sdk::ExitPin::ExitId([1; 16]))
         );
         assert_eq!(
-            super::ffi_pin(None, Some("nl".to_owned())).ok(),
+            super::ffi_pin(FfiExitPin::Country {
+                code: "NL".to_owned()
+            })
+            .ok(),
             Some(warren_sdk::ExitPin::Location {
                 country: "nl".to_owned(),
                 city: None
             })
         );
-        assert!(super::ffi_pin(None, None).is_err());
-        assert!(super::ffi_pin(Some("01".repeat(16)), Some("nl".to_owned())).is_err());
-        assert!(super::ffi_pin(None, Some("nld".to_owned())).is_err());
+        assert!(
+            super::ffi_pin(FfiExitPin::Country {
+                code: "nld".to_owned()
+            })
+            .is_err()
+        );
+        // Two bytes, one character: it would never match a directory exit,
+        // and a strict proxy would wait for it for ever.
+        assert!(
+            super::ffi_pin(FfiExitPin::Country {
+                code: "é".to_owned()
+            })
+            .is_err()
+        );
+        assert!(
+            super::ffi_pin(FfiExitPin::Country {
+                code: "n1".to_owned()
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1801,6 +1886,10 @@ mod tests {
         assert_eq!(
             super::map_pin_state(warren_sdk::PinState::OutsidePin),
             super::FfiPinState::OutsidePin
+        );
+        assert_eq!(
+            super::map_pin_state(warren_sdk::PinState::OnPin),
+            super::FfiPinState::OnPin
         );
     }
 

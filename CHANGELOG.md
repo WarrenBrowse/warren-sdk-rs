@@ -35,8 +35,12 @@ the pre-release `0.0.x` line.
   served again; `Prefer` runs through another exit meanwhile and returns once
   the pin stayed servable through the hold. `SupervisedProxyHandle::pin_state`
   and `watch_pin_state` report `PinnedLocationUnavailable` and `OutsidePin`,
-  with nothing identifying in them. The FFI exposes the same as
-  `WarrenFfiClient::start_proxy_supervised_pinned`, `FfiPinPolicy` and
+  with nothing identifying in them. A dial that fails sends its exit to the
+  back of the picks for the drained-exit avoid window, a preferring proxy
+  leaves for the pin's own country first, and a list never read is not
+  reported as maintenance. The FFI exposes the same as
+  `WarrenFfiClient::start_proxy_supervised_pinned` (an `FfiExitPin`, an
+  `FfiPinPolicy` and an optional `PinStateObserver`) and
   `WarrenFfiSupervisedProxy::pin_state`. Example: `live_pinned`.
 - Bound session setup (warren-core doc 116): `MultihopClientTunnel` dates every
   setup (`IpRequestDated` with the `/v3` proof of possession, or

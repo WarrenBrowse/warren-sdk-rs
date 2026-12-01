@@ -2019,6 +2019,20 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                 })
             })
         };
+        self.start_pinned_with(pin, policy, listeners, dns_server, fetch)
+            .await
+    }
+
+    /// [`Self::start_proxy_supervised_pinned`] reading the list through
+    /// `fetch`.
+    pub(crate) async fn start_pinned_with(
+        self: Arc<Self>,
+        pin: crate::ExitPin,
+        policy: crate::PinPolicy,
+        listeners: &crate::proxy::ProxyListeners,
+        dns_server: Option<std::net::Ipv4Addr>,
+        fetch: crate::pin::RosterFetch,
+    ) -> Result<SupervisedProxyHandle, SdkError> {
         let connector = Arc::new(crate::pin::PinnedConnector::new(
             pin,
             policy,
@@ -2043,7 +2057,7 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                     let rtt_cache = Arc::clone(&rtt_cache);
                     async move {
                         let exit = picker.next_exit().await;
-                        establish_multihop(
+                        let dialled = establish_multihop(
                             auth,
                             &exit,
                             auto_local_ip,
@@ -2051,7 +2065,11 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                             transport_config,
                             rtt_cache,
                         )
-                        .await
+                        .await;
+                        if dialled.is_err() {
+                            picker.dial_failed(exit.exit_id).await;
+                        }
+                        dialled
                     }
                 },
                 // A drain advisory, or a dial the exit refused while draining:
@@ -2061,20 +2079,12 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
             .await?;
         handle.pin_state_rx = connector.watch_state();
         let reconnect = Arc::clone(&handle.reconnect_request);
-        handle.pin_task = Some(tokio::spawn(async move {
-            let mut state = connector.watch_state();
-            loop {
-                connector.return_due().await;
+        handle.pin_task = Some(tokio::spawn(crate::pin::return_loop(
+            connector,
+            move || {
                 reconnect.notify_one();
-                // One rebuild per return: wait for it to land before
-                // watching for the next.
-                while *state.borrow_and_update() == crate::PinState::OutsidePin {
-                    if state.changed().await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }));
+            },
+        )));
         Ok(handle)
     }
 }

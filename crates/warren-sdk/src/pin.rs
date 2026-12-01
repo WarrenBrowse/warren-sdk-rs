@@ -51,8 +51,10 @@ fn now_unix_secs() -> u64 {
 
 /// What a pinned datapath does while the signed exit list withdraws every
 /// exit of its pin.
+///
+/// Deliberately exhaustive: a host maps every variant to its own words, and a
+/// new one must break that mapping at compile time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum PinPolicy {
     /// Only the pinned exit or location, ever: no service while it is
     /// withdrawn, a dial as soon as it is servable again. The default, so a
@@ -101,9 +103,9 @@ impl ExitPin {
 }
 
 /// Where a pinned datapath stands. Carries nothing about the exits
-/// themselves, so a host may show or log it as is.
+/// themselves, so a host may show or log it as is. Exhaustive for the same
+/// reason as [`PinPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum PinState {
     /// Dialling, or connected, within the pin.
     OnPin,
@@ -178,13 +180,29 @@ pub(crate) struct PinnedConnector {
     roster_due: AtomicBool,
     inner: tokio::sync::Mutex<Inner>,
     state_tx: tokio::sync::watch::Sender<PinState>,
+    /// Bumped by every pick, whatever it decided: what a requested rebuild
+    /// waits on before the way back is watched again.
+    picks_tx: tokio::sync::watch::Sender<u64>,
+    /// Unix seconds, for the list's signed expiry.
+    unix_now: fn() -> u64,
 }
 
 struct Inner {
     roster: Option<Roster>,
     pacing: PinReturn<()>,
     poll_at: Option<Instant>,
+    /// Exits whose dial failed, with when: tried after the others until the
+    /// entry lapses, so an exit listed live but failing is not redialled
+    /// for ever while another exit could serve.
+    failed: Vec<([u8; 16], Instant)>,
 }
+
+/// How long an exit whose dial failed goes to the back of the picks: the
+/// engine's drained-exit avoid window.
+pub(crate) const FAILED_EXIT_AVOID: Duration = crate::portfollow::DEFAULT_AVOID_TTL;
+
+/// How long a pick waits before trying again to read a list it never held.
+const FIRST_READ_RETRY: Duration = pacing::ROSTER_POLL_MIN;
 
 impl PinnedConnector {
     pub(crate) fn new(
@@ -203,9 +221,90 @@ impl PinnedConnector {
                 roster: None,
                 pacing: PinReturn::default(),
                 poll_at: None,
+                failed: Vec::new(),
             }),
             state_tx: tokio::sync::watch::channel(PinState::OnPin).0,
+            picks_tx: tokio::sync::watch::channel(0).0,
+            unix_now: now_unix_secs,
         }
+    }
+
+    /// [`Self::new`] on another wall clock.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, unix_now: fn() -> u64) -> Self {
+        self.unix_now = unix_now;
+        self
+    }
+
+    /// Publishes `state`; `true` when it changed. An unchanged state wakes
+    /// no watcher, so a host journals each change once.
+    fn set_state(&self, state: PinState) -> bool {
+        self.state_tx.send_if_modified(|current| {
+            let changed = *current != state;
+            *current = state;
+            changed
+        })
+    }
+
+    /// The dial to `exit_id` failed: it goes to the back of the picks for
+    /// [`FAILED_EXIT_AVOID`].
+    pub(crate) async fn dial_failed(&self, exit_id: [u8; 16]) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().await;
+        inner.failed.retain(|&(id, at)| {
+            id != exit_id && now.saturating_duration_since(at) < FAILED_EXIT_AVOID
+        });
+        inner.failed.push((exit_id, now));
+    }
+
+    /// `exits` in the order a pick tries them: the exits whose dial did not
+    /// fail lately first, then those of the pin's country, then by the shared
+    /// exit pick (highest weight, smallest id), the one the desktop daemon
+    /// and the other clients replay.
+    fn ordered(
+        &self,
+        mut exits: Vec<VerifiedExit>,
+        inner: &Inner,
+        now: Instant,
+    ) -> Vec<VerifiedExit> {
+        let failed: Vec<[u8; 16]> = inner
+            .failed
+            .iter()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < FAILED_EXIT_AVOID)
+            .map(|(id, _)| *id)
+            .collect();
+        let country = self.pin_country(inner);
+        exits.sort_by_key(|e| {
+            (
+                failed.contains(&e.exit_id),
+                country
+                    .as_deref()
+                    .is_some_and(|c| !e.country.eq_ignore_ascii_case(c)),
+                std::cmp::Reverse(e.weight),
+                e.exit_id,
+            )
+        });
+        exits
+    }
+
+    /// The country of the pin: the one it names, or that of the exit it
+    /// names, as the directory places it.
+    fn pin_country(&self, inner: &Inner) -> Option<String> {
+        match &self.pin {
+            ExitPin::Location { country, .. } => Some(country.clone()),
+            pin => inner
+                .roster
+                .as_ref()?
+                .directory
+                .iter()
+                .find(|e| pin.matches(e))
+                .map(|e| e.country.clone()),
+        }
+    }
+
+    /// Bumps the pick counter; see [`Self::picks_tx`].
+    fn picked(&self) {
+        self.picks_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Where the datapath stands, for the host.
@@ -220,7 +319,7 @@ impl PinnedConnector {
     }
 
     fn candidates(&self, roster: &Roster, pin: Option<&ExitPin>) -> Vec<VerifiedExit> {
-        let withdrawals = now_unix_secs() < roster.expires_at;
+        let withdrawals = (self.unix_now)() < roster.expires_at;
         let exits = servable(&roster.directory, &roster.relays, pin, withdrawals);
         crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns)
     }
@@ -260,45 +359,50 @@ impl PinnedConnector {
                 let _ = self.refresh(&mut inner).await;
             }
             let now = Instant::now();
-            let (pinned, outside) = match inner.roster.as_ref() {
-                Some(roster) => (
-                    self.candidates(roster, Some(&self.pin)),
-                    self.candidates(roster, None)
-                        .into_iter()
-                        .filter(|e| !self.pin.matches(e))
-                        .collect::<Vec<_>>(),
-                ),
-                None => (Vec::new(), Vec::new()),
+            let Some(roster) = inner.roster.as_ref() else {
+                // Nothing was ever read: nothing is known about the pin, so
+                // the state says nothing about it either.
+                tracing::warn!(
+                    "pinned datapath: the signed exit list could not be read; trying again"
+                );
+                drop(inner);
+                tokio::time::sleep(FIRST_READ_RETRY).await;
+                self.roster_due();
+                continue;
             };
+            let pinned = self.candidates(roster, Some(&self.pin));
+            let outside: Vec<VerifiedExit> = self
+                .candidates(roster, None)
+                .into_iter()
+                .filter(|e| !self.pin.matches(e))
+                .collect();
             // A reconnect has no session to keep on the fallback, so the hold
             // buys nothing here: a servable pin is dialled at once.
-            if let Some(on_pin) = pinned.first() {
+            if let Some(on_pin) = self.ordered(pinned, &inner, now).into_iter().next() {
                 if inner.pacing.is_off_pin() {
                     inner.pacing.returned(now);
                     tracing::info!("pinned datapath: back on the pinned location");
                 }
                 inner.poll_at = None;
-                self.state_tx.send_replace(PinState::OnPin);
-                return on_pin.clone();
+                self.set_state(PinState::OnPin);
+                self.picked();
+                return on_pin;
             }
             inner.pacing.left_pin((), now);
             inner.pacing.decide(&(), false, true, now);
             if self.policy == PinPolicy::Prefer
-                && let Some(elsewhere) = outside.first()
+                && let Some(elsewhere) = self.ordered(outside, &inner, now).into_iter().next()
             {
-                if self.state_tx.send_replace(PinState::OutsidePin) != PinState::OutsidePin {
+                if self.set_state(PinState::OutsidePin) {
                     tracing::warn!(
                         "pinned datapath: the signed exit list withdraws the pinned location; \
                          running through another exit until it is back"
                     );
                 }
-                return elsewhere.clone();
+                self.picked();
+                return elsewhere;
             }
-            if self
-                .state_tx
-                .send_replace(PinState::PinnedLocationUnavailable)
-                != PinState::PinnedLocationUnavailable
-            {
+            if self.set_state(PinState::PinnedLocationUnavailable) {
                 tracing::warn!(
                     "pinned datapath: the signed exit list withdraws the pinned location; \
                      waiting for it to be served again"
@@ -347,7 +451,15 @@ impl PinnedConnector {
             tokio::time::sleep_until(at).await;
             let mut inner = self.inner.lock().await;
             inner.poll_at = None;
-            let fresh = self.refresh(&mut inner).await;
+            // A list past its signed expiry withdraws nothing any more: the pin
+            // is the user's choice again without a read, so blocking the
+            // re-reads cannot keep the datapath off it past that expiry.
+            let read = self.refresh(&mut inner).await;
+            let fresh = read
+                || inner
+                    .roster
+                    .as_ref()
+                    .is_some_and(|r| (self.unix_now)() >= r.expires_at);
             let servable = inner
                 .roster
                 .as_ref()
@@ -362,6 +474,23 @@ impl PinnedConnector {
                 ),
                 Pace::Stay | Pace::Free => {}
             }
+        }
+    }
+}
+
+/// Asks for a rebuild each time a preferring datapath may go back to its pin,
+/// until the connector is gone.
+pub(crate) async fn return_loop(connector: Arc<PinnedConnector>, reconnect: impl Fn()) {
+    let mut picks = connector.picks_tx.subscribe();
+    loop {
+        connector.return_due().await;
+        picks.borrow_and_update();
+        reconnect();
+        // One rebuild per return, then watch again whatever its pick found:
+        // a pin withdrawn again by then leaves the state outside the pin,
+        // unchanged, and only a new watch polls for the next return.
+        if picks.changed().await.is_err() {
+            return;
         }
     }
 }

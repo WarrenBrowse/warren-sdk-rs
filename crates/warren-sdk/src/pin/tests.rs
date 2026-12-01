@@ -329,3 +329,233 @@ async fn an_exit_that_cannot_resolve_names_is_skipped_without_a_host_resolver() 
 
     assert_eq!(pinned.next_exit().await.exit_id, [2; 16]);
 }
+
+/// Counts the rebuilds a return loop asks for, and runs each one's pick the
+/// way the supervisor does.
+fn counting_rebuilds(
+    pinned: &Arc<PinnedConnector>,
+    before_pick: impl Fn() + Send + Sync + 'static,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&rebuilds);
+    let picker = Arc::clone(pinned);
+    let before_pick = Arc::new(before_pick);
+    let task = tokio::spawn(return_loop(Arc::clone(pinned), move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let picker = Arc::clone(&picker);
+        let before_pick = Arc::clone(&before_pick);
+        tokio::spawn(async move {
+            before_pick();
+            picker.roster_due();
+            picker.next_exit().await;
+        });
+    }));
+    (rebuilds, task)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_return_rebuild_lands_back_on_the_pin() {
+    let served = Served::new(false);
+    let pinned = connector(PinPolicy::Prefer, &served);
+    assert_eq!(pinned.next_exit().await.country, "DE");
+    let (rebuilds, _task) = counting_rebuilds(&pinned, || {});
+
+    served.set_nl_active(true);
+    tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+    assert_eq!(*pinned.watch_state().borrow(), PinState::OnPin);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_return_whose_rebuild_finds_the_pin_withdrawn_again_is_watched_for_again() {
+    // Drain, reboot, restart: the pin is withdrawn again just as the rebuild
+    // re-reads the list. The state stays outside the pin, and the way back
+    // must still be watched, or nothing ever polls again.
+    let served = Served::new(false);
+    let pinned = connector(PinPolicy::Prefer, &served);
+    assert_eq!(pinned.next_exit().await.country, "DE");
+    let flapped = Arc::new(AtomicUsize::new(0));
+    let (rebuilds, _task) = {
+        let (served, flapped) = (Arc::clone(&served), Arc::clone(&flapped));
+        counting_rebuilds(&pinned, move || {
+            if flapped.fetch_add(1, Ordering::SeqCst) == 0 {
+                served.set_nl_active(false);
+            }
+        })
+    };
+
+    served.set_nl_active(true);
+    tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+    assert_eq!(*pinned.watch_state().borrow(), PinState::OutsidePin);
+
+    served.set_nl_active(true);
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+
+    assert_eq!(
+        rebuilds.load(Ordering::SeqCst),
+        2,
+        "the second return is asked for"
+    );
+    assert_eq!(*pinned.watch_state().borrow(), PinState::OnPin);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_exit_goes_behind_a_live_one_of_the_pin_until_its_avoid_window_ends() {
+    let fetch: RosterFetch = Arc::new(|| {
+        Box::pin(async {
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), exit(3, "NL")],
+                relays: vec![listed(1, true), listed(3, true)],
+                expires_at: u64::MAX,
+            })
+        })
+    });
+    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    assert_eq!(
+        pinned.next_exit().await.exit_id,
+        [1; 16],
+        "the shared pick: smallest id"
+    );
+
+    pinned.dial_failed([1; 16]).await;
+    assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
+
+    tokio::time::sleep(FAILED_EXIT_AVOID).await;
+    assert_eq!(pinned.next_exit().await.exit_id, [1; 16]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefer_leaves_a_pinned_exit_for_its_own_country_first() {
+    let fetch: RosterFetch = Arc::new(|| {
+        Box::pin(async {
+            let mut heavy = exit(2, "DE");
+            heavy.weight = 500;
+            let mut light = exit(3, "NL");
+            light.weight = 10;
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), heavy, light],
+                relays: vec![listed(1, false), listed(2, true), listed(3, true)],
+                expires_at: u64::MAX,
+            })
+        })
+    });
+    let pinned = PinnedConnector::new(ExitPin::ExitId([1; 16]), PinPolicy::Prefer, false, fetch);
+
+    assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_never_read_is_not_reported_as_maintenance() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let fetch: RosterFetch = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(SdkError::NoMultihopExit) })
+    });
+    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch));
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(70))
+            .await
+            .is_none()
+    );
+    assert_eq!(*pinned.watch_state().borrow(), PinState::OnPin);
+    assert!(reads.load(Ordering::SeqCst) >= 3, "the read is tried again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_times_out_is_tried_again_without_claiming_maintenance() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let fetch: RosterFetch = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    });
+    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Prefer, false, fetch));
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+
+    assert!(
+        resolved_within(
+            &mut pick,
+            ROSTER_FETCH_WAIT + FIRST_READ_RETRY + Duration::from_secs(1)
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(*pinned.watch_state().borrow(), PinState::OnPin);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_pin_state_wakes_no_watcher() {
+    let served = Served::new(true);
+    let pinned = connector(PinPolicy::Strict, &served);
+    let mut state = pinned.watch_state();
+    state.borrow_and_update();
+
+    pinned.next_exit().await;
+    pinned.roster_due();
+    pinned.next_exit().await;
+
+    assert!(!state.has_changed().unwrap());
+}
+
+static WALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+fn wall() -> u64 {
+    WALL.load(Ordering::SeqCst)
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_rereads_cannot_keep_a_prefer_client_off_its_pin_past_the_lists_expiry() {
+    // Whoever can drop the client's API traffic keeps the re-reads failing;
+    // the list it holds then withdraws the pin only until its signature ends.
+    let failing = Arc::new(Mutex::new(false));
+    let fetch: RosterFetch = {
+        let failing = Arc::clone(&failing);
+        Arc::new(move || {
+            let failing = *failing.lock().unwrap();
+            Box::pin(async move {
+                if failing {
+                    return Err(SdkError::NoMultihopExit);
+                }
+                Ok(Roster {
+                    directory: vec![exit(1, "NL"), exit(2, "DE")],
+                    relays: vec![listed(1, false), listed(2, true)],
+                    expires_at: 2_000,
+                })
+            })
+        })
+    };
+    let pinned =
+        Arc::new(PinnedConnector::new(nl(), PinPolicy::Prefer, false, fetch).with_clock(wall));
+    assert_eq!(pinned.next_exit().await.country, "DE");
+    *failing.lock().unwrap() = true;
+    let mut back = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.return_due().await }
+    });
+    assert!(
+        resolved_within(&mut back, Duration::from_secs(5 * 60))
+            .await
+            .is_none()
+    );
+
+    WALL.store(2_000, Ordering::SeqCst);
+
+    assert!(
+        resolved_within(&mut back, Duration::from_secs(5 * 60))
+            .await
+            .is_some(),
+        "the expired withdrawal no longer holds the client off its pin"
+    );
+}

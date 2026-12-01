@@ -4723,3 +4723,95 @@ mod device_registry {
         assert!(!path.exists());
     }
 }
+
+mod pinned_proxy {
+    //! The public surface of a pinned supervised proxy: what a host calls and
+    //! what it reads back.
+
+    use super::*;
+
+    /// The signed exit list's word on `exit`, as the pin's re-read sees it.
+    fn listing(exit: &VerifiedExit, active: bool) -> warren_discovery::Relay {
+        warren_discovery::Relay::new(
+            exit.exit_ed25519_pubkey,
+            warren_discovery::ExitId::from_bytes(exit.exit_id),
+            vec![exit.endpoint],
+            warren_discovery::Location::new("zz", "test"),
+            100,
+            active,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_proxy_whose_list_cannot_be_read_waits_without_claiming_maintenance() {
+        let (id, _m) = WarrenIdentity::generate();
+        let client = std::sync::Arc::new(
+            WarrenClient::builder()
+                .identity(id)
+                .api_base("https://api.example.test")
+                .allow_any_server_key()
+                .build_with_transport(NullTransport)
+                .expect("build"),
+        );
+        let listeners = socks_only_listeners().await;
+
+        let handle = client
+            .start_proxy_supervised_pinned(
+                crate::ExitPin::Location {
+                    country: "nl".to_owned(),
+                    city: None,
+                },
+                crate::PinPolicy::Strict,
+                &listeners,
+                None,
+            )
+            .await
+            .expect("the listeners bind");
+        let mut pin_state = handle.watch_pin_state();
+        pin_state.borrow_and_update();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(handle.pin_state(), crate::PinState::OnPin);
+        assert!(!pin_state.has_changed().unwrap());
+        assert_ne!(handle.state(), ConnectionState::Connected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_proxy_dials_its_servable_pin_and_stops_everything_on_drop() {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
+        let exit = fake_verified_exit(addr, &keys);
+        let roster = crate::pin::Roster {
+            relays: vec![listing(&exit, true)],
+            directory: vec![exit.clone()],
+            expires_at: u64::MAX,
+        };
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let roster = roster.clone();
+            Box::pin(async move { Ok(roster) })
+        });
+        let listeners = socks_only_listeners().await;
+
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(keys.ed25519_pubkey),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fetch,
+            )
+            .await
+            .expect("the listeners bind");
+
+        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
+        assert_eq!(handle.pin_state(), crate::PinState::OnPin);
+        let mut pin_state = handle.watch_pin_state();
+        drop(handle);
+        let ended = tokio::time::timeout(Duration::from_secs(5), pin_state.changed()).await;
+        assert!(
+            matches!(ended, Ok(Err(_))),
+            "dropping the handle stops the supervisor and the return task, which held the \
+             pin state's only sender"
+        );
+    }
+}
