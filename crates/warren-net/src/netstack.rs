@@ -1972,6 +1972,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bound_socket_never_emits_a_datagram_above_the_mtu() {
+        let (connector, _inbound, mut outbound) = channel_engine();
+        let socket = connector.bind_udp(40_006).await.expect("bind");
+        let peer: SocketAddr = "203.0.113.7:5555".parse().unwrap();
+
+        // 1280 bytes of IP packet: 1252 of payload fit, 1253 do not.
+        socket
+            .send_to(Bytes::from(vec![1u8; 1253]), peer)
+            .await
+            .unwrap();
+        socket
+            .send_to(Bytes::from(vec![2u8; 1252]), peer)
+            .await
+            .unwrap();
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(2), outbound.recv())
+            .await
+            .expect("outbound in time")
+            .expect("engine alive");
+
+        assert_eq!(sent.len(), 1280);
+        assert_eq!(
+            udp_of(&sent).2,
+            vec![2u8; 1252],
+            "the oversized one was dropped"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), outbound.recv())
+                .await
+                .is_err(),
+            "and nothing else left"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bound_socket_drops_an_inbound_datagram_with_a_bad_checksum() {
+        let (connector, inbound, _outbound) = channel_engine();
+        let mut socket = connector.bind_udp(40_007).await.expect("bind");
+        let peer: SocketAddr = "203.0.113.7:5555".parse().unwrap();
+        let bound: SocketAddr = "10.66.0.2:40007".parse().unwrap();
+        let mut bad_udp = crate::raw_udp::build_udp_packet(peer, bound, b"bad").unwrap();
+        let last = bad_udp.len() - 1;
+        bad_udp[last] ^= 0xFF;
+        let mut bad_ip = crate::raw_udp::build_udp_packet(peer, bound, b"bad").unwrap();
+        bad_ip[8] ^= 0x01; // the TTL, under the header checksum
+
+        inbound.send(Bytes::from(bad_udp)).await.unwrap();
+        inbound.send(Bytes::from(bad_ip)).await.unwrap();
+        let good = crate::raw_udp::build_udp_packet(peer, bound, b"good").unwrap();
+        inbound.send(Bytes::from(good)).await.unwrap();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from())
+            .await
+            .expect("in time");
+
+        assert_eq!(received, Some((Bytes::from_static(b"good"), peer)));
+    }
+
+    #[tokio::test]
     async fn bind_udp_refuses_a_port_already_bound() {
         let (connector, _inbound, _outbound) = channel_engine();
         let _first = connector.bind_udp(40_001).await.expect("first bind");
