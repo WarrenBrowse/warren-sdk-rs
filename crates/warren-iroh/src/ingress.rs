@@ -147,18 +147,34 @@ impl Ingress {
 
     /// Admits `ip` for [`INTRODUCTION_TTL`] on behalf of `id`, replacing
     /// `id`'s previous introduction. A hello spends `id`'s own budget first,
-    /// then the shared one. Refused when either is spent, or when the table
-    /// is full and `id` holds no slot in it.
+    /// then the shared one, and is refused when either is spent. A full table
+    /// makes room by dropping the introduction renewed longest ago: holders
+    /// that keep renewing cannot shut a first contact out, they can only push
+    /// it out after renewing every other slot, at the shared budget's rate.
     pub(crate) fn introduce(&self, id: EndpointId, ip: Ipv4Addr) -> bool {
-        let now = Instant::now();
+        self.introduce_at(id, ip, Instant::now())
+    }
+
+    fn introduce_at(&self, id: EndpointId, ip: Ipv4Addr, now: Instant) -> bool {
         let mut state = self.write();
         Self::prune_locked(&mut state, now);
-        let own_budget = match state.introduced.get(&id) {
-            Some(slot) => slot.hellos.has(now),
-            None => state.introduced.len() < MAX_INTRODUCED,
-        };
+        let own_budget = state
+            .introduced
+            .get(&id)
+            .is_none_or(|slot| slot.hellos.has(now));
         if !own_budget || !state.hellos.take(now) {
             return false;
+        }
+        if !state.introduced.contains_key(&id) && state.introduced.len() >= MAX_INTRODUCED {
+            let stalest = state
+                .introduced
+                .iter()
+                .min_by_key(|(_, slot)| slot.until)
+                .map(|(id, slot)| (*id, slot.ip));
+            if let Some((stalest, old_ip)) = stalest {
+                state.introduced.remove(&stalest);
+                Self::forget_ip(&mut state, old_ip);
+            }
         }
         let mut hellos = match state.introduced.remove(&id) {
             Some(old) => {
@@ -297,7 +313,33 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_refuses_a_new_id_and_the_hello_budget_is_global() {
+    fn holders_renewing_a_full_table_cannot_shut_a_first_contact_out() {
+        let ingress = Ingress::new(IngressPolicy::KnownPeers);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        for i in 0..MAX_INTRODUCED {
+            let squatter = id(u8::try_from(i).unwrap());
+            assert!(ingress.introduce_at(squatter, Ipv4Addr::new(46, 101, 2, 1), at(i as u64)));
+        }
+        let newcomer = Ipv4Addr::new(46, 101, 3, 1);
+
+        assert!(
+            ingress.introduce_at(id(200), newcomer, at(64)),
+            "a first contact finds a slot in a full table"
+        );
+        for s in 65..95 {
+            let squatter = id(u8::try_from(s % MAX_INTRODUCED as u64).unwrap());
+            let _ = ingress.introduce_at(squatter, Ipv4Addr::new(46, 101, 2, 1), at(s));
+        }
+        let state = ingress.read();
+        assert!(
+            state.introduced.contains_key(&id(200)),
+            "and keeps it while the holders renew"
+        );
+    }
+
+    #[test]
+    fn the_table_and_the_hello_budget_are_bounded() {
         let ingress = Ingress::new(IngressPolicy::KnownPeers);
         let mut accepted = 0;
         for i in 0..200u32 {

@@ -67,7 +67,10 @@ async fn a_peer_flooding_fresh_addresses_gets_none_admitted() {
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let admitted = (0..60).filter(|i| a.ep.admits(*fresh(*i).ip())).count();
-    assert_eq!(admitted, 0, "no unproven address is admitted");
+    assert!(
+        admitted <= 1,
+        "an announcement introduces one address at a time, none proven: {admitted}"
+    );
     assert!(
         a.ep.ingress_len() <= 4,
         "admissions stay bounded: {}",
@@ -349,10 +352,10 @@ async fn strangers_spending_the_shared_hello_budget_cannot_deny_a_connected_peer
         strangers.push((ep, control));
     }
 
-    // B moved to an address on another exit and introduces it.
+    // B moved to an address on another exit; its announcement introduces it.
     let moved = SocketAddrV4::new(Ipv4Addr::new(78, 46, 20, 1), 50_000);
     let b_control = control_over_relay(&b, &a).await;
-    send(&b_control, &Message::Hello(Some(moved))).await;
+    send(&b_control, &Message::Announce(Some(moved))).await;
 
     assert!(
         wait_until(Duration::from_secs(5), || a.ep.admits(*moved.ip())).await,
@@ -390,4 +393,143 @@ async fn an_accepted_peer_cannot_claim_the_port_of_another_client_of_its_exit() 
         Some(neighbour),
         "the path b's traffic was seen on, never the port it named"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_holding_pending_slots_cannot_shut_out_a_connected_peer() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    a.ep.endpoint().online().await;
+    // 64 ids each hold a pending control connection and reopen it at once
+    // when it is closed.
+    let mut strangers = tokio::task::JoinSet::new();
+    let a_addr = a.ep.endpoint().addr();
+    let filled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..64 {
+        let (map, a_addr, filled) = (map.clone(), a_addr.clone(), filled.clone());
+        strangers.spawn(async move {
+            let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .clear_ip_transports()
+                .relay_mode(iroh::RelayMode::Custom(map))
+                .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+                .bind()
+                .await
+                .expect("stranger bind");
+            let relay_only = EndpointAddr::from_parts(
+                a_addr.id,
+                a_addr
+                    .addrs
+                    .iter()
+                    .filter(|t| matches!(t, TransportAddr::Relay(_)))
+                    .cloned(),
+            );
+            let mut first = true;
+            loop {
+                if let Ok(conn) = ep.connect(relay_only.clone(), PATH_ALPN).await {
+                    if first {
+                        filled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        first = false;
+                    }
+                    conn.closed().await;
+                }
+            }
+        });
+    }
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            filled.load(std::sync::atomic::Ordering::Relaxed) == 64
+        })
+        .await
+    );
+
+    let conn = b.ep.connect(a.ep.addr(), ECHO).await.expect("b to a");
+    assert_eq!(echo_once(&conn, b"x").await, b"x");
+
+    assert!(
+        wait_until(Duration::from_secs(10), || b.ep.announcements_received()
+            >= 1)
+        .await,
+        "a holds b's control connection and announces on it"
+    );
+}
+
+/// Holds every `PATH_ALPN` connection it accepts, so only the dialer can end
+/// one.
+#[derive(Debug, Clone)]
+struct Hold(tokio::sync::mpsc::UnboundedSender<Connection>);
+
+impl iroh::protocol::ProtocolHandler for Hold {
+    async fn accept(&self, connection: Connection) -> Result<(), iroh::protocol::AcceptError> {
+        let _ = self.0.send(connection);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_connection_outlives_no_peer_entry() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    // B accepts the control protocol but not the application's ALPN.
+    let (socket, _handle) = net.socket(EXIT_2, true, FULL_BUDGET);
+    let b = crate::WarrenEndpoint::builder(socket)
+        .ingress(crate::IngressPolicy::Open)
+        .test_relay(map.clone())
+        .bind()
+        .await
+        .expect("bind");
+    let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _router = iroh::protocol::Router::builder(b.endpoint().clone())
+        .accept(PATH_ALPN, Hold(held_tx))
+        .spawn();
+    b.endpoint().online().await;
+
+    assert!(
+        a.ep.connect(b.addr(), ECHO).await.is_err(),
+        "b refuses the ALPN"
+    );
+    let mut held = Vec::new();
+    while let Ok(Some(conn)) =
+        tokio::time::timeout(Duration::from_millis(500), held_rx.recv()).await
+    {
+        held.push(conn);
+    }
+    assert!(!held.is_empty(), "the warm-up reached b");
+
+    let closed = wait_until(
+        crate::keeper::UNCONNECTED_GRACE + Duration::from_secs(5),
+        || held.iter().all(|c| c.close_reason().is_some()),
+    )
+    .await;
+    assert!(closed, "the warm-up went with the peer entry");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_id_holding_an_application_connection_hears_nothing() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let stranger = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    let a = peer_with(&net, EXIT_1, FULL_BUDGET, Some(&map), |builder| {
+        builder.introductions(|_| false)
+    })
+    .await;
+    a.ep.endpoint().online().await;
+    stranger.ep.endpoint().online().await;
+
+    let conn = stranger
+        .ep
+        .connect(a.ep.addr(), ECHO)
+        .await
+        .expect("over the relay");
+    assert_eq!(echo_once(&conn, b"x").await, b"x");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    assert_eq!(
+        stranger.ep.announcements_received(),
+        0,
+        "a never announced its Warren address to an id its policy refuses"
+    );
+    assert_eq!(a.ep.tracked_peers(), 0, "and keeps no state for it");
 }

@@ -133,11 +133,15 @@ impl WarrenEndpointBuilder {
     /// Warren IP admitted for a while by one hello over the relay, so it can
     /// reach this endpoint before the application ever talked to it.
     ///
+    /// The same policy decides which accepted application connections the
+    /// keeper keeps: an id it refuses is never announced this endpoint's
+    /// Warren address and holds no state here.
+    ///
     /// The default accepts any authenticated endpoint id. Under it, a party
-    /// that knows this endpoint's id and can reach its relay can have its own
-    /// exit IP admitted, then learn this endpoint's Warren address by dialing
-    /// it. An application that knows its peers in advance should accept only
-    /// their ids.
+    /// that knows this endpoint's id and can reach its relay can have an IP of
+    /// its choice admitted (nothing proves the IP a hello names), then learn
+    /// this endpoint's Warren address by dialing it from there. An application
+    /// that knows its peers in advance should accept only their ids.
     #[must_use]
     pub fn introductions(
         mut self,

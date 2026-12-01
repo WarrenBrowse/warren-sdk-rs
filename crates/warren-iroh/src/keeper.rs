@@ -9,10 +9,14 @@
 //! opens a path to it. The keeper closes that gap over a small control
 //! protocol ([`PATH_ALPN`]):
 //!
-//! - **One control connection per peer**, opened by the side that dialed the
-//!   application, held for as long as an application connection to that peer
-//!   lives. Like the application connection it holds a relay path beside the
-//!   Warren one, so it survives a failover.
+//! - **Control connections**, opened by the side that dialed the application
+//!   and held in the peer's entry, so they go with it: at most one each way
+//!   per peer, a newer one replacing the older at once, each read for as
+//!   long as it is held. Like the application connection a control
+//!   connection holds a relay path beside the Warren one, so it survives a
+//!   failover. An accepted control connection from an id the application
+//!   holds no connection with waits in a small table, and only for an id the
+//!   introduction policy accepts.
 //! - **Announce.** Each side sends its current Warren address (none when it
 //!   has none) on the control connection when it opens and every time the
 //!   address moves, until delivered, for as long as the connection lives. A
@@ -30,8 +34,8 @@
 //!   address alone ([`crate::probe`]), from a per-peer and a global token
 //!   bucket that only time refills. For a peer the application only accepted,
 //!   to which nothing is routed, the proof is its own connection's traffic
-//!   arriving from the announced IP; the peer's hello (below) lets that
-//!   traffic through first.
+//!   seen on a validated path at the announced IP; the announcement itself
+//!   introduces that IP first (below).
 //! - **Regain.** Once re-pointed, a control connection dialed by id goes out
 //!   along the kept Warren selection to the new address, and iroh reopens the
 //!   path on every client-side connection to that peer.
@@ -40,17 +44,20 @@
 //!   is asked to dial back (at most one dial-back in flight per peer, and a
 //!   minimum interval between two), which makes iroh select the relay.
 //! - **Introduce.** Under [`crate::IngressPolicy::KnownPeers`] a peer drops
-//!   Warren datagrams from an IP it does not know, so a first contact sends
-//!   one hello over the relay, and a move one on the control connection. A
-//!   hello only admits its sender's IP for a while, one slot per endpoint id,
-//!   if the application's introduction policy accepts that id or already
-//!   holds a connection with it; it never touches a route. A hello spends
-//!   its sender's own budget, then a shared one.
+//!   Warren datagrams from an IP it does not know. A first contact sends one
+//!   hello over the relay: it admits the IP it names for a while, one slot per
+//!   endpoint id, if the application's introduction policy accepts that id,
+//!   spending the sender's budget then a shared one. Between peers that hold
+//!   an application connection the announcement carries the introduction
+//!   instead, from the sender's own budget and in its own entry, and it is
+//!   sent again every time a control connection is adopted, so an
+//!   introduction never rests on one stream being read. Neither kind touches
+//!   a route.
 //!
-//! State is bounded (256 peers, one address of each kind per peer, 64
-//! introductions), every lookup is a hash lookup, nothing awaits under the
-//! keeper's lock, and a peer's state goes with its last application
-//! connection.
+//! State is bounded (256 peers, one address of each kind and two control
+//! connections per peer, 16 waiting control connections, 64 introductions),
+//! every lookup is a hash lookup, nothing awaits under the keeper's lock, and
+//! a peer's state, its control connections included, goes with its entry.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -92,7 +99,10 @@ const MAX_PEERS: usize = 256;
 /// again by the next pass, an accepted control connection is closed).
 const COMMAND_QUEUE: usize = 256;
 /// How long a peer the application named but never connected to is kept.
+#[cfg(not(test))]
 const UNCONNECTED_GRACE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+pub(crate) const UNCONNECTED_GRACE: Duration = Duration::from_secs(5);
 
 /// How often the keeper works through its peers.
 pub(crate) const TICK: Duration = Duration::from_millis(500);
@@ -106,10 +116,14 @@ pub(crate) const DIAL_BUDGET: Duration = Duration::from_secs(4);
 const HOLD_BUDGET: Duration = Duration::from_secs(10);
 /// How long an accepted control connection waits for an application
 /// connection from the same peer before it is closed.
-const PENDING_HOLD: Duration = Duration::from_secs(10);
+const PENDING_HOLD: Duration = Duration::from_secs(5);
 /// Most accepted control connections waiting for their peer's application
 /// connection (one per endpoint id).
-const MAX_PENDING: usize = 64;
+const MAX_PENDING: usize = 16;
+/// How long one control message may take to arrive once its stream opened.
+const MESSAGE_BUDGET: Duration = Duration::from_secs(2);
+/// Control message streams a peer may hold open at once on one connection.
+const MAX_MESSAGE_STREAMS: u32 = 4;
 /// Probes per peer: a burst, then one a minute. A probe sends QUIC Initials
 /// to an address a peer only claims, so a peer may aim a few at a host of its
 /// choice, never more, whatever it announces.
@@ -141,7 +155,9 @@ pub(crate) type IntroductionPolicy = Arc<dyn Fn(EndpointId) -> bool + Send + Syn
 /// or one, then the address as IPv4 and port in network order).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Message {
-    /// The sender's own Warren address, `None` when it has none.
+    /// The sender's own Warren address, `None` when it has none. Between
+    /// peers that hold an application connection it also introduces that
+    /// address, so a peer that moved is admitted at its new IP.
     Announce(Option<SocketAddrV4>),
     /// A first contact: the sender's own Warren address, so the receiver
     /// admits its IP before the Warren path is tried.
@@ -282,9 +298,10 @@ struct Peer {
     dial_back_at: Option<Instant>,
     /// Our announcement still has to reach this peer.
     announce_pending: bool,
-    /// Our new address still has to be introduced to this peer.
-    hello_pending: bool,
-    hello: Retry,
+    /// The control connections held with this peer: they go with the entry.
+    controls: Slots,
+    /// Our own address as last delivered to this peer in an announcement.
+    delivered_own: Option<Option<SocketAddrV4>>,
 }
 
 /// What a peer may spend, kept beyond its entry (see [`MAX_RETIRED_BUDGETS`]).
@@ -329,8 +346,8 @@ impl Peer {
             dial_back_busy: false,
             dial_back_at: None,
             announce_pending: true,
-            hello_pending: false,
-            hello: Retry::default(),
+            controls: Slots::default(),
+            delivered_own: None,
         }
     }
 
@@ -361,8 +378,9 @@ struct State {
     /// an address bound to one endpoint id is never taken by another.
     claims: HashMap<SocketAddrV4, EndpointId>,
     probes: Bucket,
-    /// The budgets of endpoint ids whose entry went.
-    retired: HashMap<EndpointId, Budgets>,
+    /// The budgets of endpoint ids whose entry went, with when each was
+    /// retired.
+    retired: HashMap<EndpointId, (Budgets, Instant)>,
 }
 
 impl Default for State {
@@ -394,7 +412,10 @@ impl State {
                     .map(|(id, _)| *id)?;
                 self.remove(victim, effects);
             }
-            let budgets = self.retired.remove(&id).unwrap_or_else(Budgets::new);
+            let budgets = self
+                .retired
+                .remove(&id)
+                .map_or_else(Budgets::new, |(b, _)| b);
             self.peers
                 .insert(id, Peer::new(Instant::now(), dialed, budgets));
         }
@@ -452,26 +473,28 @@ impl State {
             effects.route.push((name, name));
             effects.names_remove.push(name);
         }
+        peer.controls.close();
         self.retire(id, peer.budgets);
     }
 
     /// Keeps `id`'s budgets past its entry. A full table first forgets a
-    /// budget nothing was spent from, else the one held longest.
+    /// budget that refilled meanwhile (nothing is lost), else the one held
+    /// longest.
     fn retire(&mut self, id: EndpointId, budgets: Budgets) {
         if self.retired.len() >= MAX_RETIRED_BUDGETS {
             let now = std::time::Instant::now();
             let victim = self
                 .retired
                 .iter()
-                .find(|(_, b)| b.refilled(now))
-                .or_else(|| self.retired.iter().next())
+                .find(|(_, (b, _))| b.refilled(now))
+                .or_else(|| self.retired.iter().min_by_key(|(_, (_, at))| *at))
                 .map(|(id, _)| *id);
             if let Some(victim) = victim {
                 self.retired.remove(&victim);
             }
         }
         if !budgets.refilled(std::time::Instant::now()) {
-            self.retired.insert(id, budgets);
+            self.retired.insert(id, (budgets, Instant::now()));
         }
     }
 }
@@ -639,6 +662,11 @@ impl Keeper {
     /// Registers an application connection, and its end.
     fn register_app(&self, conn: &Connection) {
         let id = conn.remote_id();
+        // An accepted connection counts only for an id the application's
+        // introduction policy accepts: one gate for keeping and for hellos.
+        if conn.side().is_server() && !(self.introductions)(id) {
+            return;
+        }
         let handle = conn.weak_handle();
         let watched = handle.clone();
         let mut effects = Effects::default();
@@ -672,36 +700,15 @@ impl Keeper {
             .is_some_and(|p| !p.live_app().is_empty())
     }
 
-    /// A hello: admits the sender's IP for a while. A peer the application
-    /// holds a connection with (one that moved introduces its new address)
-    /// spends its own budget and holds its introduction in its own entry;
-    /// a stranger the application's policy accepts goes through the
-    /// ingress's shared table and budget. Neither can starve the other.
+    /// A first contact's hello: admits the sender's IP for a while, through
+    /// the ingress's shared table and budget, if the application's policy
+    /// accepts the sender. A peer the application already holds a connection
+    /// with introduces itself in its announcements instead.
     fn on_hello(&self, from: EndpointId, addr: Option<SocketAddrV4>) {
-        let Some(addr) = addr.filter(|a| is_forwarded_addr(*a)) else {
-            return;
-        };
-        if self.has_app(from) {
-            let mut effects = Effects::default();
-            {
-                let mut state = self.state();
-                let Some(peer) = state.peers.get_mut(&from) else {
-                    return;
-                };
-                let now = Instant::now();
-                if !peer.budgets.hellos.take(now.into_std()) {
-                    return;
-                }
-                effects.admit.push(*addr.ip());
-                if let Some((old, _)) = peer
-                    .introduced
-                    .replace((*addr.ip(), now + crate::ingress::INTRODUCTION_TTL))
-                {
-                    effects.withdraw.push(old);
-                }
-            }
-            self.apply(effects);
-        } else if (self.introductions)(from) {
+        if let Some(addr) = addr.filter(|a| is_forwarded_addr(*a))
+            && !self.has_app(from)
+            && (self.introductions)(from)
+        {
             self.ingress.introduce(from, *addr.ip());
         }
     }
@@ -719,10 +726,27 @@ impl Keeper {
             if peer.live_app().is_empty() || addr.is_some_and(|a| !is_forwarded_addr(a)) || taken {
                 return;
             }
-            peer.last_useful = Instant::now();
+            let now = Instant::now();
+            peer.last_useful = now;
             peer.announced = addr;
             peer.probe.reset();
             peer.regain.reset();
+            // The announcement introduces the address it names: a peer that
+            // moved is admitted at its new IP, from its own budget and in its
+            // own entry, until its traffic there proves it.
+            if let Some(addr) = addr
+                && peer.proven.map(|p| *p.ip()) != Some(*addr.ip())
+                && peer.introduced.map(|(ip, _)| ip) != Some(*addr.ip())
+                && peer.budgets.hellos.take(now.into_std())
+            {
+                effects.admit.push(*addr.ip());
+                if let Some((old, _)) = peer
+                    .introduced
+                    .replace((*addr.ip(), now + crate::ingress::INTRODUCTION_TTL))
+                {
+                    effects.withdraw.push(old);
+                }
+            }
             if addr.is_none()
                 && let Some(name) = peer.name
             {
@@ -874,8 +898,9 @@ impl ProtocolHandler for PathProtocol {
     }
 }
 
-/// Sends one message on a fresh stream of `conn`, waiting until the peer read
-/// it.
+/// Sends one message on a fresh stream of `conn`, waiting until the peer
+/// acknowledged all of it (acknowledged, not read: a reader stopped meanwhile
+/// loses it, which is why every announcement is sent again on each adopt).
 async fn send_message(conn: &Connection, message: &Message) -> bool {
     let send = async {
         let mut stream = conn.open_uni().await.ok()?;
@@ -888,17 +913,37 @@ async fn send_message(conn: &Connection, message: &Message) -> bool {
 }
 
 /// Reads every message the peer sends on `conn` until it closes. One hello
-/// per connection counts, except from a peer the application holds a
-/// connection with: it introduces each new address it moves to.
+/// per connection counts. A message is one short unidirectional stream that
+/// must arrive within [`MESSAGE_BUDGET`]; at most [`MAX_MESSAGE_STREAMS`]
+/// may be open at once, and a bidirectional stream is refused.
 async fn read_messages(conn: Connection, keeper: Keeper) {
+    conn.set_max_concurrent_bi_streams(0u32.into());
+    conn.set_max_concurrent_uni_streams(MAX_MESSAGE_STREAMS.into());
     let from = conn.remote_id();
     let mut hello_seen = false;
-    while let Ok(mut stream) = conn.accept_uni().await {
-        let Ok(bytes) = stream.read_to_end(MAX_MESSAGE_LEN).await else {
+    loop {
+        let mut stream = tokio::select! {
+            uni = conn.accept_uni() => match uni {
+                Ok(stream) => stream,
+                Err(_) => return,
+            },
+            bi = conn.accept_bi() => match bi {
+                Ok((mut send, mut recv)) => {
+                    let _ = send.reset(0u32.into());
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                }
+                Err(_) => return,
+            },
+        };
+        let Ok(Ok(bytes)) =
+            tokio::time::timeout(MESSAGE_BUDGET, stream.read_to_end(MAX_MESSAGE_LEN)).await
+        else {
+            let _ = stream.stop(0u32.into());
             continue;
         };
         match decode(&bytes) {
-            Some(Message::Hello(addr)) if !hello_seen || keeper.has_app(from) => {
+            Some(Message::Hello(addr)) if !hello_seen => {
                 hello_seen = true;
                 keeper.on_hello(from, addr);
             }
@@ -926,9 +971,8 @@ enum Done {
     Probe(EndpointId, SocketAddrV4, bool),
     Regain(EndpointId),
     Control(EndpointId, Option<Connection>),
-    Announce(EndpointId, bool),
+    Announce(EndpointId, Option<SocketAddrV4>, bool),
     Poke(EndpointId, bool),
-    Hello(EndpointId, bool),
     DialBack(EndpointId),
 }
 
@@ -986,7 +1030,6 @@ impl Slots {
 
 impl KeeperTask {
     pub(crate) async fn run(mut self) {
-        let mut controls: HashMap<EndpointId, Slots> = HashMap::new();
         // Accepted control connections waiting for their peer's application
         // connection: one per endpoint id, a newer one replacing the older.
         let mut pending: HashMap<EndpointId, (Held, Instant)> = HashMap::new();
@@ -1002,31 +1045,34 @@ impl KeeperTask {
                     None => return,
                     Some(Command::Accepted(conn)) => {
                         let id = conn.remote_id();
-                        if !pending.contains_key(&id) && pending.len() >= MAX_PENDING {
-                            conn.close(0u32.into(), b"");
-                            continue;
-                        }
-                        let reader = readers.spawn(read_messages(conn.clone(), self.keeper.clone()));
-                        let held = Held { conn, reader };
+                        // A peer the application holds a connection with is
+                        // adopted whatever waits in pending; pending only
+                        // holds ids the introduction policy accepts.
                         if self.keeper.has_app(id) {
-                            self.adopt(&mut controls, id, held, false);
-                        } else if let Some((old, _)) =
-                            pending.insert(id, (held, Instant::now() + PENDING_HOLD))
+                            let reader = readers.spawn(read_messages(conn.clone(), self.keeper.clone()));
+                            self.adopt(id, Held { conn, reader }, false);
+                        } else if !(self.keeper.introductions)(id)
+                            || (!pending.contains_key(&id) && pending.len() >= MAX_PENDING)
                         {
-                            old.close();
+                            conn.close(0u32.into(), b"");
+                        } else {
+                            let reader = readers.spawn(read_messages(conn.clone(), self.keeper.clone()));
+                            if let Some((old, _)) = pending.insert(
+                                id,
+                                (Held { conn, reader }, Instant::now() + PENDING_HOLD),
+                            ) {
+                                old.close();
+                            }
                         }
                     }
                     Some(Command::Opened(conn)) => {
                         let id = conn.remote_id();
                         let reader = readers.spawn(read_messages(conn.clone(), self.keeper.clone()));
-                        self.adopt(&mut controls, id, Held { conn, reader }, true);
+                        self.adopt(id, Held { conn, reader }, true);
                     }
                     Some(Command::Closed(id)) => {
                         if !self.keeper.has_app(id) {
                             self.keeper.forget_if_idle(id, true);
-                            if let Some(slots) = controls.remove(&id) {
-                                slots.close();
-                            }
                         }
                     }
                     Some(Command::DialBack(id)) => {
@@ -1055,7 +1101,7 @@ impl KeeperTask {
                 },
                 Some(done) = jobs.join_next(), if !jobs.is_empty() => {
                     if let Ok(done) = done {
-                        self.on_done(&mut controls, &mut readers, done);
+                        self.on_done(&mut readers, done);
                     }
                 }
                 Some(_) = readers.join_next(), if !readers.is_empty() => {}
@@ -1065,57 +1111,49 @@ impl KeeperTask {
                     if let Some(own) = *self.own.borrow()
                         && last_announced != Some(own)
                     {
-                        // A first address is introduced by `connect`.
-                        let moved = last_announced.is_some();
                         last_announced = Some(own);
                         let mut state = self.keeper.state();
                         for peer in state.peers.values_mut() {
                             peer.announce_pending = true;
-                            peer.hello_pending = moved;
-                            peer.hello.reset();
                             peer.regain.reset();
                         }
                     }
                     self.keeper.ingress.prune();
-                    self.promote_pending(&mut controls, &mut pending);
-                    self.work(&controls, &mut jobs);
+                    self.promote_pending(&mut pending);
+                    self.work(&mut jobs);
                 }
             }
         }
     }
 
     /// Holds `held` as the control connection `ours` (dialed here) or the
-    /// peer's, closing the one it replaces.
-    fn adopt(
-        &self,
-        controls: &mut HashMap<EndpointId, Slots>,
-        id: EndpointId,
-        held: Held,
-        ours: bool,
-    ) {
-        let slots = controls.entry(id).or_default();
+    /// peer's, in the peer's entry, closing the one it replaces; with no
+    /// entry it is closed. The redial backoff is not reset here: only a
+    /// delivered announcement shows a connection works.
+    fn adopt(&self, id: EndpointId, held: Held, ours: bool) {
+        let mut state = self.keeper.state();
+        let Some(peer) = state.peers.get_mut(&id) else {
+            drop(state);
+            held.close();
+            return;
+        };
         Slots::put(
             if ours {
-                &mut slots.ours
+                &mut peer.controls.ours
             } else {
-                &mut slots.theirs
+                &mut peer.controls.theirs
             },
             held,
         );
-        if let Some(peer) = self.keeper.state().peers.get_mut(&id) {
-            peer.announce_pending = true;
-            peer.control.reset();
+        peer.announce_pending = true;
+        if ours {
             peer.control.busy = false;
         }
     }
 
     /// Keeps an accepted control connection once the same peer holds an
     /// application connection; closes it if none comes in time.
-    fn promote_pending(
-        &self,
-        controls: &mut HashMap<EndpointId, Slots>,
-        pending: &mut HashMap<EndpointId, (Held, Instant)>,
-    ) {
+    fn promote_pending(&self, pending: &mut HashMap<EndpointId, (Held, Instant)>) {
         let now = Instant::now();
         let ids: Vec<EndpointId> = pending.keys().copied().collect();
         for id in ids {
@@ -1125,7 +1163,7 @@ impl KeeperTask {
             if !held.live() {
                 held.close();
             } else if self.keeper.has_app(id) {
-                self.adopt(controls, id, held, false);
+                self.adopt(id, held, false);
             } else if deadline > now {
                 pending.insert(id, (held, deadline));
             } else {
@@ -1134,12 +1172,7 @@ impl KeeperTask {
         }
     }
 
-    fn on_done(
-        &self,
-        controls: &mut HashMap<EndpointId, Slots>,
-        readers: &mut JoinSet<()>,
-        done: Done,
-    ) {
+    fn on_done(&self, readers: &mut JoinSet<()>, done: Done) {
         match done {
             Done::Probe(id, addr, reached) => {
                 self.keeper.probe_done(id, addr, reached);
@@ -1163,12 +1196,16 @@ impl KeeperTask {
                     // whichever one it holds, and QUIC acknowledges what no
                     // reader ever sees.
                     let reader = readers.spawn(read_messages(conn.clone(), self.keeper.clone()));
-                    self.adopt(controls, id, Held { conn, reader }, true);
+                    self.adopt(id, Held { conn, reader }, true);
                 }
             }
-            Done::Announce(id, delivered) => {
+            Done::Announce(id, own, delivered) => {
                 if let Some(p) = self.keeper.state().peers.get_mut(&id) {
                     p.announce_pending |= !delivered;
+                    if delivered {
+                        p.delivered_own = Some(own);
+                        p.control.reset();
+                    }
                 }
             }
             Done::Poke(id, delivered) => {
@@ -1180,14 +1217,6 @@ impl KeeperTask {
                     }
                 }
             }
-            Done::Hello(id, delivered) => {
-                if let Some(p) = self.keeper.state().peers.get_mut(&id) {
-                    p.hello.busy = false;
-                    if delivered {
-                        p.hello_pending = false;
-                    }
-                }
-            }
             Done::DialBack(id) => self.keeper.dial_back_done(id),
         }
     }
@@ -1196,7 +1225,7 @@ impl KeeperTask {
     /// bounded ([`MAX_PEERS`]); the lock is held only to plan, never across
     /// an await, and the addresses other peers are seen from are gathered
     /// outside it.
-    fn work(&self, controls: &HashMap<EndpointId, Slots>, jobs: &mut JoinSet<Done>) {
+    fn work(&self, jobs: &mut JoinSet<Done>) {
         let now = Instant::now();
         let can_dial = *self.can_dial.borrow();
         let own = *self.own.borrow();
@@ -1257,20 +1286,14 @@ impl KeeperTask {
                     }
                     continue;
                 }
-                let control = controls.get(id).and_then(Slots::live);
+                let control = peer.controls.live().cloned();
+                let control = control.as_ref();
                 let we_dialed = app.iter().any(|c| c.side().is_client());
                 if control.is_none() && we_dialed && peer.control.due(now) {
                     peer.control.start(now);
                     plan.push((*id, Job::Control));
                 }
                 if let Some(control) = control {
-                    if peer.hello_pending
-                        && let Some(own) = own
-                        && peer.hello.due(now)
-                    {
-                        peer.hello.start(now);
-                        plan.push((*id, Job::Hello(control.clone(), own)));
-                    }
                     if peer.announce_pending {
                         peer.announce_pending = false;
                         plan.push((*id, Job::Announce(control.clone(), own)));
@@ -1322,9 +1345,10 @@ impl KeeperTask {
                     } else if peer.probing.is_none()
                         && can_dial
                         && peer.probe.due(now)
-                        // Our own new address is introduced first, or the
-                        // peer drops the probe and the token is lost.
-                        && !(peer.hello_pending && own.is_some())
+                        // Our own new address reaches the peer first (its
+                        // announcement introduces it), or the peer drops the
+                        // probe and the token is lost.
+                        && (own.is_none() || peer.delivered_own == Some(own))
                         // A claimant of an address bound to another peer
                         // waits: no token is spent, and the address is never
                         // probed while it stays bound elsewhere.
@@ -1382,7 +1406,7 @@ impl KeeperTask {
             Job::Announce(control, own) => {
                 jobs.spawn(async move {
                     let delivered = send_message(&control, &Message::Announce(own)).await;
-                    Done::Announce(id, delivered)
+                    Done::Announce(id, own, delivered)
                 });
             }
             Job::Poke(control) => {
@@ -1408,12 +1432,6 @@ impl KeeperTask {
                     Done::Regain(id)
                 });
             }
-            Job::Hello(control, own) => {
-                jobs.spawn(async move {
-                    let delivered = send_message(&control, &Message::Hello(Some(own))).await;
-                    Done::Hello(id, delivered)
-                });
-            }
         }
     }
 }
@@ -1424,7 +1442,6 @@ enum Job {
     Poke(Connection),
     Probe(SocketAddrV4),
     Regain(Vec<Connection>),
-    Hello(Connection, SocketAddrV4),
 }
 
 /// Dials a control connection to the peer by id. It goes out along the

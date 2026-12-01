@@ -41,17 +41,18 @@
 //!   that only time refills and that outlive the peer's entry; the peer
 //!   table, the introductions and every queue are bounded.
 //!
-//! What a hello admits is not proven. A peer the application holds a
+//! What an introduction admits is not proven. A peer the application holds a
 //! connection with can keep one IPv4 address of its choice admitted at the
-//! ingress, one at a time, each hello admitting it for 120 s, at most three
-//! hellos at once then one every ten seconds; a stranger the introduction
-//! policy accepts can do the same through a shared table of 64. Datagrams
-//! from that address then reach iroh, which answers a handshake with this
-//! endpoint's id. Nothing can prove the address at hello time: a peer
-//! introduces the address it just moved to, while its Warren path is gone and
-//! the hello travels over the relay. What the keeper admits as a peer's
-//! proven address, by contrast, is always the address a validated path of
-//! that peer was seen on, or the one a handshake with its id completed over.
+//! ingress through its announcements, one at a time, each for 120 s, at most
+//! three then one every ten seconds; a stranger the introduction policy
+//! accepts can do the same with hellos through a shared table of 64, where a
+//! full table drops the introduction renewed longest ago. Datagrams from that
+//! address then reach iroh, which answers a handshake with this endpoint's
+//! id. Nothing can prove the address at that time: a peer introduces the
+//! address it just moved to, while its Warren path is gone and the message
+//! travels over the relay. What the keeper admits as a peer's proven address,
+//! by contrast, is always the address a validated path of that peer was seen
+//! on, or the one a handshake with its id completed over.
 //!
 //! The exit roster is not consulted: a forwarded address may sit on an exit
 //! IP the signed roster does not list (exits answer NAT-PMP with a separate
@@ -87,12 +88,15 @@
 //!
 //! # Status
 //!
-//! Experimental. The keeper's bounds against a hostile peer that the
-//! application has admitted are not complete: such a peer can keep more than
-//! one control connection open, each with its reader, and can claim the
-//! forwarded port of another subscriber of its own exit as its address. Until
-//! both are closed, treat every admitted peer as able to cost this endpoint
-//! memory, and leave the crate out of a release.
+//! Experimental: leave the crate out of a release until its next audit
+//! passes. What the audits found so far is closed: a peer holds at most two
+//! control connections and they go with its entry, an accepted peer's
+//! address is the path its traffic was seen on, an id the introduction policy
+//! refuses gets no state and no announcement, and strangers and connected
+//! peers introduce themselves from separate budgets and tables. The
+//! residuals that remain by design are stated above: an introduction admits
+//! an IP nobody proved, and a connection buffers up to the flow-control
+//! windows ([`RECEIVE_WINDOW`], [`SEND_WINDOW`]).
 
 mod addr;
 mod bucket;
