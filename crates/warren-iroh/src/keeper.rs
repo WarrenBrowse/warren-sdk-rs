@@ -290,7 +290,8 @@ struct Peer {
     /// Since when a client-side application connection has had no Warren
     /// path.
     lost_since: Option<Instant>,
-    /// The name is withdrawn and the peer must be poked until it dials back.
+    /// The name is withdrawn, and the peer is poked to dial back, until an
+    /// address proves it again.
     release: bool,
     probe: Retry,
     regain: Retry,
@@ -928,10 +929,12 @@ async fn send_message(conn: &Connection, message: &Message) -> bool {
 /// Reads every message the peer sends on `conn` until it closes. One hello
 /// per connection counts. A message is one short unidirectional stream that
 /// must arrive within [`MESSAGE_BUDGET`], read one at a time; a
-/// bidirectional stream is reset and a QUIC datagram dropped. The peer may
-/// open the 100 streams of each kind the handshake granted, all held within
-/// the connection's receive window; after those, [`MAX_MESSAGE_STREAMS`]
-/// unidirectional ones at a time and no bidirectional one.
+/// bidirectional stream is reset and a QUIC datagram dropped (between
+/// messages: one that arrives during a read waits in the receive buffer).
+/// The peer may open 100 of each stream type, as the handshake granted, all
+/// held within the connection's receive window; after those,
+/// [`MAX_MESSAGE_STREAMS`] unidirectional ones at a time and no
+/// bidirectional one.
 async fn read_messages(conn: Connection, keeper: Keeper) {
     conn.set_max_concurrent_bi_streams(0u32.into());
     conn.set_max_concurrent_uni_streams(MAX_MESSAGE_STREAMS.into());
@@ -1224,13 +1227,14 @@ impl KeeperTask {
                     }
                 }
             }
-            Done::Poke(id, delivered) => {
+            // A delivered poke ends nothing: the peer's dial-back, which makes
+            // iroh select again, completes its handshake later, and a name
+            // routed again before that would hold the lost path through the
+            // very selection meant to drop it. A withdrawn name comes back
+            // only through `prove`, once an address reaches the peer.
+            Done::Poke(id, _delivered) => {
                 if let Some(p) = self.keeper.state().peers.get_mut(&id) {
                     p.poke.busy = false;
-                    if delivered {
-                        p.release = false;
-                        p.lost_since = None;
-                    }
                 }
             }
             Done::DialBack(id) => self.keeper.dial_back_done(id),

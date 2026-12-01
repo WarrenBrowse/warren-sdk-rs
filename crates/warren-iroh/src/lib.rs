@@ -88,27 +88,47 @@
 //!
 //! # Status
 //!
-//! Beta, after a fifth audit passed. What the audits found is closed: a
-//! peer holds at most two control connections and they go with its entry,
-//! an accepted peer's address is the path its
-//! traffic was seen on, an id the introduction policy refuses gets no state
-//! and no announcement, strangers and connected peers introduce themselves
-//! from separate budgets and tables, control connections drop QUIC
-//! datagrams, and the endpoint refuses QUIC datagrams unless the application
-//! asks for them ([`WarrenEndpointBuilder::datagram_receive_buffer`]).
+//! Beta, after a sixth audit passed. What the audits found is closed: a peer
+//! holds at most two control connections and they go with its entry, an
+//! accepted peer's address is the path its traffic was seen on, an id the
+//! introduction policy refuses gets no state and no announcement, strangers
+//! and connected peers introduce themselves from separate budgets and
+//! tables, control connections drop QUIC datagrams, the endpoint refuses
+//! QUIC datagrams unless the application asks for them
+//! ([`WarrenEndpointBuilder::datagram_receive_buffer`]), and a peer let go
+//! onto the relay stays let go until an address proves it again.
+//!
+//! Every abuse and failover test runs in process, over simulated exits and an
+//! in-process relay; none has run against real exits.
 //!
 //! The residuals, by design:
 //!
 //! - an introduction admits an IP nobody proved (above);
-//! - with the default introduction policy, which accepts any id, a party that
-//!   knows the endpoint id can hold one of the 16 slots where a first contact
-//!   waits for its application connection, so 16 such ids redialing can keep
-//!   every other first contact on the relay; nothing leaks, and a policy that
-//!   accepts only the application's peers closes it;
+//! - under the default introduction policy, which accepts any id, anyone who
+//!   knows the endpoint id reaches these shared bounds, and a policy that
+//!   accepts only the application's peers closes every one of them (nothing
+//!   leaks through any):
+//!   - the 16 slots where an accepted control connection waits up to 5 s for
+//!     its peer's application connection: 16 ids redialing keep every other
+//!     first contact on the relay, and hold up to 16 connection windows
+//!     (16 x 18.75 MB) for 5 s at a time, renewable;
+//!   - the introduction table of 64 IPs, a full table dropping the
+//!     introduction renewed longest ago;
+//!   - the hello budget shared by all strangers, 16 at once then 1 per
+//!     second;
+//!   - the peer table of 256 entries: an application connection it accepts
+//!     takes one, and a full table refuses every inbound newcomer (a peer the
+//!     application dials still gets in, evicting the least useful inbound
+//!     one);
+//! - peers the application dials are never checked against the introduction
+//!   policy: dialing a peer is the application's own decision;
 //! - a connection buffers up to the flow-control windows
 //!   ([`RECEIVE_WINDOW`], [`SEND_WINDOW`]), control connections included: the
-//!   handshake grants 100 streams each way before the keeper knows the ALPN
-//!   and lowers what follows;
+//!   handshake grants 100 of each stream type the peer opens before the
+//!   keeper knows the ALPN and lowers what follows;
+//! - with QUIC datagrams turned on, a control connection reads none while it
+//!   reads a message (up to 2 s): they wait in the receive buffer the
+//!   application chose;
 //! - the introduction policy is asked when a connection is accepted and when
 //!   a hello arrives, not again later
 //!   ([`WarrenEndpointBuilder::introductions`] says how to revoke an id).

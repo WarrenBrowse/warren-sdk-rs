@@ -803,6 +803,67 @@ async fn delayed_peer(net: &SimNet, exit: Ipv4Addr, map: &RelayMap, delay: Durat
     }
 }
 
+/// A peer whose relay leg is `relay_delay` away each way, the Warren path
+/// undelayed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn peer_with_slow_relay(
+    net: &SimNet,
+    exit: Ipv4Addr,
+    map: &RelayMap,
+    relay_delay: Duration,
+) -> Peer {
+    let (socket, handle) = net.socket(exit, true, FULL_BUDGET);
+    let ep = WarrenEndpoint::builder(socket)
+        .alpns(vec![ECHO.to_vec()])
+        .test_relay_through_proxy(map.clone(), delaying_proxy(relay_delay).await)
+        .bind()
+        .await
+        .expect("bind");
+    let router = Router::builder(ep.endpoint().clone())
+        .accept(ECHO, Echo)
+        .accept(PATH_ALPN, ep.path_protocol())
+        .spawn();
+    ep.endpoint().online().await;
+    Peer {
+        ep,
+        handle,
+        _router: router,
+    }
+}
+
+/// The release survives a relay slower than the keeper's tick: the peer's
+/// dial-back, which makes iroh select the relay, finishes its handshake
+/// several ticks after the poke that asked for it was acknowledged, and the
+/// lost Warren selection must not be held again meanwhile.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_holds_over_a_relay_slower_than_a_tick() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    // 2 x (300 + 300) ms per relay round trip, more than two ticks.
+    let a = peer_with_slow_relay(&net, EXIT_1, &map, Duration::from_millis(300)).await;
+    let b = peer_with_slow_relay(&net, EXIT_2, &map, Duration::from_millis(300)).await;
+    assert!(crate::keeper::TICK < Duration::from_millis(1200));
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    // B's tunnel narrows below QUIC and A lets go of the Warren path (here at
+    // the lost-path limit), then pokes B over a control connection.
+    b.handle.set_budget(1072);
+
+    let released = wait_until(Duration::from_secs(45), || {
+        conn.paths().iter().any(|p| p.is_selected() && p.is_relay())
+    })
+    .await;
+    assert!(
+        released,
+        "the relay is selected again: {:?}",
+        selected(&conn)
+    );
+}
+
 /// Four round trips between the peers: the relay handshake of the hello,
 /// the hello acknowledged, the Warren warm-up, the application handshake.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
