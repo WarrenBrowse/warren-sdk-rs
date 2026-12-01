@@ -1,0 +1,348 @@
+//! Where a pinned datapath may leave the network, and what it does while the
+//! signed exit list withdraws its pinned exit or location.
+//!
+//! A rollout drains an exit by flipping it inactive in the signed exit list;
+//! the exit stays listed and refuses every new session until the drain ends.
+//! A datapath pinned to that exit, or to a country whose only exit it is, then
+//! has two choices, and the host picks one with [`PinPolicy`]:
+//!
+//! - [`PinPolicy::Strict`] keeps the pin: no service while it is withdrawn.
+//!   The datapath re-reads the signed list on the pacing below and dials the
+//!   moment the pin is servable again, instead of redialling a node that
+//!   refuses. A host pins this way for a stable egress address.
+//! - [`PinPolicy::Prefer`] leaves for any servable exit while the pin is
+//!   withdrawn and comes back once it has stayed servable for the hold.
+//!
+//! Either way [`PinState`] says what is happening, for a host to show.
+//!
+//! The pacing and the return rule are the ones the Warren desktop daemon runs
+//! (warren-app `mullvad-daemon/src/warren_pin_return.rs`), carried over with
+//! the same tests:
+//!
+//! - While off the pin, the list is re-read 30 s after leaving, then every
+//!   60 s and 120 s at most, each period jittered by +/-20 % so the clients a
+//!   rollout moved together do not poll in step. After an hour off the pin,
+//!   every 30 min.
+//! - A [`PinPolicy::Prefer`] datapath returns once the list has shown the pin
+//!   servable continuously for the hold, confirmed by a fresh read at its end.
+//!   The hold is 60 s and doubles, up to 16 min, each time the pin is lost again
+//!   within 30 min of a return: a rollout can drain a node, reboot it, then
+//!   restart it once more, and each cycle would otherwise cost two moves.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tokio::time::Instant;
+use warren_discovery::{Relay, VerifiedExit};
+
+use crate::SdkError;
+
+/// What a pinned datapath does while the signed exit list withdraws every
+/// exit of its pin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PinPolicy {
+    /// Only the pinned exit or location, ever: no service while it is
+    /// withdrawn, a dial as soon as it is servable again. The default, so a
+    /// host that pins for a stable egress address never sees it change.
+    #[default]
+    Strict,
+    /// The pinned exit or location while it is servable, any servable exit
+    /// while it is withdrawn, and back to the pin once it has stayed servable
+    /// through the hold.
+    Prefer,
+}
+
+/// The exit or location a datapath is pinned to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExitPin {
+    /// One exit, by its directory id.
+    ExitId([u8; 16]),
+    /// One exit, by its Ed25519 identity.
+    ExitKey([u8; 32]),
+    /// Any exit of a country (ISO 3166-1 alpha-2, any case), optionally of
+    /// one city.
+    Location {
+        /// The country code.
+        country: String,
+        /// The city, when the pin narrows to one.
+        city: Option<String>,
+    },
+}
+
+impl ExitPin {
+    /// Whether `exit` is one this pin allows.
+    #[must_use]
+    pub fn matches(&self, exit: &VerifiedExit) -> bool {
+        match self {
+            ExitPin::ExitId(id) => exit.exit_id == *id,
+            ExitPin::ExitKey(key) => exit.exit_ed25519_pubkey == *key,
+            ExitPin::Location { country, city } => {
+                exit.country.eq_ignore_ascii_case(country)
+                    && city
+                        .as_deref()
+                        .is_none_or(|c| exit.city.eq_ignore_ascii_case(c))
+            }
+        }
+    }
+}
+
+/// Where a pinned datapath stands. Carries nothing about the exits
+/// themselves, so a host may show or log it as is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PinState {
+    /// Dialling, or connected, within the pin.
+    OnPin,
+    /// The pinned location is under maintenance: the signed exit list
+    /// withdraws every exit of it and, under [`PinPolicy::Strict`] (or with
+    /// nothing servable anywhere), the datapath waits for it.
+    PinnedLocationUnavailable,
+    /// The pinned location is under maintenance and, under
+    /// [`PinPolicy::Prefer`], the datapath runs through another exit until it
+    /// is back.
+    OutsidePin,
+}
+
+/// The exits a dial may go to under the signed exit list `relays`: those of
+/// `directory` it lists active with a positive weight (an exit it does not
+/// vouch for is never dialled), within `pin` when given, highest weight first.
+#[must_use]
+pub(crate) fn servable(
+    directory: &[VerifiedExit],
+    relays: &[Relay],
+    pin: Option<&ExitPin>,
+) -> Vec<VerifiedExit> {
+    let mut exits: Vec<VerifiedExit> = directory
+        .iter()
+        .filter(|e| {
+            relays.iter().any(|r| {
+                r.endpoint_id() == e.exit_ed25519_pubkey && r.is_active() && r.weight() > 0
+            })
+        })
+        .filter(|e| pin.is_none_or(|p| p.matches(e)))
+        .cloned()
+        .collect();
+    exits.sort_by(|a, b| b.weight.cmp(&a.weight));
+    exits
+}
+
+/// One read of what the network serves: the verified directory and the
+/// signed exit list.
+#[derive(Debug, Clone)]
+pub(crate) struct Roster {
+    pub directory: Vec<VerifiedExit>,
+    pub relays: Vec<Relay>,
+}
+
+/// Fetches and verifies a fresh [`Roster`].
+pub(crate) type RosterFetch = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Result<Roster, SdkError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub(crate) mod pacing;
+
+use pacing::{Pace, PinReturn};
+
+/// Picks the exit each (re)connect of a pinned datapath dials, from a signed
+/// exit list it re-reads on the pacing of [`pacing`].
+pub(crate) struct PinnedConnector {
+    pin: ExitPin,
+    policy: PinPolicy,
+    fetch: RosterFetch,
+    /// Exits that cannot resolve names are left out when the host has no
+    /// resolver of its own.
+    needs_exit_dns: bool,
+    /// Raised by a drain (an advisory, or a refused dial): the next pick
+    /// re-reads the list first.
+    roster_due: AtomicBool,
+    inner: tokio::sync::Mutex<Inner>,
+    state_tx: tokio::sync::watch::Sender<PinState>,
+}
+
+struct Inner {
+    roster: Option<Roster>,
+    pacing: PinReturn<()>,
+    poll_at: Option<Instant>,
+}
+
+impl PinnedConnector {
+    pub(crate) fn new(
+        pin: ExitPin,
+        policy: PinPolicy,
+        needs_exit_dns: bool,
+        fetch: RosterFetch,
+    ) -> Self {
+        Self {
+            pin,
+            policy,
+            fetch,
+            needs_exit_dns,
+            roster_due: AtomicBool::new(true),
+            inner: tokio::sync::Mutex::new(Inner {
+                roster: None,
+                pacing: PinReturn::default(),
+                poll_at: None,
+            }),
+            state_tx: tokio::sync::watch::channel(PinState::OnPin).0,
+        }
+    }
+
+    /// Where the datapath stands, for the host.
+    pub(crate) fn watch_state(&self) -> tokio::sync::watch::Receiver<PinState> {
+        self.state_tx.subscribe()
+    }
+
+    /// A drain advisory or a drain refusal: re-read the list before the next
+    /// dial, which then decides on its word.
+    pub(crate) fn roster_due(&self) {
+        self.roster_due.store(true, Ordering::SeqCst);
+    }
+
+    fn candidates(&self, roster: &Roster, pin: Option<&ExitPin>) -> Vec<VerifiedExit> {
+        let exits = servable(&roster.directory, &roster.relays, pin);
+        crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns)
+    }
+
+    async fn refresh(&self, inner: &mut Inner) {
+        self.roster_due.store(false, Ordering::SeqCst);
+        match tokio::time::timeout(ROSTER_FETCH_WAIT, (self.fetch)()).await {
+            Ok(Ok(roster)) => inner.roster = Some(roster),
+            Ok(Err(e)) => tracing::warn!(
+                error = %e,
+                "pinned datapath: the signed exit list re-read failed; deciding on the one held"
+            ),
+            Err(_) => tracing::warn!(
+                "pinned datapath: the signed exit list re-read timed out; deciding on the one held"
+            ),
+        }
+    }
+
+    /// The exit the next dial goes to. While the pin is withdrawn, a strict
+    /// datapath waits here, re-reading the list on the pacing, and so does a
+    /// preferring one with nothing servable anywhere.
+    pub(crate) async fn next_exit(&self) -> VerifiedExit {
+        loop {
+            let mut inner = self.inner.lock().await;
+            if inner.roster.is_none() || self.roster_due.load(Ordering::SeqCst) {
+                self.refresh(&mut inner).await;
+            }
+            let now = Instant::now();
+            let (pinned, outside) = match inner.roster.as_ref() {
+                Some(roster) => (
+                    self.candidates(roster, Some(&self.pin)),
+                    self.candidates(roster, None)
+                        .into_iter()
+                        .filter(|e| !self.pin.matches(e))
+                        .collect::<Vec<_>>(),
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
+            if let Some(on_pin) = pinned.first() {
+                let pace = inner.pacing.decide(&(), true, now);
+                let held = matches!(pace, Pace::Hold(_) | Pace::Stay);
+                if held && self.policy == PinPolicy::Prefer && !outside.is_empty() {
+                    return outside[0].clone();
+                }
+                if inner.pacing.is_off_pin() {
+                    inner.pacing.returned(now);
+                    tracing::info!("pinned datapath: back on the pinned location");
+                }
+                inner.poll_at = None;
+                self.state_tx.send_replace(PinState::OnPin);
+                return on_pin.clone();
+            }
+            inner.pacing.left_pin((), now);
+            inner.pacing.decide(&(), false, now);
+            if self.policy == PinPolicy::Prefer
+                && let Some(elsewhere) = outside.first()
+            {
+                if self.state_tx.send_replace(PinState::OutsidePin) != PinState::OutsidePin {
+                    tracing::warn!(
+                        "pinned datapath: the signed exit list withdraws the pinned location; \
+                         running through another exit until it is back"
+                    );
+                }
+                return elsewhere.clone();
+            }
+            if self
+                .state_tx
+                .send_replace(PinState::PinnedLocationUnavailable)
+                != PinState::PinnedLocationUnavailable
+            {
+                tracing::warn!(
+                    "pinned datapath: the signed exit list withdraws the pinned location; \
+                     waiting for it to be served again"
+                );
+            }
+            let armed = inner.poll_at;
+            let at = inner
+                .pacing
+                .poll_deadline(armed, now, rand::random::<f64>())
+                .unwrap_or(now + pacing::ROSTER_POLL_MIN);
+            inner.poll_at = Some(at);
+            drop(inner);
+            tokio::time::sleep_until(at).await;
+            self.inner.lock().await.poll_at = None;
+            self.roster_due();
+        }
+    }
+
+    /// Resolves once a preferring datapath running outside its pin may go
+    /// back: the list, re-read on the pacing, has shown the pin servable
+    /// through the hold. The caller then rebuilds the tunnel, and
+    /// [`Self::next_exit`] dials the pin. Never resolves under
+    /// [`PinPolicy::Strict`].
+    pub(crate) async fn return_due(&self) {
+        if self.policy != PinPolicy::Prefer {
+            return std::future::pending().await;
+        }
+        let mut state = self.state_tx.subscribe();
+        loop {
+            while *state.borrow_and_update() != PinState::OutsidePin {
+                if state.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+            let at = {
+                let mut inner = self.inner.lock().await;
+                let now = Instant::now();
+                let armed = inner.poll_at;
+                let at = inner
+                    .pacing
+                    .poll_deadline(armed, now, rand::random::<f64>())
+                    .unwrap_or(now + pacing::ROSTER_POLL_MIN);
+                inner.poll_at = Some(at);
+                at
+            };
+            tokio::time::sleep_until(at).await;
+            let mut inner = self.inner.lock().await;
+            inner.poll_at = None;
+            self.refresh(&mut inner).await;
+            let servable = inner
+                .roster
+                .as_ref()
+                .is_some_and(|r| !self.candidates(r, Some(&self.pin)).is_empty());
+            let now = Instant::now();
+            match inner.pacing.decide(&(), servable, now) {
+                Pace::Return => return,
+                Pace::Hold(left) => tracing::info!(
+                    "pinned datapath: the pinned location can be served again; returning to it \
+                     in {}s if the signed exit list still says so",
+                    left.as_secs()
+                ),
+                Pace::Stay | Pace::Free => {}
+            }
+        }
+    }
+}
+
+/// How long a pick waits for a list re-read before deciding without it.
+pub(crate) const ROSTER_FETCH_WAIT: Duration = Duration::from_secs(20);
+
+#[cfg(test)]
+mod tests;

@@ -135,6 +135,64 @@ pub enum FfiBanReason {
     Other,
 }
 
+/// What a pinned proxy does while the signed exit list withdraws every exit
+/// of its pin. Mirrors [`warren_sdk::PinPolicy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPinPolicy {
+    /// Only the pinned exit or country: no service while it is withdrawn, a
+    /// dial as soon as it is served again. Keeps the egress address stable.
+    #[default]
+    Strict,
+    /// Any servable exit while the pin is withdrawn, back to the pin once it
+    /// has stayed servable through the hold.
+    Prefer,
+}
+
+/// Where a pinned proxy stands. Mirrors [`warren_sdk::PinState`]; carries
+/// nothing identifying, so a host may show it as is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPinState {
+    /// Dialling, or connected, within the pin.
+    OnPin,
+    /// The pinned location is under maintenance and the proxy waits for it.
+    PinnedLocationUnavailable,
+    /// The pinned location is under maintenance and the proxy runs through
+    /// another exit until it is back.
+    OutsidePin,
+}
+
+fn map_pin_policy(policy: FfiPinPolicy) -> warren_sdk::PinPolicy {
+    match policy {
+        FfiPinPolicy::Strict => warren_sdk::PinPolicy::Strict,
+        FfiPinPolicy::Prefer => warren_sdk::PinPolicy::Prefer,
+    }
+}
+
+fn map_pin_state(state: warren_sdk::PinState) -> FfiPinState {
+    match state {
+        warren_sdk::PinState::PinnedLocationUnavailable => FfiPinState::PinnedLocationUnavailable,
+        warren_sdk::PinState::OutsidePin => FfiPinState::OutsidePin,
+        _ => FfiPinState::OnPin,
+    }
+}
+
+/// The pin a host names: one exit by its directory id, else a country.
+fn ffi_pin(
+    exit_id_hex: Option<String>,
+    country: Option<String>,
+) -> Result<warren_sdk::ExitPin, FfiError> {
+    match (exit_id_hex, country) {
+        (Some(hex), None) => Ok(warren_sdk::ExitPin::ExitId(hex16(&hex)?)),
+        (None, Some(country)) if country.len() == 2 => Ok(warren_sdk::ExitPin::Location {
+            country,
+            city: None,
+        }),
+        _ => Err(FfiError::Client {
+            message: "pin exactly one exit id or one two-letter country".to_owned(),
+        }),
+    }
+}
+
 /// Connection lifecycle state reported to a [`ConnectionObserver`]. Mirrors
 /// [`warren_sdk::transport::ConnectionState`] across the FFI boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -705,7 +763,7 @@ fn build_proxy_config(
 /// the foreign side as an opaque handle; drop it to release the client.
 #[derive(uniffi::Object)]
 pub struct WarrenFfiClient {
-    inner: DefaultClient,
+    inner: Arc<DefaultClient>,
 }
 
 /// Shared builder wiring for the string and handle client constructors, so the
@@ -788,7 +846,9 @@ fn build_client_with_identity(
     let inner = builder.build().map_err(|e| FfiError::Client {
         message: e.to_string(),
     })?;
-    Ok(Arc::new(WarrenFfiClient { inner }))
+    Ok(Arc::new(WarrenFfiClient {
+        inner: Arc::new(inner),
+    }))
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -818,7 +878,9 @@ impl WarrenFfiClient {
             .map_err(|e| FfiError::Client {
                 message: e.to_string(),
             })?;
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner: Arc::new(inner),
+        }))
     }
 
     /// Like [`new`](Self::new) but also pins one or more offline
@@ -1243,6 +1305,43 @@ impl WarrenFfiClient {
         Ok(wrap_supervised(handle, observer))
     }
 
+    /// A self-healing SOCKS5 proxy pinned to one exit (`exit_id_hex`) or one
+    /// country (`country`, two letters), under an explicit `policy`. Every
+    /// (re)connect picks its exit from the signed exit list, so an exit a
+    /// rollout withdraws is never dialled; [`FfiPinPolicy`] says whether the
+    /// proxy waits for the pin or runs elsewhere meanwhile, and
+    /// [`WarrenFfiSupervisedProxy::pin_state`] says when the pinned location
+    /// is under maintenance. Returns once the listeners are bound.
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::InvalidHex`] for a malformed `exit_id_hex`;
+    /// [`FfiError::Client`] unless exactly one of `exit_id_hex` and `country`
+    /// is given, or for a bad listen address.
+    pub async fn start_proxy_supervised_pinned(
+        &self,
+        exit_id_hex: Option<String>,
+        country: Option<String>,
+        policy: FfiPinPolicy,
+        socks5_listen: String,
+        options: Option<FfiProxyOptions>,
+        observer: Option<Box<dyn ConnectionObserver>>,
+    ) -> Result<Arc<WarrenFfiSupervisedProxy>, FfiError> {
+        let pin = ffi_pin(exit_id_hex, country)?;
+        let socks5: SocketAddr = socks5_listen.parse().map_err(|_| FfiError::Client {
+            message: "invalid socks5 listen address".to_owned(),
+        })?;
+        let cfg = build_proxy_config(socks5, options)?;
+        let listeners = warren_sdk::ProxyListeners::bind(&cfg)
+            .await
+            .map_err(map_sdk_error)?;
+        let handle = Arc::clone(&self.inner)
+            .start_proxy_supervised_pinned(pin, map_pin_policy(policy), &listeners, cfg.dns_server)
+            .await
+            .map_err(map_sdk_error)?;
+        Ok(wrap_supervised(handle, observer))
+    }
+
     /// Like [`start_proxy_supervised`](Self::start_proxy_supervised) but with exit
     /// FAILOVER over a prioritized list of `exit_id_hex` candidates: the datapath
     /// sticks with the first that connects and rotates to the next only when the
@@ -1512,6 +1611,18 @@ impl WarrenFfiSupervisedProxy {
             .unwrap_or(FfiConnectionState::Failed)
     }
 
+    /// Where a pinned proxy stands; `OnPin` for a proxy that is not pinned
+    /// through [`WarrenFfiClient::start_proxy_supervised_pinned`], and once
+    /// shut down.
+    #[must_use]
+    pub fn pin_state(&self) -> FfiPinState {
+        self.handle
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| map_pin_state(h.pin_state())))
+            .unwrap_or(FfiPinState::OnPin)
+    }
+
     /// The definitive cause behind a [`FfiConnectionState::Failed`], or `None`
     /// when the state is not a fatal give-up (still connecting/retrying, or
     /// `Failed` only by transient-retry exhaustion). The host reads this on a
@@ -1655,6 +1766,44 @@ fn hex16(s: &str) -> Result<[u8; 16], FfiError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pin_names_exactly_one_exit_or_one_country() {
+        assert_eq!(
+            super::ffi_pin(Some("01".repeat(16)), None).ok(),
+            Some(warren_sdk::ExitPin::ExitId([1; 16]))
+        );
+        assert_eq!(
+            super::ffi_pin(None, Some("nl".to_owned())).ok(),
+            Some(warren_sdk::ExitPin::Location {
+                country: "nl".to_owned(),
+                city: None
+            })
+        );
+        assert!(super::ffi_pin(None, None).is_err());
+        assert!(super::ffi_pin(Some("01".repeat(16)), Some("nl".to_owned())).is_err());
+        assert!(super::ffi_pin(None, Some("nld".to_owned())).is_err());
+    }
+
+    #[test]
+    fn the_pin_policy_and_state_cross_the_boundary_unchanged() {
+        assert_eq!(
+            super::map_pin_policy(super::FfiPinPolicy::default()),
+            warren_sdk::PinPolicy::Strict
+        );
+        assert_eq!(
+            super::map_pin_policy(super::FfiPinPolicy::Prefer),
+            warren_sdk::PinPolicy::Prefer
+        );
+        assert_eq!(
+            super::map_pin_state(warren_sdk::PinState::PinnedLocationUnavailable),
+            super::FfiPinState::PinnedLocationUnavailable
+        );
+        assert_eq!(
+            super::map_pin_state(warren_sdk::PinState::OutsidePin),
+            super::FfiPinState::OutsidePin
+        );
+    }
+
     use super::*;
 
     #[test]

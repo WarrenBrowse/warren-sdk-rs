@@ -1,0 +1,126 @@
+//! Live validation of a pinned supervised proxy across a drain of its pin.
+//!
+//! Run: `WARREN_MNEMONIC_FILE=<file> PIN_COUNTRY=de PIN_POLICY=strict cargo run
+//! -p warren-sdk --example live_pinned`
+//!
+//! Starts `start_proxy_supervised_pinned` and, for `PIN_HOLD_SECS` (default
+//! 900), prints with a unix timestamp in milliseconds every connection state
+//! change, every pin state change, and the outcome of a SOCKS5 CONNECT to
+//! 1.1.1.1:443 through the proxy every 2 s. Drain and undrain the pinned exit
+//! meanwhile and read the timings off the output.
+//!
+//! Environment:
+//!
+//! - `WARREN_MNEMONIC_FILE` (or `WARREN_MNEMONIC`): a subscribed account.
+//! - `WARREN_API_URL`: the API to use instead of the build's product API.
+//! - `PIN_COUNTRY` (two letters) or `PIN_EXIT_ID` (32 hex characters).
+//! - `PIN_POLICY`: `strict` (default) or `prefer`.
+//! - `PIN_HOLD_SECS`: how long to watch.
+
+use warren_sdk::identity::WarrenIdentity;
+use warren_sdk::net::ProxyConfig;
+use warren_sdk::{ExitPin, PinPolicy, ProxyListeners, WarrenClient};
+
+const API_BASE: &str = warren_sdk::product::API_URL;
+const SERVER_PUBKEY_PIN: &str = "4c2c9253c426ae4db4cc88703f9ac802a020420c7fea6479c87af530ada72c3e";
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let phrase = match std::env::var("WARREN_MNEMONIC_FILE") {
+        Ok(file) => std::fs::read_to_string(file.replacen('~', &std::env::var("HOME")?, 1))?,
+        Err(_) => std::env::var("WARREN_MNEMONIC").map_err(
+            |_| "set WARREN_MNEMONIC or WARREN_MNEMONIC_FILE to a subscribed account's 12 words",
+        )?,
+    };
+    let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;
+    drop(phrase);
+    let api_base = std::env::var("WARREN_API_URL").unwrap_or_else(|_| API_BASE.to_owned());
+    let pin = match (std::env::var("PIN_EXIT_ID"), std::env::var("PIN_COUNTRY")) {
+        (Ok(hex), _) => {
+            let bytes: [u8; 16] = hex::decode(hex.trim())?
+                .try_into()
+                .map_err(|_| "PIN_EXIT_ID is 16 bytes of hex")?;
+            ExitPin::ExitId(bytes)
+        }
+        (_, Ok(country)) => ExitPin::Location {
+            country: country.trim().to_lowercase(),
+            city: None,
+        },
+        _ => return Err("set PIN_COUNTRY or PIN_EXIT_ID".into()),
+    };
+    let policy = match std::env::var("PIN_POLICY").as_deref() {
+        Ok("prefer") => PinPolicy::Prefer,
+        Ok("strict") | Err(_) => PinPolicy::Strict,
+        Ok(other) => return Err(format!("PIN_POLICY is strict or prefer, not {other}").into()),
+    };
+    let hold = std::env::var("PIN_HOLD_SECS")
+        .ok()
+        .and_then(|secs| secs.parse::<u64>().ok())
+        .unwrap_or(900);
+
+    let client = std::sync::Arc::new(
+        WarrenClient::builder()
+            .identity(identity)
+            .api_base(&api_base)
+            .server_pubkey_pin(SERVER_PUBKEY_PIN)
+            .build()?,
+    );
+    let listeners = ProxyListeners::bind(&ProxyConfig {
+        socks5: "127.0.0.1:0".parse()?,
+        http: None,
+        ..ProxyConfig::default()
+    })
+    .await?;
+    let handle = client
+        .start_proxy_supervised_pinned(pin, policy, &listeners, None)
+        .await?;
+    println!("{} start policy={policy:?}", now_ms());
+
+    let mut state_rx = handle.watch_state();
+    let mut pin_rx = handle.watch_pin_state();
+    let proxy = handle.local_addr();
+    let credentials = handle.credentials().clone();
+    let probe = async {
+        let target = warren_sdk::net::socks5::Target::Ip("1.1.1.1:443".parse().expect("literal"));
+        let mut last = None;
+        loop {
+            let ok = matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(2500),
+                    warren_sdk::net::socks5_connect(proxy, &credentials, &target),
+                )
+                .await,
+                Ok(Ok(_))
+            );
+            if last != Some(ok) {
+                println!("{} egress: {}", now_ms(), if ok { "ok" } else { "down" });
+                last = Some(ok);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    };
+    let states = async {
+        println!("{} state: {:?}", now_ms(), *state_rx.borrow_and_update());
+        while state_rx.changed().await.is_ok() {
+            println!("{} state: {:?}", now_ms(), *state_rx.borrow_and_update());
+        }
+    };
+    let pins = async {
+        println!("{} pin: {:?}", now_ms(), *pin_rx.borrow_and_update());
+        while pin_rx.changed().await.is_ok() {
+            println!("{} pin: {:?}", now_ms(), *pin_rx.borrow_and_update());
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(hold), async {
+        tokio::join!(probe, states, pins)
+    })
+    .await;
+    handle.shutdown();
+    Ok(())
+}

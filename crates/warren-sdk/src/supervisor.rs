@@ -91,10 +91,29 @@ pub struct SupervisedProxyHandle {
     /// Where the system Warren tunnel comes out while the proxy stands aside
     /// behind it, `None` while the proxy carries its clients itself.
     pub(crate) system_exit_rx: tokio::sync::watch::Receiver<Option<crate::SystemExit>>,
+    /// Where a pinned datapath stands; [`crate::PinState::OnPin`] for ever on a
+    /// datapath that is not pinned through the signed exit list.
+    pub(crate) pin_state_rx: tokio::sync::watch::Receiver<crate::PinState>,
+    /// Asks a preferring pinned datapath back onto its pin; aborted with it.
+    pub(crate) pin_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) task: tokio::task::JoinHandle<()>,
 }
 
 impl SupervisedProxyHandle {
+    /// Where a pinned datapath stands (see
+    /// [`WarrenClient::start_proxy_supervised_pinned`](crate::WarrenClient::start_proxy_supervised_pinned)).
+    #[must_use]
+    pub fn pin_state(&self) -> crate::PinState {
+        *self.pin_state_rx.borrow()
+    }
+
+    /// Watches [`Self::pin_state`], for a host that shows "your location is
+    /// under maintenance" while it lasts.
+    #[must_use]
+    pub fn watch_pin_state(&self) -> tokio::sync::watch::Receiver<crate::PinState> {
+        self.pin_state_rx.clone()
+    }
+
     /// The stable SOCKS5 listener address the app points at across reconnects.
     #[must_use]
     pub fn local_addr(&self) -> std::net::SocketAddr {
@@ -344,6 +363,9 @@ impl SupervisedProxyHandle {
 impl Drop for SupervisedProxyHandle {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(pin_task) = self.pin_task.take() {
+            pin_task.abort();
+        }
     }
 }
 

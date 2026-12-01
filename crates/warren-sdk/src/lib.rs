@@ -88,6 +88,7 @@ mod host_route;
 /// One-shot in-tunnel egress proof for a datapath that has no local listener
 /// to probe through (see [`socks_egress`] for the proxy datapath's own).
 pub mod packet_egress;
+mod pin;
 mod portfollow;
 /// Product/deployment anchors (API base URL, pinned server keys, canonical
 /// override env names), resolved for this build's release channel, so
@@ -110,6 +111,7 @@ pub use client::{
 };
 pub use error::{BuildError, SdkError};
 pub use host_route::SystemExit;
+pub use pin::{ExitPin, PinPolicy, PinState};
 pub use portfollow::{
     AvoidSet, DEFAULT_AVOID_TTL, DEFAULT_PREFLIGHT_TIMEOUT, MigrationDecision, MigrationEvent,
     MigrationOutcome, PortFollowConfig, PortFollowOutcome, PortFollowPolicy, plan_migration,

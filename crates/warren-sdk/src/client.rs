@@ -1517,8 +1517,11 @@ impl<T: HttpTransport> WarrenClient<T> {
                     .await
                 }
             },
-            // Single pinned exit: a drain has nowhere to rotate, the proactive
-            // reconnect re-dials it (the ambient relay-list refresh excludes it).
+            // One exit, fixed for the datapath's life: a drain has nowhere to
+            // rotate, and every reconnect redials this exit, which refuses new
+            // sessions for as long as it is drained. A host that wants the
+            // signed exit list consulted pins through
+            // `start_proxy_supervised_pinned` instead.
             || {},
         )
         .await
@@ -1965,8 +1968,107 @@ impl<T: HttpTransport> WarrenClient<T> {
             epoch_end_rx,
             reconnect_request,
             system_exit_rx,
+            pin_state_rx: tokio::sync::watch::channel(crate::PinState::OnPin).1,
+            pin_task: None,
             task,
         })
+    }
+}
+
+impl<T: HttpTransport + 'static> WarrenClient<T> {
+    /// Self-healing multihop proxy pinned to an exit or a location, under an
+    /// explicit [`PinPolicy`](crate::PinPolicy).
+    ///
+    /// Unlike [`Self::start_proxy_supervised_on`], which redials one exit
+    /// chosen up front, every (re)connect picks its exit from the signed exit
+    /// list, re-read after a drain (an advisory or a refused dial) and, while
+    /// the pin is withdrawn, on the pacing described on
+    /// [`PinPolicy`](crate::PinPolicy). An exit the list withdraws is never
+    /// dialled. [`SupervisedProxyHandle::watch_pin_state`] says when the pinned
+    /// location is under maintenance.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::Proxy`] if a local listener cannot bind. Connect failures,
+    /// and a pin with nothing servable, surface as state, not here.
+    pub async fn start_proxy_supervised_pinned(
+        self: Arc<Self>,
+        pin: crate::ExitPin,
+        policy: crate::PinPolicy,
+        listeners: &crate::proxy::ProxyListeners,
+        dns_server: Option<std::net::Ipv4Addr>,
+    ) -> Result<SupervisedProxyHandle, SdkError> {
+        let fetch: crate::pin::RosterFetch = {
+            let client = Arc::clone(&self);
+            Arc::new(move || {
+                let client = Arc::clone(&client);
+                Box::pin(async move {
+                    let exits = client.fetch_exits().await?;
+                    let directory = client.fetch_multihop_directory().await?;
+                    Ok(crate::pin::Roster {
+                        directory,
+                        relays: exits.relays().to_vec(),
+                    })
+                })
+            })
+        };
+        let connector = Arc::new(crate::pin::PinnedConnector::new(
+            pin,
+            policy,
+            dns_server.is_none(),
+            fetch,
+        ));
+        let auth = self.auth.clone();
+        let auto_local_ip = self.auto_local_ip;
+        let wants_ipv6 = self.wants_ipv6;
+        let transport_config = self.transport_config.clone();
+        let rtt_cache = Arc::clone(&self.rtt_cache);
+        let picker = Arc::clone(&connector);
+        let drained = Arc::clone(&connector);
+        let mut handle = self
+            .spawn_supervised(
+                listeners.clone(),
+                dns_server,
+                move || {
+                    let auth = auth.clone();
+                    let picker = Arc::clone(&picker);
+                    let transport_config = transport_config.clone();
+                    let rtt_cache = Arc::clone(&rtt_cache);
+                    async move {
+                        let exit = picker.next_exit().await;
+                        establish_multihop(
+                            auth,
+                            &exit,
+                            auto_local_ip,
+                            wants_ipv6,
+                            transport_config,
+                            rtt_cache,
+                        )
+                        .await
+                    }
+                },
+                // A drain advisory, or a dial the exit refused while draining:
+                // the next pick decides on a freshly read list.
+                move || drained.roster_due(),
+            )
+            .await?;
+        handle.pin_state_rx = connector.watch_state();
+        let reconnect = Arc::clone(&handle.reconnect_request);
+        handle.pin_task = Some(tokio::spawn(async move {
+            let mut state = connector.watch_state();
+            loop {
+                connector.return_due().await;
+                reconnect.notify_one();
+                // One rebuild per return: wait for it to land before
+                // watching for the next.
+                while *state.borrow_and_update() == crate::PinState::OutsidePin {
+                    if state.changed().await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }));
+        Ok(handle)
     }
 }
 

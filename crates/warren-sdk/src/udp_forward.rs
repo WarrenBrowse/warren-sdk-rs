@@ -1533,6 +1533,8 @@ mod tests {
             epoch_end_rx: watch::channel(None).1,
             reconnect_request: Arc::new(tokio::sync::Notify::new()),
             system_exit_rx: watch::channel(None).1,
+            pin_state_rx: watch::channel(crate::PinState::OnPin).1,
+            pin_task: None,
             task: tokio::spawn(async {}),
         };
 

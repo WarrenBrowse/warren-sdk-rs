@@ -26,6 +26,18 @@ the pre-release `0.0.x` line.
 
 ### Added
 
+- Pinned supervised proxy with an explicit pin policy:
+  `WarrenClient::start_proxy_supervised_pinned` takes an `ExitPin` (one exit,
+  or a country) and a `PinPolicy`. Every (re)connect picks its exit from the
+  signed exit list, re-read after a drain and, while the pin is withdrawn, on
+  the desktop daemon's pacing, so an exit a rollout withdraws is never dialled.
+  `Strict` (the default) waits for the pin and dials it as soon as it is
+  served again; `Prefer` runs through another exit meanwhile and returns once
+  the pin stayed servable through the hold. `SupervisedProxyHandle::pin_state`
+  and `watch_pin_state` report `PinnedLocationUnavailable` and `OutsidePin`,
+  with nothing identifying in them. The FFI exposes the same as
+  `WarrenFfiClient::start_proxy_supervised_pinned`, `FfiPinPolicy` and
+  `WarrenFfiSupervisedProxy::pin_state`. Example: `live_pinned`.
 - Bound session setup (warren-core doc 116): `MultihopClientTunnel` dates every
   setup (`IpRequestDated` with the `/v3` proof of possession, or
   `IpRequestV7Dated`) with the clock set by `with_setup_clock`, the device
