@@ -42,10 +42,12 @@ fn nl() -> ExitPin {
     }
 }
 
-/// What the API serves: NL (tag 1) and DE (tag 2), NL withdrawn or not.
+/// What the API serves: NL (tag 1) and DE (tag 2), NL withdrawn or not;
+/// `failing` makes every read fail.
 struct Served {
     nl_active: Mutex<bool>,
     fetches: AtomicUsize,
+    failing: Mutex<bool>,
 }
 
 impl Served {
@@ -53,6 +55,7 @@ impl Served {
         Arc::new(Self {
             nl_active: Mutex::new(nl_active),
             fetches: AtomicUsize::new(0),
+            failing: Mutex::new(false),
         })
     }
 
@@ -69,8 +72,13 @@ impl Served {
         Arc::new(move || {
             served.fetches.fetch_add(1, Ordering::SeqCst);
             let nl_active = *served.nl_active.lock().unwrap();
+            let failing = *served.failing.lock().unwrap();
             Box::pin(async move {
+                if failing {
+                    return Err(SdkError::NoMultihopExit);
+                }
                 Ok(Roster {
+                    expires_at: u64::MAX,
                     directory: vec![exit(1, "NL"), exit(2, "DE")],
                     relays: vec![listed(1, nl_active), listed(2, true)],
                 })
@@ -96,7 +104,7 @@ fn only_exits_the_signed_list_keeps_active_are_servable_within_the_pin() {
     // 1 withdrawn by a rollout, 2 live, 3 outside the pin, 4 not vouched for.
     let relays = vec![listed(1, false), listed(2, true), listed(3, true)];
 
-    let picked = servable(&directory, &relays, Some(&nl()));
+    let picked = servable(&directory, &relays, Some(&nl()), true);
 
     assert_eq!(
         picked.iter().map(|e| e.exit_id[0]).collect::<Vec<_>>(),
@@ -171,9 +179,10 @@ async fn prefer_leaves_a_withdrawn_pin_and_returns_once_it_held_servable() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn prefer_stays_outside_while_the_hold_runs() {
-    // The fallback dropped mid-hold: the next dial keeps outside the pin
-    // rather than cutting the hold short.
+async fn a_reconnect_during_the_hold_dials_the_servable_pin_at_once() {
+    // The fallback dropped mid-hold: there is no session left to keep, so
+    // holding it would only keep the host without a tunnel while the pin
+    // can serve.
     let served = Served::new(false);
     let pinned = connector(PinPolicy::Prefer, &served);
     assert_eq!(pinned.next_exit().await.country, "DE");
@@ -181,7 +190,64 @@ async fn prefer_stays_outside_while_the_hold_runs() {
     served.set_nl_active(true);
     pinned.roster_due();
 
+    assert_eq!(pinned.next_exit().await.country, "NL");
+    assert_eq!(*pinned.watch_state().borrow(), PinState::OnPin);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_return_waits_for_a_read_that_succeeded() {
+    let served = Served::new(false);
+    let pinned = connector(PinPolicy::Prefer, &served);
     assert_eq!(pinned.next_exit().await.country, "DE");
+    served.set_nl_active(true);
+    let mut back = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.return_due().await }
+    });
+    // The first re-read sees the pin servable and starts the hold.
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    *served.failing.lock().unwrap() = true;
+
+    assert!(
+        resolved_within(&mut back, Duration::from_secs(4 * 60))
+            .await
+            .is_none(),
+        "no return on a list that could not be read again"
+    );
+    *served.failing.lock().unwrap() = false;
+    assert!(
+        resolved_within(&mut back, Duration::from_secs(60))
+            .await
+            .is_some()
+    );
+}
+
+#[test]
+fn a_list_past_its_signed_expiry_withdraws_nothing() {
+    let directory = vec![exit(1, "NL")];
+    let relays = vec![listed(1, false)];
+
+    assert!(servable(&directory, &relays, Some(&nl()), true).is_empty());
+    assert_eq!(servable(&directory, &relays, Some(&nl()), false).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strict_pin_is_dialled_when_the_list_withdrawing_it_has_expired() {
+    let fetch: RosterFetch = Arc::new(|| {
+        Box::pin(async {
+            Ok(Roster {
+                directory: vec![exit(1, "NL")],
+                relays: vec![listed(1, false)],
+                expires_at: 1,
+            })
+        })
+    });
+    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), pinned.next_exit())
+        .await
+        .expect("an expired withdrawal does not hold the pin back");
+    assert_eq!(exit.exit_id, [1; 16]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -208,6 +274,7 @@ async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
     let served = Arc::new(Served {
         nl_active: Mutex::new(false),
         fetches: AtomicUsize::new(0),
+        failing: Mutex::new(false),
     });
     let only_nl: RosterFetch = {
         let served = Arc::clone(&served);
@@ -216,6 +283,7 @@ async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
             let nl_active = *served.nl_active.lock().unwrap();
             Box::pin(async move {
                 Ok(Roster {
+                    expires_at: u64::MAX,
                     directory: vec![exit(1, "NL")],
                     relays: vec![listed(1, nl_active)],
                 })
@@ -251,6 +319,7 @@ async fn an_exit_that_cannot_resolve_names_is_skipped_without_a_host_resolver() 
             let mut no_dns = exit(1, "NL");
             no_dns.dns_disabled = true;
             Ok(Roster {
+                expires_at: u64::MAX,
                 directory: vec![no_dns, exit(2, "NL")],
                 relays: vec![listed(1, true), listed(2, true)],
             })
