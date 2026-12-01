@@ -5,8 +5,10 @@
 [advisories]
 version = 2
 yanked = "deny"
-# RUSTSEC ignores are limited to UNMAINTAINED advisories on transitive deps whose
-# code is frozen and not attacker-reachable in a way that matters here.
+# An accepted advisory is one the SDK cannot update away and does not reach,
+# each with its reason here. The same ids, each with a one-line reason, are in
+# .cargo/audit.toml: the advisory watch counts an id found in either file as
+# accepted, so the two lists change together (workspace shared/ci/README.md).
 ignore = [
     # bincode 1.3.3: flagged unmaintained by RUSTSEC-2025-0141 after the upstream
     # team permanently ceased development, explicitly declaring 1.3.3 "a complete
@@ -17,13 +19,6 @@ ignore = [
     # advisory for the same reason. Removing this requires maybenot to migrate off
     # bincode; track upstream.
     "RUSTSEC-2025-0141",
-    # rustls-pemfile: unmaintained (archived; folded into rustls-pki-types, which
-    # now reads PEM natively). Reached via engine warrenguard-tls, which uses it
-    # only to parse local PEM cert/key material at config/startup, never
-    # attacker-controlled bytes at runtime, so there is no reachable surface.
-    # warren-core ignores the same. Upgrade path: migrate warrenguard-tls's
-    # certs.rs to rustls_pki_types::pem::PemObject.
-    "RUSTSEC-2025-0134",
     # paste: unmaintained but feature-complete proc-macro, pulled transitively.
     # Compile-time code generation only, no runtime surface. warren-core and
     # warren-app ignore the same.
@@ -33,16 +28,6 @@ ignore = [
     # templates, so it parses askama's own build-time config and never ships in
     # a binary. Goes when uniffi moves off askama 0.14.
     "RUSTSEC-2026-0374",
-    # rsa 0.10-rc: the Marvin timing sidechannel is exploitable only against
-    # variable-time RSA PRIVATE-KEY PKCS#1 v1.5 DECRYPTION of attacker-controlled
-    # ciphertext (a padding oracle). Warren pulls rsa transitively via
-    # blind-rsa-signatures -> warrenguard-token, used solely for RFC 9474 RSA
-    # blind signatures (anonymous session tokens): the client blinds/verifies
-    # with the issuer PUBLIC key and the issuer blind-signs, never PKCS#1 v1.5
-    # decryption, so the vulnerable path is not reachable. No fixed rsa release
-    # exists (the fix needs an upstream API rewrite). warren-core ignores the
-    # same advisory.
-    "RUSTSEC-2023-0071",
     # curve25519-dalek 4.1.3 (AVX-512 backend miscomputes a scalar
     # multiplication on an attacker-chosen point; patched in 5.1.0, behind an
     # ed25519-dalek major). On 4.x that backend exists only in a nightly

@@ -1,0 +1,54 @@
+# The only place a newly published advisory is reported (workspace contract,
+# warren-workspace shared/ci/README.md).
+#
+# An advisory is published upstream on nobody's schedule, and before this
+# watch each one turned the cargo-deny job of every unrelated push red until
+# somebody triaged it (2026-11-30: a yanked sha2 and the curve25519-dalek
+# AVX-512 advisory, on pushes that moved no dependency). Here each finding
+# becomes one issue (label `advisory-watch`), closed by the scan that stops
+# seeing it, and the run stays green: it goes red only when the scan cannot
+# produce a report. ci.yml keeps its advisory check blocking only on a push
+# that changes the dependency set.
+#
+# Accepting an advisory is one decision recorded in both lists at once:
+# deny.toml and .cargo/audit.toml.
+name: Advisory watch
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: advisory-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Scan the lockfile and sync the advisory issues
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # cargo audit reads the lockfile alone: no sibling checkout, no token.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Cargo.lock is the only lockfile the repository commits.
+      - name: scan and sync the advisory issues
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/audit-Cargo.lock.json"
+          # Exit 1 means findings; an unreadable report still fails below.
+          cargo audit --json --file Cargo.lock > "$out" || true
+          python3 scripts/ci/advisory_watch.py --scope cargo-main \
+            --accept-from deny.toml --accept-from .cargo/audit.toml \
+            --cargo-audit "Cargo.lock=$out"

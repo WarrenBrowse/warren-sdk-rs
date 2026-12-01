@@ -1,0 +1,21 @@
+# cargo-audit's accepted advisories. The advisory watch (advisory-watch.yml)
+# reads this list and the `[advisories] ignore` of deny.toml, and counts an id
+# found in either as accepted, so the two lists change together. The full
+# reasoning for each entry is in deny.toml.
+[advisories]
+ignore = [
+    # paste: unmaintained proc-macro, compile time only.
+    "RUSTSEC-2024-0436",
+    # bincode 1.3.3: unmaintained, reached through maybenot, decodes only the
+    # DAITA machine specs Warren generates itself.
+    "RUSTSEC-2025-0141",
+    # basic-toml: unmaintained, reached only through askama_derive at uniffi
+    # binding-generation time, never in a shipped binary.
+    "RUSTSEC-2026-0374",
+    # chrono: unmaintained, reached only by the optional warren-iroh crate on
+    # Windows, formatting local WMI timestamps.
+    "RUSTSEC-2026-0543",
+    # curve25519-dalek 4.1.3: the AVX-512 backend is compiled only by a nightly
+    # toolchain on 4.x; the pinned stable toolchain builds serial or AVX2.
+    "RUSTSEC-2026-0620",
+]

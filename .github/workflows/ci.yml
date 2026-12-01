@@ -297,7 +297,17 @@ jobs:
       # cargo-deny evaluates the default feature set: a dependency reachable
       # only behind an optional feature escapes this gate entirely, which is
       # why the workspace declares its shipped dependencies plainly.
-      - run: cargo deny check
+      # Bans, licenses and sources depend on the commit alone: always blocking.
+      - run: cargo deny check bans licenses sources
+      # An advisory is published on nobody's schedule, so it blocks only the
+      # push that moved the dependency set; on any other push it is reported
+      # once, as an issue, by advisory-watch.yml (workspace shared/ci/README.md).
+      - name: did this push change the dependency set
+        id: deps
+        run: bash scripts/ci/deps_changed.sh "${{ github.event.before || github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+      - name: cargo deny check advisories
+        continue-on-error: ${{ steps.deps.outputs.changed != 'true' }}
+        run: cargo deny check advisories
 
   coverage:
     # Only same-repo events reach this job: a fork's run gets none of the
