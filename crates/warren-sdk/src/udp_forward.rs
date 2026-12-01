@@ -531,6 +531,7 @@ async fn serve_epoch(
     let mut receive = receive;
 
     let (stop_map_tx, stop_map_rx) = oneshot::channel();
+    let (mapped_tx, mut mapped_rx) = watch::channel(None);
     let mapping = tokio::spawn(keep_mapped(
         GatewayFlow {
             sender: sender.clone(),
@@ -539,9 +540,8 @@ async fn serve_epoch(
         forwarder.clone(),
         internal_port,
         rule.clone(),
-        outputs.public.clone(),
+        mapped_tx,
         outputs.outcome.clone(),
-        outputs.state.clone(),
         stop_map_rx,
     ));
     let mut mapping = Guard(mapping);
@@ -563,15 +563,12 @@ async fn serve_epoch(
     }));
 
     let mut poll = tokio::time::interval(BUDGET_POLL);
+    let mut mapping_reports = true;
     loop {
         tokio::select! {
-            changed = forwarder_rx.changed() => {
-                if changed.is_err() {
-                    return EpochEnd::Stopped;
-                }
-                break;
-            }
-            _ = &mut receive.0 => return EpochEnd::Gone,
+            // A stop wins a tie: an owner that closes the socket and drops the
+            // epoch watch at once must still get the mapping deleted.
+            biased;
             () = stop.requested() => {
                 let _ = stop_map_tx.send(());
                 let outcome = tokio::time::timeout(RELEASE_BUDGET, &mut mapping.0)
@@ -581,6 +578,23 @@ async fn serve_epoch(
                     .unwrap_or(PortRelease::TimedOut);
                 stop.answer(outcome);
                 return EpochEnd::Stopped;
+            }
+            changed = forwarder_rx.changed() => {
+                if changed.is_err() {
+                    return EpochEnd::Stopped;
+                }
+                break;
+            }
+            _ = &mut receive.0 => return EpochEnd::Gone,
+            changed = mapped_rx.changed(), if mapping_reports => {
+                mapping_reports = changed.is_ok();
+                if mapping_reports {
+                    let addr = *mapped_rx.borrow_and_update();
+                    outputs.public.send_replace(addr);
+                    outputs
+                        .state
+                        .send_replace(addr.map_or(UdpSocketState::Unmapped, UdpSocketState::Mapped));
+                }
             }
             sent = &mut send.0 => {
                 let end = sent.unwrap_or(EpochEnd::Gone);
@@ -623,15 +637,15 @@ async fn keep_mapped(
     forwarder: ProxyForwarder,
     internal_port: u16,
     rule: crate::entitlements::RuleSlot,
-    public: watch::Sender<Option<SocketAddrV4>>,
+    mapped: watch::Sender<Option<SocketAddrV4>>,
     outcome: watch::Sender<Option<PortFollowOutcome>>,
-    state: watch::Sender<UdpSocketState>,
     mut stop: oneshot::Receiver<()>,
 ) -> PortRelease {
     let gateway = forwarder.gateway;
+    // The epoch publishes what this reports, and only while it is the
+    // current epoch: a task that outlives it can never publish.
     let set_mapping = |addr: Option<SocketAddrV4>| {
-        public.send_replace(addr);
-        state.send_replace(addr.map_or(UdpSocketState::Unmapped, UdpSocketState::Mapped));
+        mapped.send_replace(addr);
     };
     let mut previous: Option<u16> = None;
     let mut retry = RETRY_FIRST;
@@ -1125,6 +1139,30 @@ mod tests {
             seen.iter()
                 .all(|s| s.src == SocketAddrV4::new(CLIENT, PORT)),
             "the consent signal: source port equals the internal port: {seen:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_exit_answering_late_never_publishes_on_an_epoch_without_forwarding() {
+        let first_ip = Ipv4Addr::new(198, 51, 100, 7);
+        let (first, first_fwd) = FakeExit::granting(first_ip, 50_123);
+        let (_second, mut second_fwd) = FakeExit::granting(Ipv4Addr::new(192, 0, 2, 44), 61_000);
+        second_fwd.port_forward_supported = false;
+        let (forwarder_tx, forwarder_rx) = watch::channel(Some(first_fwd));
+        // The first exit holds its answers until the epoch has moved on.
+        first.stalled.store(true, Ordering::SeqCst);
+        let socket = SupervisedUdpSocket::spawn(forwarder_rx, PORT);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        forwarder_tx.send_replace(Some(second_fwd));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        first.stalled.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(
+            socket.public_addr(),
+            None,
+            "nothing published for the new epoch"
         );
     }
 
