@@ -185,6 +185,8 @@ pub(crate) struct PinnedConnector {
     picks_tx: tokio::sync::watch::Sender<u64>,
     /// Unix seconds, for the list's signed expiry.
     unix_now: fn() -> u64,
+    /// The exit the last pick returned, which the epoch now ending ran on.
+    last_picked: tokio::sync::Mutex<Option<[u8; 16]>>,
 }
 
 struct Inner {
@@ -226,6 +228,7 @@ impl PinnedConnector {
             state_tx: tokio::sync::watch::channel(PinState::OnPin).0,
             picks_tx: tokio::sync::watch::channel(0).0,
             unix_now: now_unix_secs,
+            last_picked: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -307,6 +310,20 @@ impl PinnedConnector {
         self.picks_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    /// The epoch running on the last pick ended for `cause`. An egress-dead
+    /// conviction (the exit stopped forwarding over a session the transport
+    /// still held) sends that exit behind the others like a failed dial, so
+    /// the rebuild does not land on it again while another can serve.
+    pub(crate) async fn epoch_ended(&self, cause: crate::EpochEndCause) {
+        if cause != crate::EpochEndCause::EgressDead {
+            return;
+        }
+        let last = *self.last_picked.lock().await;
+        if let Some(exit_id) = last {
+            self.dial_failed(exit_id).await;
+        }
+    }
+
     /// Where the datapath stands, for the host.
     pub(crate) fn watch_state(&self) -> tokio::sync::watch::Receiver<PinState> {
         self.state_tx.subscribe()
@@ -385,6 +402,7 @@ impl PinnedConnector {
                 }
                 inner.poll_at = None;
                 self.set_state(PinState::OnPin);
+                *self.last_picked.lock().await = Some(on_pin.exit_id);
                 self.picked();
                 return on_pin;
             }
@@ -399,6 +417,7 @@ impl PinnedConnector {
                          running through another exit until it is back"
                     );
                 }
+                *self.last_picked.lock().await = Some(elsewhere.exit_id);
                 self.picked();
                 return elsewhere;
             }

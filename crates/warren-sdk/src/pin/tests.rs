@@ -559,3 +559,30 @@ async fn blocked_rereads_cannot_keep_a_prefer_client_off_its_pin_past_the_lists_
         "the expired withdrawal no longer holds the client off its pin"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_exit_convicted_of_forwarding_nothing_goes_behind_a_live_one() {
+    let fetch: RosterFetch = Arc::new(|| {
+        Box::pin(async {
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), exit(3, "NL")],
+                relays: vec![listed(1, true), listed(3, true)],
+                expires_at: u64::MAX,
+            })
+        })
+    });
+    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    assert_eq!(pinned.next_exit().await.exit_id, [1; 16]);
+
+    pinned
+        .epoch_ended(crate::EpochEndCause::SessionClosed)
+        .await;
+    assert_eq!(
+        pinned.next_exit().await.exit_id,
+        [1; 16],
+        "a session that closed says nothing against its exit"
+    );
+
+    pinned.epoch_ended(crate::EpochEndCause::EgressDead).await;
+    assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
+}

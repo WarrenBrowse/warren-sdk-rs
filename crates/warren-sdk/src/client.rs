@@ -2079,12 +2079,23 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
             .await?;
         handle.pin_state_rx = connector.watch_state();
         let reconnect = Arc::clone(&handle.reconnect_request);
-        handle.pin_task = Some(tokio::spawn(crate::pin::return_loop(
-            connector,
-            move || {
+        let mut epoch_ends = handle.watch_epoch_end();
+        let convicted = Arc::clone(&connector);
+        handle.pin_task = Some(tokio::spawn(async move {
+            // The picker learns which epochs ended on a convicted exit.
+            let convictions = async move {
+                while epoch_ends.changed().await.is_ok() {
+                    let ended = *epoch_ends.borrow_and_update();
+                    if let Some(end) = ended {
+                        convicted.epoch_ended(end.cause).await;
+                    }
+                }
+            };
+            let returns = crate::pin::return_loop(connector, move || {
                 reconnect.notify_one();
-            },
-        )));
+            });
+            tokio::join!(convictions, returns);
+        }));
         Ok(handle)
     }
 }
