@@ -665,7 +665,9 @@ impl WarrenEndpoint {
     /// half of the cycle [`Self::warren_regainable`] opens. Nothing is done
     /// unless it returns [`PeerRestart::Restarted`]: a peer the endpoint holds
     /// no entry for is [`PeerRestart::Unknown`] (its next connection starts
-    /// fresh anyway), a peer that was not let go is
+    /// fresh anyway; this is also what follows the close of the last
+    /// connection with a peer, which the endpoint forgets on its own, so after
+    /// closing either outcome completes the cycle), a peer that was not let go is
     /// [`PeerRestart::NotReleased`] (a peer named or being connected to keeps
     /// its entry), a peer with a live application connection is
     /// [`PeerRestart::StillConnected`], and a peer with a [`Self::connect`] in

@@ -298,6 +298,15 @@ async fn a_long_gap_in_the_dialers_own_tunnel_does_not_let_the_peer_go() {
     assert!(!talker.is_finished(), "the stream never broke");
 }
 
+/// Whether a restart left the next connection to start fresh: the restart
+/// removed the entry, or the keeper already forgot the peer with its last
+/// connection. The keeper's forget races the application's call after the
+/// close: one second after it the outcome is `Unknown` on every platform, and
+/// Windows CI polled late enough to see it 3 times out of 3.
+fn restarted(outcome: PeerRestart) -> bool {
+    matches!(outcome, PeerRestart::Restarted | PeerRestart::Unknown)
+}
+
 /// A gap on the listener's tunnel past the lost limit: the dialer cannot tell
 /// it from the listener's absence and lets it go onto the relay, and iroh 1.5
 /// does not reselect the Warren path on a live connection. The crate says
@@ -335,9 +344,7 @@ async fn a_peer_let_go_over_its_own_gap_is_regained_by_the_applications_restart(
     );
     conn.close(0u32.into(), b"restart");
     assert!(
-        wait_until(Duration::from_secs(5), || a.ep.restart_peer(bid)
-            == PeerRestart::Restarted)
-        .await,
+        wait_until(Duration::from_secs(5), || restarted(a.ep.restart_peer(bid))).await,
         "the restart goes through once the application's connection closed"
     );
     assert_eq!(
@@ -507,11 +514,7 @@ async fn a_released_peer_back_on_a_new_address_stays_regainable_after_its_proof(
         Ok(WarrenRegain::Obtainable)
     );
     conn.close(0u32.into(), b"restart");
-    assert!(
-        wait_until(Duration::from_secs(5), || a.ep.restart_peer(bid)
-            == PeerRestart::Restarted)
-        .await
-    );
+    assert!(wait_until(Duration::from_secs(5), || restarted(a.ep.restart_peer(bid))).await);
     let fresh = a.ep.connect(b.ep.addr(), ECHO).await.expect("reconnect");
     assert!(
         wait_until(REGAIN_BOUND, || is_warren_direct(&fresh)).await,
@@ -562,11 +565,7 @@ async fn a_regain_is_reported_only_once_our_own_tunnel_carries_quic() {
         Ok(WarrenRegain::Obtainable)
     );
     conn.close(0u32.into(), b"restart");
-    assert!(
-        wait_until(Duration::from_secs(5), || a.ep.restart_peer(bid)
-            == PeerRestart::Restarted)
-        .await
-    );
+    assert!(wait_until(Duration::from_secs(5), || restarted(a.ep.restart_peer(bid))).await);
     let fresh = a.ep.connect(b.ep.addr(), ECHO).await.expect("reconnect");
     assert!(
         wait_until(REGAIN_BOUND, || is_warren_direct(&fresh)).await,
