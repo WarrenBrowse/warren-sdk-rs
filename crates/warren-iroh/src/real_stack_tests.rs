@@ -39,17 +39,26 @@ struct StackPeer {
 
 impl StackPeer {
     async fn on(exit: &Arc<Exit>, relay: &RelayMap) -> Self {
+        Self::bind(exit, relay, false).await
+    }
+
+    /// A dialer whose first connection to a peer it reaches over Warren
+    /// starts there (see [`crate::tests::with_held_test_relay`]).
+    async fn dialer_on(exit: &Arc<Exit>, relay: &RelayMap) -> Self {
+        Self::bind(exit, relay, true).await
+    }
+
+    async fn bind(exit: &Arc<Exit>, relay: &RelayMap, held: bool) -> Self {
         let tunnel = exit.attach(INNER);
         let (epochs, rx) = watch::channel(Some(tunnel.epoch.clone()));
         let socket = SupervisedUdpSocket::over_netstack_epochs(rx, PORT);
         let builder = WarrenEndpoint::builder(socket).alpns(vec![ECHO.to_vec()]);
-        // Held, so a pair's first connection lands on Warren whenever the
-        // exits let it, as on the fleet, however loaded the test host is.
-        let ep = crate::tests::with_held_test_relay(builder, relay)
-            .await
-            .bind()
-            .await
-            .expect("bind");
+        let builder = if held {
+            crate::tests::with_held_test_relay(builder, relay).await
+        } else {
+            crate::tests::with_test_relay(builder, relay).await
+        };
+        let ep = builder.bind().await.expect("bind");
         let mut public = ep.watch_warren_addr();
         let _ =
             tokio::time::timeout(Duration::from_secs(10), public.wait_for(Option::is_some)).await;
@@ -100,7 +109,7 @@ async fn pair(
     relay: &RelayMap,
 ) -> (StackPeer, StackPeer, iroh::endpoint::Connection) {
     let _ = internet;
-    let a = StackPeer::on(a_exit, relay).await;
+    let a = StackPeer::dialer_on(a_exit, relay).await;
     let b = StackPeer::on(b_exit, relay).await;
     let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
     assert!(

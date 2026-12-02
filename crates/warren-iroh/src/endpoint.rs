@@ -250,10 +250,10 @@ impl WarrenEndpointBuilder {
 
     /// Raises `hold` while [`WarrenEndpoint::connect`] sets up a first
     /// connection to a peer, from the end of the introduction until the
-    /// application's connection is up, or until the warm-up gives the Warren
-    /// path up: a relay leg that honours it cannot win the handshake race the
-    /// Warren path wins on real exits, however loaded the test host is, and
-    /// still carries a peer the Warren path cannot reach.
+    /// application's connection is up: a relay leg that honours it cannot win
+    /// the handshake race the Warren path wins on real exits, however loaded
+    /// the test host is. Its peers must be reachable over Warren: a warm-up
+    /// that runs out of budget on a loaded host is no proof they are not.
     #[cfg(test)]
     pub(crate) fn test_hold_relay_while_connecting(mut self, hold: watch::Sender<bool>) -> Self {
         self.relay_hold = Some(hold);
@@ -618,7 +618,7 @@ impl WarrenEndpoint {
         // new connection's first packets follow: nothing to warm up.
         let fresh = !self.keeper.has_app(addr.id);
         #[cfg(test)]
-        let mut relay_held = None;
+        let mut _relay_held = None;
         if !warren.is_empty() && can_dial && fresh {
             if self.ingress == IngressPolicy::KnownPeers
                 && self.has_relay
@@ -639,7 +639,7 @@ impl WarrenEndpoint {
             }
             #[cfg(test)]
             {
-                relay_held = self.relay_hold.as_ref().map(RelayHeld::raise);
+                _relay_held = self.relay_hold.as_ref().map(RelayHeld::raise);
             }
             let target = EndpointAddr::from_parts(
                 addr.id,
@@ -653,10 +653,6 @@ impl WarrenEndpoint {
                 return self.endpoint.connect(addr, alpn).await;
             }
         }
-        // The Warren path did not answer within the warm-up, or was never
-        // tried: the relay must be free to carry this connection.
-        #[cfg(test)]
-        drop(relay_held);
         self.endpoint.connect(addr, alpn).await
     }
 

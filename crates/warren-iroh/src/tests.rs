@@ -84,12 +84,12 @@ pub(crate) async fn peer_with_held_relay(net: &SimNet, exit: Ipv4Addr, map: &Rel
 }
 
 /// `builder` with the in-process relay, held while the endpoint's own
-/// [`WarrenEndpoint::connect`] warms a first connection to a peer: from the
-/// introduction until that connection is up, or until the warm-up gives the
-/// Warren path up. iroh races every path for a peer without a selected one,
-/// and a connection that starts on the relay never moves to Warren; on real
-/// exits the relay leg is the longer one, on a loaded test host it can win.
-/// For a test whose dialer needs its first connection on Warren.
+/// [`WarrenEndpoint::connect`] sets up a first connection to a peer: from the
+/// introduction until that connection is up. iroh races every path for a peer
+/// without a selected one, and a connection that starts on the relay never
+/// moves to Warren; on real exits the relay leg is the longer one, on a loaded
+/// test host it can win. For a dialer whose peers are reachable over Warren
+/// and whose first connection must start there.
 pub(crate) async fn with_held_test_relay(
     builder: crate::WarrenEndpointBuilder,
     map: &RelayMap,
@@ -449,7 +449,7 @@ async fn a_tunnel_too_narrow_for_quic_offers_no_warren_path_and_the_relay_carrie
 async fn two_peers_on_one_exit_use_the_relay_and_go_direct_once_the_exit_hairpins() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
-    let a = peer_with_held_relay(&net, EXIT_1, &map).await;
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
     let b = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
     b.ep.endpoint().online().await;
 
@@ -864,25 +864,6 @@ async fn a_held_relay_leaves_a_first_connection_to_a_slower_warren_path() {
     )
     .await;
     assert!(matches!(over_relay, Ok(Ok(_))), "the relay leg is released");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_held_relay_carries_a_peer_the_warren_path_cannot_reach() {
-    let (map, _relay) = relay().await;
-    let net = SimNet::new();
-    // Two clients of one exit that does not hairpin: no Warren path.
-    let a = peer_with_held_relay(&net, EXIT_1, &map).await;
-    let b = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
-    a.ep.endpoint().online().await;
-    b.ep.endpoint().online().await;
-
-    let conn = tokio::time::timeout(Duration::from_secs(10), a.ep.connect(b.ep.addr(), ECHO))
-        .await
-        .expect("the warm-up gives the Warren path up and the relay carries")
-        .expect("connect");
-
-    assert_eq!(echo_once(&conn, b"relay").await, b"relay");
-    assert!(!is_warren_direct(&conn));
 }
 
 /// A peer behind an exit `delay` away, whose relay leg rides the same delay.
