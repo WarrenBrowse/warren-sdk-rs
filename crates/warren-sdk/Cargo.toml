@@ -129,6 +129,8 @@ serde_json = { workspace = true }
 hex = { workspace = true }
 bytes = { workspace = true }
 tempfile = { workspace = true }
+# The live examples print the SDK's own log lines (`live_pinned`).
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
 
 [lints]
 workspace = true

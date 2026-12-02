@@ -21,6 +21,9 @@
 //! - `PIN_COUNTRY` (two letters) or `PIN_EXIT_ID` (32 hex characters).
 //! - `PIN_POLICY`: `strict` (default) or `prefer`.
 //! - `PIN_HOLD_SECS`: how long to watch.
+//! - `RUST_LOG`: the level of the SDK's log lines on stderr (default `info`):
+//!   when the proxy reads the signed exit list again, and why. The SDK's lines
+//!   carry no address, key or account material, so the output can be shared.
 
 use warren_sdk::identity::WarrenIdentity;
 use warren_sdk::net::ProxyConfig;
@@ -49,6 +52,13 @@ fn now_ms() -> u128 {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let phrase = match std::env::var("WARREN_MNEMONIC_FILE") {
         Ok(file) => std::fs::read_to_string(file.replacen('~', &std::env::var("HOME")?, 1))?,
         Err(_) => std::env::var("WARREN_MNEMONIC").map_err(

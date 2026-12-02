@@ -5613,6 +5613,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "tracing-subscriber",
  "warren-api",
  "warren-contract",
  "warren-daita",
