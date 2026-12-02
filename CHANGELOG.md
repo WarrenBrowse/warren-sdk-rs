@@ -484,7 +484,10 @@ the pre-release `0.0.x` line.
   Residual: during a genuine API stall an evicted exit the directory still
   names can be dialled; a republished directory, adopted on its own
   generation even beside a list that did not move, is the lasting eviction,
-  and a signed eviction marker is not built. A list replaces the one held only
+  and a signed eviction marker is not built. Conversely, a pinned exit that
+  died, was dropped and has since recovered stays withdrawn while the client
+  cannot reach the API, past the list's expiry too: a strict proxy stays
+  without service until one successful read of a newer list. A list replaces the one held only
   when its `(generation, signed_at)` is greater (`ListVersion`), a return to
   the pin asks `Candidacy::serves_a_return`, `ExitSelector::read_with_directory`
   judges over the same fleet as the pin, and a cached read saved later than

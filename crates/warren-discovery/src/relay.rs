@@ -250,7 +250,7 @@ impl RelayList {
     /// Ed25519 keys the signed directory names; `None` judges the list over
     /// itself), read `list_age_secs` ago (`u64::MAX` when unknown).
     #[must_use]
-    pub fn judge(
+    pub(crate) fn judge(
         &self,
         directory_keys: Option<Vec<[u8; 32]>>,
         list_age_secs: u64,

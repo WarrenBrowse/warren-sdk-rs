@@ -56,7 +56,11 @@
 //! stall an evicted exit the directory still names can be dialled; the
 //! lasting eviction is a republished directory, which is adopted on its own
 //! generation, and a signed eviction marker distinct from silence is not
-//! built.
+//! built. The other side of an absence that does not age: a pinned exit that
+//! died, was dropped from the list and has since recovered stays withdrawn
+//! for as long as this client cannot reach the API, past the list's expiry
+//! too, so a strict datapath stays without service the whole time; one
+//! successful read of a newer list ends it.
 //!
 //! Assumption: a shared cache in front of the API (`public, max-age=60`) can
 //! hand out a list up to 60 s after it was signed, so the age is undercounted
@@ -572,28 +576,34 @@ impl PinnedConnector {
         warren_discovery::ListRead::at(Instant::now().into_std(), (self.unix_now)())
     }
 
-    /// The exits of `pin` (any when `None`) that meet `need` under the list
-    /// held, aged from `inner.roster_read`, with the ids of those known to
-    /// serve. A list of unknown age believes no stale mark.
+    /// The list held judged over its directory, aged from `inner.roster_read`
+    /// (a list of unknown age believes no stale mark), past its expiry or not.
+    fn judge(&self, inner: &Inner) -> Option<ListJudge> {
+        let roster = inner.roster.as_ref()?;
+        let list_age = inner
+            .roster_read
+            .map_or(u64::MAX, |read| read.age_secs_at(self.read_now()));
+        Some(ListJudge::new(
+            roster.directory.iter().map(|e| e.exit_ed25519_pubkey),
+            roster.relays.iter().map(|r| (r.endpoint_id(), r.marks())),
+            list_age,
+            (self.unix_now)() >= roster.expires_at,
+        ))
+    }
+
+    /// The exits of `pin` (any when `None`) that meet `need` under `judge`,
+    /// with the ids of those known to serve.
     fn candidates(
         &self,
         inner: &Inner,
+        judge: &ListJudge,
         pin: Option<&ExitPin>,
         need: Need,
     ) -> (Vec<VerifiedExit>, Vec<[u8; 16]>) {
         let Some(roster) = inner.roster.as_ref() else {
             return (Vec::new(), Vec::new());
         };
-        let list_age = inner
-            .roster_read
-            .map_or(u64::MAX, |read| read.age_secs_at(self.read_now()));
-        let judge = ListJudge::new(
-            roster.directory.iter().map(|e| e.exit_ed25519_pubkey),
-            roster.relays.iter().map(|r| (r.endpoint_id(), r.marks())),
-            list_age,
-            (self.unix_now)() >= roster.expires_at,
-        );
-        let exits = servable(&roster.directory, pin, &judge, need);
+        let exits = servable(&roster.directory, pin, judge, need);
         let fresh = roster
             .directory
             .iter()
@@ -682,8 +692,12 @@ impl PinnedConnector {
                 self.roster_due();
                 continue;
             }
-            let pinned = self.candidates(&inner, Some(&self.pin), Need::Dial);
-            let (everywhere, fresh) = self.candidates(&inner, None, Need::Dial);
+            // One judge per pick, read at one instant for both questions.
+            let Some(judge) = self.judge(&inner) else {
+                continue;
+            };
+            let pinned = self.candidates(&inner, &judge, Some(&self.pin), Need::Dial);
+            let (everywhere, fresh) = self.candidates(&inner, &judge, None, Need::Dial);
             let outside: Vec<VerifiedExit> = everywhere
                 .into_iter()
                 .filter(|e| !self.pin.matches(e))
@@ -785,10 +799,12 @@ impl PinnedConnector {
                     .roster
                     .as_ref()
                     .is_some_and(|r| (self.unix_now)() >= r.expires_at);
-            let servable = !self
-                .candidates(&inner, Some(&self.pin), Need::Served)
-                .0
-                .is_empty();
+            let servable = self.judge(&inner).is_some_and(|judge| {
+                !self
+                    .candidates(&inner, &judge, Some(&self.pin), Need::Served)
+                    .0
+                    .is_empty()
+            });
             let now = Instant::now();
             match inner.pacing.decide(&(), servable, fresh, now) {
                 Pace::Return => return,

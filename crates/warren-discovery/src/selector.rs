@@ -30,8 +30,13 @@ pub struct ExitSelector {
 
 impl ExitSelector {
     /// Builds a selector from a resolved relay list whose read time is
-    /// unknown: its stale marks are never believed. Use [`Self::read_at`] for
-    /// a list the caller read, or holds in a cache it knows the age of.
+    /// unknown: its stale marks are never believed. Right only for a list of
+    /// unknown age; a list just fetched or cached with its read time takes
+    /// [`Self::read_at`], and a host that holds the signed directory takes
+    /// [`Self::read_with_directory`].
+    ///
+    /// No selector applies the pinned proxy's "past its expiry the list
+    /// withdraws nothing" rule: a selector judges its list as unexpired.
     #[must_use]
     pub fn new(relays: RelayList) -> Self {
         Self {
@@ -64,7 +69,10 @@ impl ExitSelector {
     /// [`Self::read_at`] judging the list over the exits the signed
     /// directory names (`directory_keys`, their Ed25519 keys), as a pinned
     /// proxy does: one fleet, so this selector and that proxy cannot disagree
-    /// on whether the list's marks are believed.
+    /// on whether the list's marks are believed. A listed exit the directory
+    /// does not name (added to the list before the directory is republished)
+    /// is never selected here, though [`Self::read_at`] selects it: a client
+    /// can only dial what the signed directory names.
     #[must_use]
     pub fn read_with_directory(
         relays: RelayList,
