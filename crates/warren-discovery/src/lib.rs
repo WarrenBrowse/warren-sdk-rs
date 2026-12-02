@@ -39,8 +39,7 @@ pub use signed::{
 pub use warren_discovery_core::warren_types;
 /// The contract's rule for whether a selection may dial a listed exit.
 pub use warren_discovery_core::{
-    Candidacy, ListRead, ListVersion, Listing, NodeMarks, STALE_MARK_MAX_AGE_SECS, StaleMarks,
-    stale_marks,
+    Candidacy, ListJudge, ListRead, ListVersion, NodeMarks, STALE_MARK_MAX_AGE_SECS,
 };
 /// The deterministic exit and entry picks promoted from the app daemon, so an
 /// embedding that ranks candidates itself (a geo pre-filter, a bindings layer)

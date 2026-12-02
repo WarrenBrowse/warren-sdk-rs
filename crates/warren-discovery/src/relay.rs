@@ -131,10 +131,8 @@ impl Relay {
         self.stale
     }
 
-    /// What the signed list says of this exit for selection. Its
-    /// [`NodeMarks::candidacy`](warren_discovery_core::NodeMarks::candidacy),
-    /// under the list's [`RelayList::stale_marks`], is the contract's one rule
-    /// for whether a selection may dial it.
+    /// What the signed list says of this exit for selection, for the
+    /// contract's [`ListJudge`](warren_discovery_core::ListJudge).
     #[must_use]
     pub fn marks(&self) -> warren_discovery_core::NodeMarks {
         warren_discovery_core::NodeMarks {
@@ -248,12 +246,23 @@ pub struct RelayList {
 }
 
 impl RelayList {
-    /// Whether this list's stale marks are believed, read `list_age_secs`
-    /// ago: the contract's list-level rule
-    /// ([`warren_discovery_core::stale_marks`]).
+    /// This list judged by the contract's rule over `directory_keys` (the
+    /// Ed25519 keys the signed directory names; `None` judges the list over
+    /// itself), read `list_age_secs` ago (`u64::MAX` when unknown).
     #[must_use]
-    pub fn stale_marks(&self, list_age_secs: u64) -> warren_discovery_core::StaleMarks {
-        warren_discovery_core::stale_marks(list_age_secs, self.relays.iter().map(Relay::marks))
+    pub fn judge(
+        &self,
+        directory_keys: Option<Vec<[u8; 32]>>,
+        list_age_secs: u64,
+    ) -> warren_discovery_core::ListJudge {
+        let directory =
+            directory_keys.unwrap_or_else(|| self.relays.iter().map(Relay::endpoint_id).collect());
+        warren_discovery_core::ListJudge::new(
+            directory,
+            self.relays.iter().map(|r| (r.endpoint_id(), r.marks())),
+            list_age_secs,
+            false,
+        )
     }
 
     /// Builds a list from a vector of relays.

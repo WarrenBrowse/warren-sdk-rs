@@ -85,23 +85,34 @@ impl ExitQuery {
         self
     }
 
-    /// `true` if `relay` satisfies every constraint, its list's stale marks
-    /// being believed.
+    /// `true` if `relay` satisfies every constraint, judged with the relays
+    /// beside it in a list just read ([`crate::RelayList::judge`]).
     #[cfg(test)]
     pub(crate) fn matches(&self, relay: &Relay) -> bool {
-        self.matches_under(relay, warren_discovery_core::StaleMarks::Believed)
+        let list = crate::RelayList::new(vec![relay.clone()]);
+        let mut judged = list.judge(None, 0);
+        if relay.is_stale() {
+            // Alone, a stale relay is the whole fleet stale, which believes
+            // nothing: judge it beside a fresh neighbour instead.
+            let neighbour = Relay::new(
+                [!relay.endpoint_id()[0]; 32],
+                relay.exit_id(),
+                relay.addrs().to_vec(),
+                relay.location().clone(),
+                100,
+                true,
+            );
+            judged = crate::RelayList::new(vec![relay.clone(), neighbour]).judge(None, 0);
+        }
+        self.matches_under(relay, &judged)
     }
 
-    /// `true` if `relay` may be dialled under its list's `stale_marks` and
+    /// `true` if `relay` may be dialled under the list's `judge` and
     /// satisfies every constraint: the one place a selection reads the list's
     /// word on an exit.
     #[must_use]
-    pub(crate) fn matches_under(
-        &self,
-        relay: &Relay,
-        stale_marks: warren_discovery_core::StaleMarks,
-    ) -> bool {
-        if !relay.marks().candidacy(stale_marks).may_dial() {
+    pub(crate) fn matches_under(&self, relay: &Relay, judge: &crate::ListJudge) -> bool {
+        if !judge.candidacy(&relay.endpoint_id()).may_dial() {
             return false;
         }
         if !location_matches(&self.location, relay) {
@@ -222,9 +233,19 @@ mod tests {
     #[test]
     fn a_relay_is_a_candidate_only_while_active_weighted_and_not_stale() {
         let live = relay_with(&["127.0.0.1:443"], true);
+        // Judged beside a fresh neighbour of another key.
         let believed = |r: &Relay| {
-            r.marks()
-                .candidacy(warren_discovery_core::StaleMarks::Believed)
+            let neighbour = Relay::new(
+                [0x77; 32],
+                r.exit_id(),
+                r.addrs().to_vec(),
+                r.location().clone(),
+                100,
+                true,
+            );
+            crate::RelayList::new(vec![r.clone(), neighbour])
+                .judge(None, 0)
+                .candidacy(&r.endpoint_id())
         };
         assert_eq!(believed(&live), warren_discovery_core::Candidacy::Candidate);
         assert!(!believed(&relay_with(&["127.0.0.1:443"], false)).may_dial());

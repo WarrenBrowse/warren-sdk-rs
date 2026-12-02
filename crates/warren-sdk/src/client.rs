@@ -2055,9 +2055,10 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                 Box::pin(async move {
                     let (exits, expires_at, signed_at, generation) =
                         client.fetch_exits_with_expiry().await?;
-                    let directory = client.fetch_multihop_directory().await?;
+                    let directory = client.fetch_multihop_directory_full().await?;
                     Ok(crate::pin::Roster {
-                        directory,
+                        directory: directory.exits,
+                        directory_generation: directory.generation,
                         relays: exits.relays().to_vec(),
                         expires_at,
                         signed_at,

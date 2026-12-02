@@ -474,17 +474,21 @@ the pre-release `0.0.x` line.
   need at least half the active, weighted fleet fresh, the age runs from the
   first read of a signature and counts a device's sleep, and an exit known
   to serve is tried before one whose mark is not believed.
-- A pinned proxy judges an exit the directory names and the list does not
-  carry (dead past the API's 690 s window, or evicted) like a stale one, on
-  the contract's `Listing`: withdrawn under a young list with half the
-  directory's fleet listed fresh, unknown otherwise. It used to read absence
-  as withdrawn whatever the list, so an API stall past 690 s left every
-  pinned proxy waiting, and an absence read before the API became
-  unreachable kept a strict one off its pin until the list expired. A list
-  replaces the one held only when its `(generation, signed_at)` is greater
-  (`ListVersion`), a return to the pin asks `Candidacy::serves_a_return`,
-  `ExitSelector::stale_marks` says whether a selector believes its marks, and
-  a cached read saved later than now (`ListRead::from_saved_wall`) is unknown.
+- A pinned proxy judges the list over the signed directory with the
+  contract's `ListJudge`. An exit the directory names and the list does not
+  carry (dead past the API's 690 s window, or evicted) is withdrawn while the
+  list held shows at least half the fleet fresh, whatever its age and past
+  its expiry, and unknown only when most of the fleet is absent or stale in
+  the list itself, so an API stall past 690 s no longer leaves every pinned
+  proxy waiting while blocking the API never makes an evicted exit dialable.
+  Residual: during a genuine API stall an evicted exit the directory still
+  names can be dialled; a republished directory, adopted on its own
+  generation even beside a list that did not move, is the lasting eviction,
+  and a signed eviction marker is not built. A list replaces the one held only
+  when its `(generation, signed_at)` is greater (`ListVersion`), a return to
+  the pin asks `Candidacy::serves_a_return`, `ExitSelector::read_with_directory`
+  judges over the same fleet as the pin, and a cached read saved later than
+  now (`ListRead::from_saved_wall`) is unknown.
 - **Breaking**: `ExitSelector::new` takes a list whose read time is unknown,
   and believes none of its stale marks; `ExitSelector::read_at` takes the
   read time (`ListRead`), and `fetch_exits` returns a selector read at the

@@ -36,6 +36,17 @@ fn listed(tag: u8, active: bool) -> Relay {
     )
 }
 
+/// The list `relays` judged over `directory`, just read, past its signed
+/// expiry or not.
+fn judged(directory: &[VerifiedExit], relays: &[Relay], expired: bool) -> ListJudge {
+    ListJudge::new(
+        directory.iter().map(|e| e.exit_ed25519_pubkey),
+        relays.iter().map(|r| (r.endpoint_id(), r.marks())),
+        0,
+        expired,
+    )
+}
+
 fn nl() -> ExitPin {
     ExitPin::Location {
         country: "nl".to_owned(),
@@ -97,6 +108,7 @@ impl Served {
                     expires_at: u64::MAX,
                     signed_at: crate::pin::next_signed_at(),
                     generation: 1,
+                    directory_generation: 1,
                     directory: vec![exit(1, "NL"), exit(2, "DE")],
                     relays: vec![
                         listed(1, nl_active).with_stale(nl_stale),
@@ -127,10 +139,8 @@ fn only_exits_the_signed_list_keeps_active_are_servable_within_the_pin() {
 
     let picked = servable(
         &directory,
-        &relays,
         Some(&nl()),
-        true,
-        StaleMarks::Believed,
+        &judged(&directory, &relays, false),
         Need::Dial,
     );
 
@@ -266,10 +276,8 @@ fn a_list_past_its_signed_expiry_withdraws_nothing() {
     assert!(
         servable(
             &directory,
-            &relays,
             Some(&nl()),
-            true,
-            StaleMarks::Believed,
+            &judged(&directory, &relays, false),
             Need::Dial
         )
         .is_empty()
@@ -277,10 +285,8 @@ fn a_list_past_its_signed_expiry_withdraws_nothing() {
     assert_eq!(
         servable(
             &directory,
-            &relays,
             Some(&nl()),
-            false,
-            StaleMarks::Believed,
+            &judged(&directory, &relays, true),
             Need::Dial
         )
         .len(),
@@ -298,6 +304,7 @@ async fn a_strict_pin_is_dialled_when_the_list_withdrawing_it_has_expired() {
                 expires_at: 1,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             })
         })
     });
@@ -348,6 +355,7 @@ async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
                     expires_at: u64::MAX,
                     signed_at: crate::pin::next_signed_at(),
                     generation: 1,
+                    directory_generation: 1,
                     directory: vec![exit(1, "NL")],
                     relays: vec![listed(1, nl_active)],
                 })
@@ -386,6 +394,7 @@ async fn an_exit_that_cannot_resolve_names_is_skipped_without_a_host_resolver() 
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
                 directory: vec![no_dns, exit(2, "NL")],
                 relays: vec![listed(1, true), listed(2, true)],
             })
@@ -481,6 +490,7 @@ async fn a_failed_exit_goes_behind_a_live_one_of_the_pin_until_its_avoid_window_
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             })
         })
     });
@@ -512,6 +522,7 @@ async fn prefer_leaves_a_pinned_exit_for_its_own_country_first() {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             })
         })
     });
@@ -608,6 +619,7 @@ async fn blocked_rereads_cannot_keep_a_prefer_client_off_its_pin_past_the_lists_
                     expires_at: 2_000,
                     signed_at: crate::pin::next_signed_at(),
                     generation: 1,
+                    directory_generation: 1,
                 })
             })
         })
@@ -647,6 +659,7 @@ async fn an_exit_convicted_of_forwarding_nothing_goes_behind_a_live_one() {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             })
         })
     });
@@ -685,6 +698,7 @@ fn counted_list() -> (RosterFetch, Arc<AtomicUsize>) {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             })
         })
     });
@@ -755,10 +769,8 @@ fn an_exit_the_list_marks_stale_is_not_servable() {
 
     let picked = servable(
         &directory,
-        &relays,
         Some(&nl()),
-        true,
-        StaleMarks::Believed,
+        &judged(&directory, &relays, false),
         Need::Dial,
     );
 
@@ -1062,6 +1074,7 @@ fn the_same_stale_list(signed_at: u64) -> RosterFetch {
                 expires_at: u64::MAX,
                 signed_at,
                 generation: 1,
+                directory_generation: 1,
             })
         })
     })
@@ -1143,6 +1156,7 @@ async fn a_known_fresh_exit_of_the_pin_is_dialled_before_one_whose_mark_is_not_b
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             })
         })
     });
@@ -1171,6 +1185,7 @@ async fn two_signatures_served_in_turn_do_not_renew_a_stale_mark() {
                 expires_at: u64::MAX,
                 signed_at,
                 generation: 1,
+                directory_generation: 1,
             })
         })
     });
@@ -1210,6 +1225,7 @@ fn nl_read_as(first: (bool, u64, u64), later: (bool, u64, u64)) -> RosterFetch {
                 expires_at: u64::MAX,
                 signed_at,
                 generation,
+                directory_generation: 1,
             })
         })
     })
@@ -1276,6 +1292,7 @@ fn list_carrying(listed: &'static [u8], failing_after_first: bool) -> RosterFetc
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             })
         })
     })
@@ -1311,9 +1328,10 @@ async fn prefer_leaves_a_pin_a_young_list_dropped_among_live_exits() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_strict_client_dials_a_dropped_pin_again_once_that_list_has_aged_unread() {
-    // The API unreachable after a list that dropped the pin: the absence
-    // lapses with the window, as a stale mark does.
+async fn a_strict_client_never_dials_an_evicted_pin_while_the_api_is_blocked() {
+    // An operator evicted the pinned exit: the list dropped it at once, the
+    // directory still names it. Whoever blocks the API then keeps the client
+    // on that list: the absence must not age into a dial.
     let pinned = Arc::new(PinnedConnector::new(
         nl(),
         PinPolicy::Strict,
@@ -1326,12 +1344,69 @@ async fn a_strict_client_dials_a_dropped_pin_again_once_that_list_has_aged_unrea
     });
 
     assert!(
-        resolved_within(&mut pick, Duration::from_secs(STALE_MARK_MAX_AGE_SECS - 10))
+        resolved_within(&mut pick, Duration::from_secs(2 * 3_600))
             .await
-            .is_none()
+            .is_none(),
+        "the evicted pin was dialled once the list held had aged"
     );
-    let exit = resolved_within(&mut pick, Duration::from_secs(150))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_list_past_its_expiry_still_withdraws_an_exit_it_dropped() {
+    let fetch: RosterFetch = Arc::new(|| {
+        Box::pin(async {
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), exit(2, "DE")],
+                relays: vec![listed(2, true)],
+                expires_at: 1,
+                signed_at: crate::pin::next_signed_at(),
+                generation: 1,
+                directory_generation: 1,
+            })
+        })
+    });
+    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch));
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(10 * 60))
+            .await
+            .is_none(),
+        "an expired list withdraws nothing it lists, and still what it dropped"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_republished_directory_is_adopted_though_the_list_is_not_newer() {
+    // The lasting eviction: the operator republishes the directory with a
+    // new NL exit in place of the evicted one. The list beside it has not
+    // moved; the directory must be adopted on its own generation.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fetch: RosterFetch = Arc::new(move || {
+        let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            let (directory, directory_generation) = if first {
+                (vec![exit(1, "NL"), exit(2, "DE")], 1)
+            } else {
+                (vec![exit(3, "NL"), exit(2, "DE")], 2)
+            };
+            Ok(Roster {
+                directory,
+                relays: vec![listed(2, true), listed(3, true)],
+                expires_at: u64::MAX,
+                signed_at: 1_000,
+                generation: 1,
+                directory_generation,
+            })
+        })
+    });
+    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch));
+
+    let exit = tokio::time::timeout(Duration::from_secs(5 * 60), pinned.next_exit())
         .await
-        .expect("an aged absence is unknown, and unknown lets the pin be dialled");
-    assert_eq!(exit.country, "NL");
+        .expect("the republished directory's NL exit is dialled");
+    assert_eq!(exit.exit_id, [3; 16]);
 }

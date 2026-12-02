@@ -4914,6 +4914,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -5042,6 +5043,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move { Ok(roster) })
         })
@@ -5159,6 +5161,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -5216,6 +5219,7 @@ mod pinned_proxy {
             expires_at: u64::MAX,
             signed_at: crate::pin::next_signed_at(),
             generation: 1,
+            directory_generation: 1,
         };
         let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
             let roster = roster.clone();
@@ -5308,6 +5312,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move { Ok(roster) })
         })
@@ -5422,6 +5427,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move {
                 if slow {
@@ -5485,6 +5491,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -5547,6 +5554,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -5626,6 +5634,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move {
                 if !first {
@@ -5746,6 +5755,7 @@ mod pinned_proxy {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
+                directory_generation: 1,
             };
             Box::pin(async move { Ok(roster) })
         });

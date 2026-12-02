@@ -47,10 +47,16 @@
 //! a fallback stays there until a list read again serves the pin.
 //!
 //! An exit the signed directory names and the list no longer carries (dead
-//! past the API's 690 s window, or evicted) is judged like a stale mark
-//! ([`warren_discovery::Listing`]): withdrawn under a young list with half the
-//! directory's fleet listed fresh, unknown otherwise, so an API stall long
-//! enough to drop every exit walls no client.
+//! past the API's 690 s window, or evicted) is withdrawn while the list held
+//! shows at least half the directory's fleet fresh, whatever its age and past
+//! its expiry, so blocking the API never makes an evicted exit dialable; it is
+//! unknown only in the stall shape, a list where most of the fleet is absent
+//! or stale, so an API stall long enough to drop every exit walls no client.
+//! Both are the contract's [`ListJudge`]. Residual: during a genuine API
+//! stall an evicted exit the directory still names can be dialled; the
+//! lasting eviction is a republished directory, which is adopted on its own
+//! generation, and a signed eviction marker distinct from silence is not
+//! built.
 //!
 //! Assumption: a shared cache in front of the API (`public, max-age=60`) can
 //! hand out a list up to 60 s after it was signed, so the age is undercounted
@@ -93,7 +99,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
-use warren_discovery::{Candidacy, ListVersion, Listing, Relay, StaleMarks, VerifiedExit};
+use warren_discovery::{ListJudge, ListVersion, Relay, VerifiedExit};
 
 use crate::SdkError;
 
@@ -199,59 +205,36 @@ pub(crate) enum Need {
     Served,
 }
 
-/// The exits a pick may go to under the signed exit list `relays`: those of
-/// `directory` it lists (an exit it does not vouch for is never dialled),
-/// whose candidacy under the contract's rule meets `need` while the list's
-/// signature holds (`withdrawals`), within `pin` when given, highest weight
-/// first. `stale_marks` says whether the list's stale marks are believed
-/// ([`warren_discovery::stale_marks`]).
+/// The exits of the signed `directory` a pick may go to under the contract's
+/// judge of the signed exit list ([`ListJudge`]), within `pin` when given,
+/// highest weight first: `need` asks the judge's question for a datapath with
+/// no session ([`warren_discovery::Candidacy::may_dial`]) or for a return from a working
+/// fallback ([`warren_discovery::Candidacy::serves_a_return`]). An exit the list dropped is
+/// withdrawn while the list held shows most of the fleet fresh, whatever its
+/// age and past its expiry (an evicted exit must not become dialable to whoever
+/// blocks the API), and unknown only in the stall shape; a stale mark lapses
+/// with the API's 600 s window.
 #[must_use]
 pub(crate) fn servable(
     directory: &[VerifiedExit],
-    relays: &[Relay],
     pin: Option<&ExitPin>,
-    withdrawals: bool,
-    stale_marks: StaleMarks,
+    judge: &ListJudge,
     need: Need,
 ) -> Vec<VerifiedExit> {
-    let meets = |listing: Listing| {
-        let candidacy = listing.candidacy(stale_marks);
-        match need {
-            Need::Dial => candidacy.may_dial(),
-            Need::Served => candidacy.serves_a_return(),
-        }
-    };
-    let mut exits: Vec<VerifiedExit> = listings(directory, relays)
-        .into_iter()
-        .filter(|&(_, listing)| !withdrawals || meets(listing))
-        .map(|(exit, _)| exit)
+    let mut exits: Vec<VerifiedExit> = directory
+        .iter()
+        .filter(|e| {
+            let candidacy = judge.candidacy(&e.exit_ed25519_pubkey);
+            match need {
+                Need::Dial => candidacy.may_dial(),
+                Need::Served => candidacy.serves_a_return(),
+            }
+        })
         .filter(|e| pin.is_none_or(|p| p.matches(e)))
         .cloned()
         .collect();
     exits.sort_by(|a, b| b.weight.cmp(&a.weight));
     exits
-}
-
-/// What the signed exit list says of each exit the signed directory names:
-/// its marks, or [`Listing::Absent`] when the list does not carry it (dead past
-/// the API's stale window, or evicted).
-pub(crate) fn listings<'a>(
-    directory: &'a [VerifiedExit],
-    relays: &[Relay],
-) -> Vec<(&'a VerifiedExit, Listing)> {
-    let listed: std::collections::HashMap<[u8; 32], warren_discovery::NodeMarks> = relays
-        .iter()
-        .map(|r| (r.endpoint_id(), r.marks()))
-        .collect();
-    directory
-        .iter()
-        .map(|e| {
-            let listing = listed
-                .get(&e.exit_ed25519_pubkey)
-                .map_or(Listing::Absent, |marks| Listing::Listed(*marks));
-            (e, listing)
-        })
-        .collect()
 }
 
 /// One read of what the network serves: the verified directory and the
@@ -269,6 +252,9 @@ pub(crate) struct Roster {
     /// The list's generation, which the fetch never lets go below the
     /// highest one seen: with `signed_at`, the order in which lists are newer.
     pub generation: u64,
+    /// The signed directory's own generation: a directory republished
+    /// without an evicted exit is adopted by it, whatever the list's version.
+    pub directory_generation: u64,
 }
 
 impl Roster {
@@ -598,27 +584,21 @@ impl PinnedConnector {
         let Some(roster) = inner.roster.as_ref() else {
             return (Vec::new(), Vec::new());
         };
-        let withdrawals = (self.unix_now)() < roster.expires_at;
         let list_age = inner
             .roster_read
             .map_or(u64::MAX, |read| read.age_secs_at(self.read_now()));
-        let listed = listings(&roster.directory, &roster.relays);
-        // The fleet is what the directory names: a list that dropped most of
-        // it believes nothing.
-        let stale_marks =
-            warren_discovery::stale_marks(list_age, listed.iter().map(|&(_, listing)| listing));
-        let exits = servable(
-            &roster.directory,
-            &roster.relays,
-            pin,
-            withdrawals,
-            stale_marks,
-            need,
+        let judge = ListJudge::new(
+            roster.directory.iter().map(|e| e.exit_ed25519_pubkey),
+            roster.relays.iter().map(|r| (r.endpoint_id(), r.marks())),
+            list_age,
+            (self.unix_now)() >= roster.expires_at,
         );
-        let fresh = listed
+        let exits = servable(&roster.directory, pin, &judge, need);
+        let fresh = roster
+            .directory
             .iter()
-            .filter(|&&(_, listing)| listing.candidacy(stale_marks) == Candidacy::Candidate)
-            .map(|(exit, _)| exit.exit_id)
+            .filter(|e| judge.candidacy(&e.exit_ed25519_pubkey).serves_a_return())
+            .map(|e| e.exit_id)
             .collect();
         (
             crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns),
@@ -646,6 +626,15 @@ impl PinnedConnector {
                     .version()
                     .is_newer_than(inner.roster.as_ref().map(Roster::version))
                 {
+                    // The directory beside it has its own signature and
+                    // generation: a republished one (the eviction that
+                    // lasts) is adopted whatever the list's version.
+                    if let Some(held) = inner.roster.as_mut()
+                        && roster.directory_generation > held.directory_generation
+                    {
+                        held.directory = roster.directory;
+                        held.directory_generation = roster.directory_generation;
+                    }
                     return false;
                 }
                 inner.roster = Some(roster);

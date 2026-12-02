@@ -23,6 +23,9 @@ pub struct ExitSelector {
     relays: RelayList,
     /// When the list was read, for its stale marks; `None` when unknown.
     read: Option<crate::ListRead>,
+    /// The keys the signed directory names, when the host holds it: the
+    /// fleet the list is judged over. `None` judges the list over itself.
+    directory: Option<Vec<[u8; 32]>>,
 }
 
 impl ExitSelector {
@@ -31,11 +34,15 @@ impl ExitSelector {
     /// a list the caller read, or holds in a cache it knows the age of.
     #[must_use]
     pub fn new(relays: RelayList) -> Self {
-        Self { relays, read: None }
+        Self {
+            relays,
+            read: None,
+            directory: None,
+        }
     }
 
     /// Builds a selector over a list read at `read`: its stale marks are
-    /// believed while the list is young ([`crate::stale_marks`]), measured at
+    /// believed while the list is young ([`crate::ListJudge`]), measured at
     /// each selection, so a selector held for a long time ages with its list.
     ///
     /// `read` is when the list was actually read from the API:
@@ -50,17 +57,25 @@ impl ExitSelector {
         Self {
             relays,
             read: Some(read),
+            directory: None,
         }
     }
 
-    /// Whether the list's stale marks are believed now, at its age: what a
-    /// host passes to [`crate::NodeMarks::candidacy`] or
-    /// [`crate::Listing::candidacy`] for exits it judges itself (an unknown
-    /// read believes none).
+    /// [`Self::read_at`] judging the list over the exits the signed
+    /// directory names (`directory_keys`, their Ed25519 keys), as a pinned
+    /// proxy does: one fleet, so this selector and that proxy cannot disagree
+    /// on whether the list's marks are believed.
     #[must_use]
-    pub fn stale_marks(&self) -> crate::StaleMarks {
-        self.relays
-            .stale_marks(self.read.map_or(u64::MAX, |read| read.age_secs()))
+    pub fn read_with_directory(
+        relays: RelayList,
+        directory_keys: Vec<[u8; 32]>,
+        read: crate::ListRead,
+    ) -> Self {
+        Self {
+            relays,
+            read: Some(read),
+            directory: Some(directory_keys),
+        }
     }
 
     /// The relays a selection draws from: those `query` matches under the
@@ -68,17 +83,20 @@ impl ExitSelector {
     /// so an exit whose stale mark is merely not believed is tried after one
     /// known to serve.
     fn eligible(&self, query: &ExitQuery) -> Vec<&Relay> {
-        let marks = self.stale_marks();
+        let judge = self.relays.judge(
+            self.directory.clone(),
+            self.read.map_or(u64::MAX, |read| read.age_secs()),
+        );
         let matching: Vec<&Relay> = self
             .relays
             .relays()
             .iter()
-            .filter(|relay| query.matches_under(relay, marks))
+            .filter(|relay| query.matches_under(relay, &judge))
             .collect();
         let fresh: Vec<&Relay> = matching
             .iter()
             .copied()
-            .filter(|relay| relay.marks().candidacy(marks) == crate::Candidacy::Candidate)
+            .filter(|relay| judge.candidacy(&relay.endpoint_id()).serves_a_return())
             .collect();
         if fresh.is_empty() { matching } else { fresh }
     }
@@ -380,15 +398,18 @@ mod tests {
     }
 
     #[test]
-    fn a_selector_says_whether_its_stale_marks_are_believed() {
-        assert_eq!(
-            ExitSelector::new(dead_de_live_fr()).stale_marks(),
-            crate::StaleMarks::Ignored
-        );
-        assert_eq!(
-            ExitSelector::read_at(dead_de_live_fr(), crate::ListRead::now()).stale_marks(),
-            crate::StaleMarks::Believed
-        );
+    fn a_selector_given_the_directory_judges_the_list_over_the_same_fleet() {
+        // The directory names two more exits the list dropped: most of the
+        // fleet is gone, so the stale mark is not believed there, while the
+        // list alone would believe it.
+        let directory = vec![[1; 32], [2; 32], [3; 32], [4; 32]];
+
+        let list_only = ExitSelector::read_at(dead_de_live_fr(), crate::ListRead::now());
+        let over_directory =
+            ExitSelector::read_with_directory(dead_de_live_fr(), directory, crate::ListRead::now());
+
+        assert!(list_only.select(&ExitQuery::country("de")).is_err());
+        assert!(over_directory.select(&ExitQuery::country("de")).is_ok());
     }
 
     #[test]
