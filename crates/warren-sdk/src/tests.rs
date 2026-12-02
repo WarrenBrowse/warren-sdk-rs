@@ -150,9 +150,11 @@ async fn supervisor_reconnects_on_drop_keeping_a_stable_listener() {
                     let kill_tx = kill_tx.clone();
                     let cycles = Arc::clone(&cycles);
                     async move {
+                        // Counted before the test can see this cycle's kill
+                        // handle, which it reads the count after.
+                        cycles.fetch_add(1, Ordering::SeqCst);
                         let close = Arc::new(tokio::sync::Notify::new());
                         let _ = kill_tx.send(Arc::clone(&close));
-                        cycles.fetch_add(1, Ordering::SeqCst);
                         Ok::<_, SdkError>(EstablishedTunnel {
                             sink: ClosableSink { close },
                             local_ip: "10.66.0.2".parse().unwrap(),
@@ -457,9 +459,11 @@ async fn network_change_falls_back_to_redial_when_migration_dies() {
 
     let moved_at = std::time::Instant::now();
     *harness.source.lock().unwrap() = Some("198.51.100.20".parse().unwrap());
+    // The redial is over once the client holds its new datapath: the exit
+    // counts a handshake before the client has finished setting it up.
     let mut redialed = false;
     for _ in 0..300 {
-        if observed.accepts() >= 2 {
+        if harness.connects.load(Ordering::SeqCst) >= 2 {
             redialed = true;
             break;
         }
@@ -787,6 +791,12 @@ async fn supervisor_metrics_probe_reads_the_live_epoch_and_never_outlives_it() {
     let (state_tx, _state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
     let (metrics_tx, mut metrics_rx) = tokio::sync::watch::channel(None);
     let (kill_tx, mut kill_rx) = tokio::sync::mpsc::unbounded_channel();
+    // The redial after a dead epoch is immediate (the engine's first backoff
+    // draw is zero), so without a gate the supervisor can publish the next
+    // epoch's probe before this test reads the withdrawal: a watch keeps only
+    // the latest value. One permit, so the first dial runs and the redial
+    // waits.
+    let dial_gate = Arc::new(tokio::sync::Semaphore::new(1));
 
     let task = tokio::spawn(async move {
         supervise_proxy(
@@ -811,7 +821,12 @@ async fn supervisor_metrics_probe_reads_the_live_epoch_and_never_outlives_it() {
             },
             move || {
                 let kill_tx = kill_tx.clone();
+                let gate = Arc::clone(&dial_gate);
                 async move {
+                    gate.acquire()
+                        .await
+                        .expect("the dial gate stays open")
+                        .forget();
                     let close = Arc::new(tokio::sync::Notify::new());
                     let _ = kill_tx.send(Arc::clone(&close));
                     Ok::<_, SdkError>(EstablishedTunnel {
@@ -3104,6 +3119,13 @@ async fn supervise_datapath_starts_a_fresh_epoch_per_tunnel_and_stamps_it() {
     let ended = Arc::clone(&datapath.ended);
     let (state_tx, _state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
     let (forwarder_tx, mut forwarder_rx) = tokio::sync::watch::channel(None);
+    // The redial after a dead epoch is immediate (the engine's first backoff
+    // draw is zero), so without a gate the supervisor can publish the next
+    // forwarder before this test reads the cleared one: a watch keeps only
+    // the latest value. One permit, so the first dial runs and the redial
+    // waits for the test to let it.
+    let dial_gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let connect_gate = Arc::clone(&dial_gate);
 
     let task = tokio::spawn(async move {
         crate::supervisor::supervise_datapath(
@@ -3124,16 +3146,23 @@ async fn supervise_datapath_starts_a_fresh_epoch_per_tunnel_and_stamps_it() {
                 network_watch: None,
                 ..Default::default()
             },
-            move || async move {
-                Ok::<_, SdkError>(EstablishedTunnel {
-                    sink: ClosableSink {
-                        close: Arc::new(tokio::sync::Notify::new()),
-                    },
-                    local_ip: "10.66.0.2".parse().unwrap(),
-                    prefix: 24,
-                    gateway: "10.66.0.1".parse().unwrap(),
-                    ipv6: None,
-                })
+            move || {
+                let gate = Arc::clone(&connect_gate);
+                async move {
+                    gate.acquire()
+                        .await
+                        .expect("the dial gate stays open")
+                        .forget();
+                    Ok::<_, SdkError>(EstablishedTunnel {
+                        sink: ClosableSink {
+                            close: Arc::new(tokio::sync::Notify::new()),
+                        },
+                        local_ip: "10.66.0.2".parse().unwrap(),
+                        prefix: 24,
+                        gateway: "10.66.0.1".parse().unwrap(),
+                        ipv6: None,
+                    })
+                }
             },
             || {},
         )
@@ -3156,6 +3185,7 @@ async fn supervise_datapath_starts_a_fresh_epoch_per_tunnel_and_stamps_it() {
         None,
         "a dead datapath clears the forwarder"
     );
+    dial_gate.add_permits(1);
     assert_eq!(
         next_published(&mut forwarder_rx, budget).await,
         Some(2),
@@ -3897,6 +3927,14 @@ async fn held_listeners_keep_their_ports_and_credentials_across_a_full_teardown(
     assert_eq!(first.http_addr(), Some(http));
     assert_eq!(first.credentials().password(), creds.password());
     drop(first);
+    // Dropping the handle aborts its datapath, which lets go of the
+    // listeners when the runtime next polls it: until then it still serves.
+    // The gap starts when the listeners are released.
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), listeners.serve_lease())
+            .await
+            .expect("the dropped datapath releases the listeners"),
+    );
 
     // Between two datapaths no other process can take either port over.
     for held in [socks, http] {
