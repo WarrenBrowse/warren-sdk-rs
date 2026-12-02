@@ -77,7 +77,7 @@ use tokio::time::Instant;
 use crate::addr::{is_forwarded_addr, parse_warren_addr, warren_addrs, warren_transport_addr};
 use crate::bucket::Bucket;
 use crate::ingress::Ingress;
-use crate::probe::{ProbeKit, reaches};
+use crate::probe::{ProbeKit, Verdict, reaches};
 use crate::routes::Routes;
 use crate::selector::{PeerNames, Tier, tier_of_transport_addr};
 
@@ -544,6 +544,8 @@ pub(crate) struct Started {
     pub(crate) probes: Mutex<Vec<(EndpointId, SocketAddrV4)>>,
     /// Every announcement accepted, in the order the keeper applied it.
     pub(crate) announced: Mutex<Vec<(EndpointId, Option<SocketAddrV4>)>>,
+    /// Probe endpoints still closing after their verdict.
+    pub(crate) probes_closing: std::sync::atomic::AtomicUsize,
     pub(crate) dial_backs: std::sync::atomic::AtomicUsize,
     pub(crate) datagrams_dropped: std::sync::atomic::AtomicUsize,
 }
@@ -854,15 +856,22 @@ impl Keeper {
 
     /// Whether no probe of `claim` for `id` runs and none can start: the
     /// claim is no longer the peer's latest word, or its probe budget is
-    /// spent. Read under one lock, as the keeper plans a probe.
+    /// spent. Read under one lock, as the keeper plans a probe, and once
+    /// every probe endpoint has closed, its last datagram sent.
     #[cfg(test)]
     pub(crate) fn probing_settled(&self, id: EndpointId, claim: SocketAddrV4) -> bool {
         let state = self.state();
-        state.peers.get(&id).is_none_or(|peer| {
+        let settled = state.peers.get(&id).is_none_or(|peer| {
             peer.probing.is_none()
                 && (peer.announced != Some(claim)
                     || !peer.budgets.probes.has(Instant::now().into_std()))
-        })
+        });
+        settled
+            && self
+                .started
+                .probes_closing
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
     }
 
     #[cfg(test)]
@@ -1019,9 +1028,32 @@ pub(crate) struct KeeperTask {
     pub(crate) can_dial: watch::Receiver<bool>,
 }
 
+/// Counts a probe endpoint as closing until dropped.
+#[cfg(test)]
+struct ProbeClosing(Arc<Started>);
+
+#[cfg(test)]
+impl ProbeClosing {
+    fn open(started: &Arc<Started>) -> Self {
+        started
+            .probes_closing
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(Arc::clone(started))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProbeClosing {
+    fn drop(&mut self) {
+        self.0
+            .probes_closing
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// What a finished background job tells the task.
 pub(crate) enum Done {
-    Probe(EndpointId, SocketAddrV4, bool),
+    Probe(EndpointId, SocketAddrV4, Verdict),
     Regain(EndpointId),
     Control(EndpointId, Option<Connection>),
     Announce(EndpointId, Option<SocketAddrV4>, bool),
@@ -1088,6 +1120,8 @@ impl KeeperTask {
         let mut pending: HashMap<EndpointId, (Held, Instant)> = HashMap::new();
         let mut readers: JoinSet<()> = JoinSet::new();
         let mut jobs: JoinSet<Done> = JoinSet::new();
+        // Probe endpoints closing after their verdict was taken.
+        let mut closing: JoinSet<()> = JoinSet::new();
         // The last address announced, for change detection only: what an
         // announcement says is the address at the time it is sent.
         let mut last_announced: Option<SocketAddrV4> = None;
@@ -1139,9 +1173,10 @@ impl KeeperTask {
                 },
                 Some(done) = jobs.join_next(), if !jobs.is_empty() => {
                     if let Ok(done) = done {
-                        self.on_done(&mut readers, done);
+                        self.on_done(&mut readers, &mut closing, done);
                     }
                 }
+                Some(_) = closing.join_next(), if !closing.is_empty() => {}
                 Some(_) = readers.join_next(), if !readers.is_empty() => {}
                 _ = tick.tick() => {
                     // A move is announced and introduced; a tunnel gap that
@@ -1211,9 +1246,20 @@ impl KeeperTask {
         }
     }
 
-    fn on_done(&self, readers: &mut JoinSet<()>, done: Done) {
+    fn on_done(&self, readers: &mut JoinSet<()>, closing: &mut JoinSet<()>, done: Done) {
         match done {
-            Done::Probe(id, addr, reached) => self.keeper.probe_done(id, addr, reached),
+            Done::Probe(id, addr, verdict) => {
+                // Counted before the probe slot frees, so that no reader sees
+                // the probing over while its endpoint still has a close to send.
+                #[cfg(test)]
+                let closed = ProbeClosing::open(&self.keeper.started);
+                self.keeper.probe_done(id, addr, verdict.reached);
+                closing.spawn(async move {
+                    verdict.close().await;
+                    #[cfg(test)]
+                    drop(closed);
+                });
+            }
             Done::Regain(id) => {
                 if let Some(p) = self.keeper.state().peers.get_mut(&id) {
                     p.regain.busy = false;

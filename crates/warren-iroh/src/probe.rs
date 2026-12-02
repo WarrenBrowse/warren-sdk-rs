@@ -97,8 +97,31 @@ impl Drop for Registration {
     }
 }
 
-/// Whether a QUIC handshake with `peer` completes over `addr` alone.
-pub(crate) async fn reaches(kit: &ProbeKit, peer: EndpointId, addr: SocketAddrV4) -> bool {
+/// A probe's verdict, and its throwaway endpoint still to close.
+pub(crate) struct Verdict {
+    pub(crate) reached: bool,
+    endpoint: Option<Endpoint>,
+}
+
+impl Verdict {
+    const UNREACHED: Self = Self {
+        reached: false,
+        endpoint: None,
+    };
+
+    /// Closes the probe's endpoint, which waits out its handshake's drain:
+    /// 3 s for an unanswered one, more on a loaded host.
+    pub(crate) async fn close(self) {
+        if let Some(endpoint) = self.endpoint {
+            endpoint.close().await;
+        }
+    }
+}
+
+/// Whether a QUIC handshake with `peer` completes over `addr` alone. The
+/// verdict comes with the handshake: the endpoint that ran it is closed
+/// apart, so that the drain does not hold the peer's probe slot.
+pub(crate) async fn reaches(kit: &ProbeKit, peer: EndpointId, addr: SocketAddrV4) -> Verdict {
     let (tx, inbound) = mpsc::channel(PROBE_QUEUE);
     {
         let mut probes = kit
@@ -106,7 +129,7 @@ pub(crate) async fn reaches(kit: &ProbeKit, peer: EndpointId, addr: SocketAddrV4
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if probes.contains_key(&addr) {
-            return false;
+            return Verdict::UNREACHED;
         }
         probes.insert(addr, tx.clone());
     }
@@ -128,20 +151,20 @@ pub(crate) async fn reaches(kit: &ProbeKit, peer: EndpointId, addr: SocketAddrV4
         .bind()
         .await
     else {
-        return false;
+        return Verdict::UNREACHED;
     };
     let target = EndpointAddr::from_parts(peer, [warren_transport_addr(addr)]);
     let reached = matches!(
         tokio::time::timeout(PROBE_BUDGET, endpoint.connect(target, PATH_ALPN)).await,
         Ok(Ok(conn)) if conn.remote_id() == peer
     );
-    // The verdict is known: the probed address's datagrams go back to iroh
-    // at once, which a proven route needs. Closing the throwaway endpoint
-    // waits out its handshake's drain (3 s for an unanswered one, more on a
-    // loaded host) and must not hold the peer's probe slot meanwhile.
+    // The probed address's datagrams go back to iroh at once, which a
+    // proven route needs.
     drop(registration);
-    tokio::spawn(async move { endpoint.close().await });
-    reached
+    Verdict {
+        reached,
+        endpoint: Some(endpoint),
+    }
 }
 
 #[cfg(test)]
@@ -177,16 +200,16 @@ mod tests {
         });
         let peer = iroh::SecretKey::generate().public();
 
-        let reached = reaches(&kit, peer, silent_addr).await;
-        let verdict = Instant::now();
+        let verdict = reaches(&kit, peer, silent_addr).await;
+        let given = Instant::now();
 
-        assert!(!reached);
+        assert!(!verdict.reached);
         let started = first_heard.lock().unwrap().expect("the probe dialed");
         // The keeper holds the peer's probe slot until the verdict: closing
         // the throwaway endpoint, which waits out the unanswered handshake's
         // drain (3 s), is no part of it. Timed from the first datagram, as
         // binding the endpoint takes seconds on a loaded host.
-        let took = verdict - started;
+        let took = given - started;
         assert!(
             took < PROBE_BUDGET + Duration::from_secs(1),
             "the verdict came {took:?} after the handshake started"
