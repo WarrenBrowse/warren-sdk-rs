@@ -821,6 +821,7 @@ fn spawn_engine_inner(
         ipv6: config.ipv6,
         tcp_buffer_bytes: config.tcp_buffer_bytes,
         cmd_rx,
+        pending: VecDeque::new(),
         inbound,
         wake: Arc::clone(&wake),
         live_mtu,
@@ -855,6 +856,8 @@ struct Engine {
     /// Per-direction TCP socket buffer size, from [`NetstackConfig::tcp_buffer_bytes`].
     tcp_buffer_bytes: usize,
     cmd_rx: mpsc::UnboundedReceiver<Command>,
+    /// Commands the wait below took off `cmd_rx`, handled first next turn.
+    pending: VecDeque<Command>,
     inbound: mpsc::Receiver<Bytes>,
     wake: Arc<Notify>,
     /// Tracks the sink's live transmit budget (see [`crate::PacketSink::max_payload`]);
@@ -918,7 +921,25 @@ impl Engine {
 
         loop {
             self.refresh_mtu(&mut iface, now(base));
-            while let Ok(cmd) = self.cmd_rx.try_recv() {
+            // Nobody holds a connector any more and nothing opened through
+            // one is left: the netstack is over. Returning drops the frame
+            // channels, which ends the tasks that hold the sink, so an idle
+            // session under it is let go instead of kept alive for ever.
+            if self.cmd_rx.is_closed()
+                && self.cmd_rx.is_empty()
+                && self.pending.is_empty()
+                && self.conns.is_empty()
+                && self.resolvers.is_empty()
+                && self.udp_flows.is_empty()
+                && self.listeners.is_empty()
+            {
+                return;
+            }
+            while let Some(cmd) = self
+                .pending
+                .pop_front()
+                .or_else(|| self.cmd_rx.try_recv().ok())
+            {
                 match cmd {
                     Command::Open(c) => self.open(&mut iface, &mut sockets, c, now(base)),
                     Command::Resolve(c) => self.start_resolve(&mut sockets, c, now(base)),
@@ -983,6 +1004,12 @@ impl Engine {
             tokio::select! {
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(delay) => {}
+                // Wakes on a command, and on the last connector going away.
+                cmd = self.cmd_rx.recv(), if !self.cmd_rx.is_closed() => {
+                    if let Some(cmd) = cmd {
+                        self.pending.push_back(cmd);
+                    }
+                }
                 _ = tx.reserve(), if udp_backlog => {}
                 frame = self.inbound.recv() => {
                     match frame {
@@ -1607,7 +1634,15 @@ where
     let reader = Arc::clone(&sink);
     let reader_mtu = Arc::clone(&live_mtu);
     tokio::spawn(async move {
-        while let Ok(packet) = reader.recv_packet().await {
+        loop {
+            // The engine gone, nothing reads the frames: stop waiting for
+            // one, which an idle session may never bring, and let go of the
+            // sink.
+            let packet = tokio::select! {
+                packet = reader.recv_packet() => packet,
+                () = inbound_tx.closed() => break,
+            };
+            let Ok(packet) = packet else { break };
             reader_mtu.store(reader.max_payload(), Ordering::Relaxed);
             if inbound_tx.send(packet).await.is_err() {
                 break;
@@ -1787,6 +1822,7 @@ mod tests {
             ipv6: None,
             tcp_buffer_bytes: 4096,
             cmd_rx,
+            pending: VecDeque::new(),
             inbound: inbound_rx,
             wake: Arc::new(Notify::new()),
             live_mtu: None,
@@ -2087,6 +2123,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_netstack_nobody_uses_any_more_lets_go_of_its_idle_sink() {
+        // An ended epoch drops its connectors; the netstack must then let go
+        // of the sink, or an idle session it carries stays open for ever.
+        let sink = Arc::new(BudgetSink(Arc::new(AtomicUsize::new(1280))));
+        let config = NetstackConfig::new(
+            "10.66.0.2".parse().unwrap(),
+            16,
+            "10.66.0.1".parse().unwrap(),
+            1280,
+        );
+        let (connector, _alive) = spawn_over_sink(Arc::clone(&sink), config);
+        let held = Arc::downgrade(&sink);
+        drop(sink);
+
+        drop(connector);
+
+        let released = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while held.strong_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "the netstack still holds the sink");
+    }
+
+    #[tokio::test]
     async fn the_inner_mtu_follows_the_sink_budget() {
         let budget = Arc::new(AtomicUsize::new(1280));
         let config = NetstackConfig::new(
@@ -2228,6 +2290,7 @@ mod tests {
             ipv6: None,
             tcp_buffer_bytes: 4096,
             cmd_rx,
+            pending: VecDeque::new(),
             inbound: inbound_rx,
             wake: Arc::new(Notify::new()),
             live_mtu: Some(Arc::clone(&live_mtu)),
