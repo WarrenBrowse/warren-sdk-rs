@@ -26,10 +26,15 @@ pub struct ReqwestTransport {
 /// that keeps the addresses a TLS handshake proved, and dials an address it
 /// has no proof for only once the proven ones fail.
 pub trait AddressBook: reqwest::dns::Resolve {
-    /// A response for `host` came from `addr`: the TLS handshake there
-    /// verified the host's certificate.
+    /// A response for `host` came from `addr`: a TLS handshake there verified
+    /// a certificate for the URL's host, and the response headers followed.
+    /// That holds for every response because a transport with a book is built
+    /// HTTPS-only.
     fn reached(&self, host: &str, addr: std::net::SocketAddr);
-    /// No address the book gave for `host` took a connection.
+    /// The request for `host` failed with a connect-class error: no address
+    /// took the TCP connection, a TLS handshake failed (its certificate
+    /// verification included), the connect timeout ran out, or the book
+    /// itself answered the lookup with an error.
     fn unreachable(&self, host: &str);
 }
 
