@@ -38,12 +38,44 @@ impl ReqwestTransport {
         ))
     }
 
+    /// Builds a transport whose clients ask `resolver` for every host's
+    /// addresses instead of the system resolver. TLS is unchanged: SNI and
+    /// certificate verification still bind to the URL's host. For a caller
+    /// that must choose where its sockets connect, such as a VPN whose own
+    /// requests leave outside its tunnel and must not use an address the
+    /// tunnel's resolver could have answered.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_new`](Self::try_new).
+    pub fn try_with_resolver<R: reqwest::dns::Resolve + 'static>(
+        resolver: std::sync::Arc<R>,
+    ) -> Result<Self, TransportError> {
+        let shared: std::sync::Arc<dyn reqwest::dns::Resolve> = resolver;
+        Self::with_roots_and_resolver(
+            &rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+            Some(&shared),
+        )
+    }
+
     fn with_roots(roots: &rustls::RootCertStore) -> Result<Self, TransportError> {
+        Self::with_roots_and_resolver(roots, None)
+    }
+
+    fn with_roots_and_resolver(
+        roots: &rustls::RootCertStore,
+        resolver: Option<&std::sync::Arc<dyn reqwest::dns::Resolve>>,
+    ) -> Result<Self, TransportError> {
         let build = |sni: bool| -> Result<reqwest::Client, TransportError> {
-            reqwest::Client::builder()
+            let mut builder = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(15))
-                .use_preconfigured_tls(client_config(roots.clone(), sni)?)
+                .use_preconfigured_tls(client_config(roots.clone(), sni)?);
+            if let Some(resolver) = resolver {
+                builder =
+                    builder.dns_resolver(std::sync::Arc::new(SharedResolver(resolver.clone())));
+            }
+            builder
                 .build()
                 .map_err(|_| TransportError::Io("tls/http client initialization failed".to_owned()))
         };
@@ -69,6 +101,15 @@ impl ReqwestTransport {
 impl Default for ReqwestTransport {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One resolver shared by both clients.
+struct SharedResolver(std::sync::Arc<dyn reqwest::dns::Resolve>);
+
+impl reqwest::dns::Resolve for SharedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        self.0.resolve(name)
     }
 }
 
@@ -282,6 +323,57 @@ mod tests {
         let handshakes = two_requests(false).await;
 
         assert!(handshakes.iter().all(|seen| seen.sni.is_none()));
+    }
+
+    /// Answers every name with loopback on the test server's port, and counts.
+    struct LoopbackResolver {
+        lookups: std::sync::atomic::AtomicUsize,
+    }
+
+    impl reqwest::dns::Resolve for LoopbackResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(std::net::SocketAddr::from(
+                ([127, 0, 0, 1], 0),
+            )));
+            Box::pin(std::future::ready(Ok(addrs)))
+        }
+    }
+
+    /// A caller that must not use the system resolver (a VPN's own requests,
+    /// which leave outside its tunnel) hands the transport its own: every
+    /// address dialled comes from it, and TLS still binds to the URL's host.
+    #[tokio::test]
+    async fn a_resolver_handed_in_answers_every_lookup_and_tls_still_names_the_host() {
+        let (port, mut seen) = server().await;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(CA).unwrap())
+            .unwrap();
+        let resolver = Arc::new(LoopbackResolver {
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let shared: Arc<dyn reqwest::dns::Resolve> = resolver.clone();
+        let transport = ReqwestTransport::with_roots_and_resolver(&roots, Some(&shared)).unwrap();
+
+        let response = transport
+            .execute(HttpRequest {
+                method: Method::Get,
+                url: format!("https://localhost:{port}/"),
+                headers: Vec::new(),
+                body: Vec::new(),
+                use_sni: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            resolver.lookups.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(seen.recv().await.unwrap().sni.as_deref(), Some("localhost"));
     }
 
     #[test]
