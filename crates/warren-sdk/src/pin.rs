@@ -46,6 +46,12 @@
 //! no session dials its pin, after the exits of it known to serve, and one on
 //! a fallback stays there until a list read again serves the pin.
 //!
+//! An exit the signed directory names and the list no longer carries (dead
+//! past the API's 690 s window, or evicted) is judged like a stale mark
+//! ([`warren_discovery::Listing`]): withdrawn under a young list with half the
+//! directory's fleet listed fresh, unknown otherwise, so an API stall long
+//! enough to drop every exit walls no client.
+//!
 //! Assumption: a shared cache in front of the API (`public, max-age=60`) can
 //! hand out a list up to 60 s after it was signed, so the age is undercounted
 //! by up to that much.
@@ -87,7 +93,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
-use warren_discovery::{Candidacy, Relay, StaleMarks, VerifiedExit};
+use warren_discovery::{Candidacy, ListVersion, Listing, Relay, StaleMarks, VerifiedExit};
 
 use crate::SdkError;
 
@@ -208,25 +214,44 @@ pub(crate) fn servable(
     stale_marks: StaleMarks,
     need: Need,
 ) -> Vec<VerifiedExit> {
-    let meets = |r: &Relay| {
-        let candidacy = r.marks().candidacy(stale_marks);
+    let meets = |listing: Listing| {
+        let candidacy = listing.candidacy(stale_marks);
         match need {
             Need::Dial => candidacy.may_dial(),
-            Need::Served => candidacy == Candidacy::Candidate,
+            Need::Served => candidacy.serves_a_return(),
         }
     };
-    let mut exits: Vec<VerifiedExit> = directory
-        .iter()
-        .filter(|e| {
-            relays
-                .iter()
-                .any(|r| r.endpoint_id() == e.exit_ed25519_pubkey && (!withdrawals || meets(r)))
-        })
+    let mut exits: Vec<VerifiedExit> = listings(directory, relays)
+        .into_iter()
+        .filter(|&(_, listing)| !withdrawals || meets(listing))
+        .map(|(exit, _)| exit)
         .filter(|e| pin.is_none_or(|p| p.matches(e)))
         .cloned()
         .collect();
     exits.sort_by(|a, b| b.weight.cmp(&a.weight));
     exits
+}
+
+/// What the signed exit list says of each exit the signed directory names:
+/// its marks, or [`Listing::Absent`] when the list does not carry it (dead past
+/// the API's stale window, or evicted).
+pub(crate) fn listings<'a>(
+    directory: &'a [VerifiedExit],
+    relays: &[Relay],
+) -> Vec<(&'a VerifiedExit, Listing)> {
+    let listed: std::collections::HashMap<[u8; 32], warren_discovery::NodeMarks> = relays
+        .iter()
+        .map(|r| (r.endpoint_id(), r.marks()))
+        .collect();
+    directory
+        .iter()
+        .map(|e| {
+            let listing = listed
+                .get(&e.exit_ed25519_pubkey)
+                .map_or(Listing::Absent, |marks| Listing::Listed(*marks));
+            (e, listing)
+        })
+        .collect()
 }
 
 /// One read of what the network serves: the verified directory and the
@@ -244,6 +269,16 @@ pub(crate) struct Roster {
     /// The list's generation, which the fetch never lets go below the
     /// highest one seen: with `signed_at`, the order in which lists are newer.
     pub generation: u64,
+}
+
+impl Roster {
+    /// The list's version, for the contract's newer-than order.
+    fn version(&self) -> ListVersion {
+        ListVersion {
+            generation: self.generation,
+            signed_at: self.signed_at,
+        }
+    }
 }
 
 /// A signing time later than every one handed out before, for test lists.
@@ -567,8 +602,11 @@ impl PinnedConnector {
         let list_age = inner
             .roster_read
             .map_or(u64::MAX, |read| read.age_secs_at(self.read_now()));
+        let listed = listings(&roster.directory, &roster.relays);
+        // The fleet is what the directory names: a list that dropped most of
+        // it believes nothing.
         let stale_marks =
-            warren_discovery::stale_marks(list_age, roster.relays.iter().map(Relay::marks));
+            warren_discovery::stale_marks(list_age, listed.iter().map(|&(_, listing)| listing));
         let exits = servable(
             &roster.directory,
             &roster.relays,
@@ -577,17 +615,10 @@ impl PinnedConnector {
             stale_marks,
             need,
         );
-        let fresh_keys: std::collections::HashSet<[u8; 32]> = roster
-            .relays
+        let fresh = listed
             .iter()
-            .filter(|r| r.marks().candidacy(stale_marks) == Candidacy::Candidate)
-            .map(Relay::endpoint_id)
-            .collect();
-        let fresh = roster
-            .directory
-            .iter()
-            .filter(|e| fresh_keys.contains(&e.exit_ed25519_pubkey))
-            .map(|e| e.exit_id)
+            .filter(|&&(_, listing)| listing.candidacy(stale_marks) == Candidacy::Candidate)
+            .map(|(exit, _)| exit.exit_id)
             .collect();
         (
             crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns),
@@ -611,9 +642,10 @@ impl PinnedConnector {
                 // two in turn, and keep the marks young until they expire.
                 // Being older, such a list would also carry older drains. It
                 // counts as no fresh read.
-                if inner.roster.as_ref().is_some_and(|held| {
-                    (roster.generation, roster.signed_at) <= (held.generation, held.signed_at)
-                }) {
+                if !roster
+                    .version()
+                    .is_newer_than(inner.roster.as_ref().map(Roster::version))
+                {
                     return false;
                 }
                 inner.roster = Some(roster);

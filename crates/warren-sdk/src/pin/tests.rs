@@ -1260,3 +1260,78 @@ async fn a_newer_generation_signed_by_a_clock_stepped_back_is_accepted() {
         .expect("the undrain in the newer generation is read");
     assert_eq!(exit.country, "NL");
 }
+
+/// The directory names NL and DE; the list carries `listed` of them, live.
+fn list_carrying(listed: &'static [u8], failing_after_first: bool) -> RosterFetch {
+    let reads = Arc::new(AtomicUsize::new(0));
+    Arc::new(move || {
+        let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if failing_after_first && !first {
+                return Err(SdkError::NoMultihopExit);
+            }
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), exit(2, "DE")],
+                relays: listed.iter().map(|&tag| listed_exit(tag)).collect(),
+                expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
+                generation: 1,
+            })
+        })
+    })
+}
+
+fn listed_exit(tag: u8) -> Relay {
+    listed(tag, true)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_api_stall_that_dropped_every_exit_from_the_list_moves_no_pinned_client() {
+    // Past 690 s of stall the list carries nothing the directory names: an
+    // absence of everything says the API stalled (2026-08-29), not that the
+    // exits are gone.
+    for policy in [PinPolicy::Strict, PinPolicy::Prefer] {
+        let pinned = PinnedConnector::new(nl(), policy, false, list_carrying(&[], false));
+
+        let exit = tokio::time::timeout(Duration::from_secs(60), pinned.next_exit())
+            .await
+            .expect("the pin is dialled");
+
+        assert_eq!(exit.country, "NL", "{policy:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefer_leaves_a_pin_a_young_list_dropped_among_live_exits() {
+    // Dead past 690 s, or evicted: the list no longer carries it, the
+    // directory still names it.
+    let pinned = PinnedConnector::new(nl(), PinPolicy::Prefer, false, list_carrying(&[2], false));
+
+    assert_eq!(pinned.next_exit().await.country, "DE");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strict_client_dials_a_dropped_pin_again_once_that_list_has_aged_unread() {
+    // The API unreachable after a list that dropped the pin: the absence
+    // lapses with the window, as a stale mark does.
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        list_carrying(&[2], true),
+    ));
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(STALE_MARK_MAX_AGE_SECS - 10))
+            .await
+            .is_none()
+    );
+    let exit = resolved_within(&mut pick, Duration::from_secs(150))
+        .await
+        .expect("an aged absence is unknown, and unknown lets the pin be dialled");
+    assert_eq!(exit.country, "NL");
+}

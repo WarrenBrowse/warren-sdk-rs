@@ -474,6 +474,17 @@ the pre-release `0.0.x` line.
   need at least half the active, weighted fleet fresh, the age runs from the
   first read of a signature and counts a device's sleep, and an exit known
   to serve is tried before one whose mark is not believed.
+- A pinned proxy judges an exit the directory names and the list does not
+  carry (dead past the API's 690 s window, or evicted) like a stale one, on
+  the contract's `Listing`: withdrawn under a young list with half the
+  directory's fleet listed fresh, unknown otherwise. It used to read absence
+  as withdrawn whatever the list, so an API stall past 690 s left every
+  pinned proxy waiting, and an absence read before the API became
+  unreachable kept a strict one off its pin until the list expired. A list
+  replaces the one held only when its `(generation, signed_at)` is greater
+  (`ListVersion`), a return to the pin asks `Candidacy::serves_a_return`,
+  `ExitSelector::stale_marks` says whether a selector believes its marks, and
+  a cached read saved later than now (`ListRead::from_saved_wall`) is unknown.
 - **Breaking**: `ExitSelector::new` takes a list whose read time is unknown,
   and believes none of its stale marks; `ExitSelector::read_at` takes the
   read time (`ListRead`), and `fetch_exits` returns a selector read at the

@@ -53,14 +53,22 @@ impl ExitSelector {
         }
     }
 
+    /// Whether the list's stale marks are believed now, at its age: what a
+    /// host passes to [`crate::NodeMarks::candidacy`] or
+    /// [`crate::Listing::candidacy`] for exits it judges itself (an unknown
+    /// read believes none).
+    #[must_use]
+    pub fn stale_marks(&self) -> crate::StaleMarks {
+        self.relays
+            .stale_marks(self.read.map_or(u64::MAX, |read| read.age_secs()))
+    }
+
     /// The relays a selection draws from: those `query` matches under the
     /// list's stale marks now, the known-fresh ones only when there are any,
     /// so an exit whose stale mark is merely not believed is tried after one
     /// known to serve.
     fn eligible(&self, query: &ExitQuery) -> Vec<&Relay> {
-        let marks = self
-            .relays
-            .stale_marks(self.read.map_or(u64::MAX, |read| read.age_secs()));
+        let marks = self.stale_marks();
         let matching: Vec<&Relay> = self
             .relays
             .relays()
@@ -369,6 +377,18 @@ mod tests {
         let old = ExitSelector::read_at(dead_de_live_fr(), long_ago);
 
         assert!(old.select(&ExitQuery::country("de")).is_ok());
+    }
+
+    #[test]
+    fn a_selector_says_whether_its_stale_marks_are_believed() {
+        assert_eq!(
+            ExitSelector::new(dead_de_live_fr()).stale_marks(),
+            crate::StaleMarks::Ignored
+        );
+        assert_eq!(
+            ExitSelector::read_at(dead_de_live_fr(), crate::ListRead::now()).stale_marks(),
+            crate::StaleMarks::Believed
+        );
     }
 
     #[test]
