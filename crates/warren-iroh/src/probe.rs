@@ -40,6 +40,9 @@ const PROBE_QUEUE: usize = 64;
 struct ProbePlane {
     sender: mpsc::Sender<(Bytes, SocketAddrV4)>,
     inbound: mpsc::Receiver<(Bytes, SocketAddrV4)>,
+    /// Keeps `inbound` open once the registration is gone, so the endpoint
+    /// closing after the verdict reads silence, not a closed socket.
+    _open: mpsc::Sender<(Bytes, SocketAddrV4)>,
     public: watch::Receiver<Option<SocketAddrV4>>,
     budget: watch::Receiver<Option<usize>>,
 }
@@ -105,12 +108,13 @@ pub(crate) async fn reaches(kit: &ProbeKit, peer: EndpointId, addr: SocketAddrV4
         if probes.contains_key(&addr) {
             return false;
         }
-        probes.insert(addr, tx);
+        probes.insert(addr, tx.clone());
     }
-    let _registration = Registration(Arc::clone(&kit.probes), addr);
+    let registration = Registration(Arc::clone(&kit.probes), addr);
     let plane = ProbePlane {
         sender: kit.sender.clone(),
         inbound,
+        _open: tx,
         public: kit.public.clone(),
         budget: kit.budget.clone(),
     };
@@ -131,6 +135,61 @@ pub(crate) async fn reaches(kit: &ProbeKit, peer: EndpointId, addr: SocketAddrV4
         tokio::time::timeout(PROBE_BUDGET, endpoint.connect(target, PATH_ALPN)).await,
         Ok(Ok(conn)) if conn.remote_id() == peer
     );
-    endpoint.close().await;
+    // The verdict is known: the probed address's datagrams go back to iroh
+    // at once, which a proven route needs. Closing the throwaway endpoint
+    // waits out its handshake's drain (3 s for an unanswered one, more on a
+    // loaded host) and must not hold the peer's probe slot meanwhile.
+    drop(registration);
+    tokio::spawn(async move { endpoint.close().await });
     reached
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{PROBE_BUDGET, ProbeKit, reaches};
+    use crate::plane::DatagramPlane;
+    use crate::sim::{FULL_BUDGET, SimNet};
+    use crate::transport::WarrenTransport;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_nobody_answers_gives_its_verdict_when_its_budget_runs_out() {
+        let net = SimNet::new();
+        let (socket, _handle) = net.socket(Ipv4Addr::new(51, 15, 20, 1), true, FULL_BUDGET);
+        let transport = WarrenTransport::new(socket);
+        let kit = ProbeKit::of(&transport);
+        // A host that reads the probe's handshake and never answers it.
+        let (mut silent, _silent_handle) =
+            net.socket(Ipv4Addr::new(95, 216, 30, 1), true, FULL_BUDGET);
+        let silent_addr = (*silent.watch_public_addr().borrow()).expect("silent address");
+        let first_heard = Arc::new(Mutex::new(None));
+        let heard = Arc::clone(&first_heard);
+        tokio::spawn(async move {
+            while std::future::poll_fn(|cx| silent.poll_recv_from(cx))
+                .await
+                .is_some()
+            {
+                heard.lock().unwrap().get_or_insert_with(Instant::now);
+            }
+        });
+        let peer = iroh::SecretKey::generate().public();
+
+        let reached = reaches(&kit, peer, silent_addr).await;
+        let verdict = Instant::now();
+
+        assert!(!reached);
+        let started = first_heard.lock().unwrap().expect("the probe dialed");
+        // The keeper holds the peer's probe slot until the verdict: closing
+        // the throwaway endpoint, which waits out the unanswered handshake's
+        // drain (3 s), is no part of it. Timed from the first datagram, as
+        // binding the endpoint takes seconds on a loaded host.
+        let took = verdict - started;
+        assert!(
+            took < PROBE_BUDGET + Duration::from_secs(1),
+            "the verdict came {took:?} after the handshake started"
+        );
+    }
 }
