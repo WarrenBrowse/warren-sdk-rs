@@ -511,6 +511,8 @@ impl WarrenClientBuilder {
             server_key_store: self.server_key_store,
             rtt_cache: Arc::new(Mutex::new(RttCache::new())),
             stand_aside_api_base,
+            #[cfg(test)]
+            drain_fraction: None,
         })
     }
 }
@@ -574,6 +576,9 @@ pub struct WarrenClient<T> {
     /// The API base a supervised proxy checks the host route against, when it
     /// was built to stand aside behind a system Warren tunnel.
     pub(crate) stand_aside_api_base: Option<String>,
+    /// Pins the drain spread's draw, for a test that must see the spread.
+    #[cfg(test)]
+    pub(crate) drain_fraction: Option<fn() -> f64>,
 }
 
 impl WarrenClient<()> {
@@ -1809,6 +1814,7 @@ impl<T: HttpTransport> WarrenClient<T> {
         let pump_stats = std::sync::Arc::new(warren_net::PumpStats::default());
         let datapath_stats = std::sync::Arc::clone(&pump_stats);
         let (state_tx, state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+        let drain_fraction = self.drain_fraction();
         let (forwarder_tx, forwarder_rx) = tokio::sync::watch::channel(None);
         let (addressing_tx, addressing_rx) = tokio::sync::watch::channel(None);
         let (metrics_tx, metrics_rx) = tokio::sync::watch::channel(None);
@@ -1845,6 +1851,7 @@ impl<T: HttpTransport> WarrenClient<T> {
                     // failing that, redials at once.
                     network_watch: Some(crate::supervisor::NetworkWatch::system()),
                     migration,
+                    drain_fraction,
                 },
                 connect,
                 on_drain,
@@ -1888,6 +1895,7 @@ impl<T: HttpTransport> WarrenClient<T> {
         let credentials = listeners.credentials().clone();
 
         let (state_tx, state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+        let drain_fraction = self.drain_fraction();
         let (pin_state_rx, follow) = crate::pin::follow_unpinned(state_rx.clone());
         let pin_task = tokio::spawn(follow);
         let (forwarder_tx, forwarder_rx) = tokio::sync::watch::channel(None);
@@ -1967,6 +1975,7 @@ impl<T: HttpTransport> WarrenClient<T> {
                         ),
                         ..crate::supervisor::MigrationPolicy::default()
                     },
+                    drain_fraction,
                 },
                 connect,
                 on_drain,
@@ -1990,6 +1999,24 @@ impl<T: HttpTransport> WarrenClient<T> {
             pin_task: Some(pin_task),
             task,
         })
+    }
+}
+
+impl<T> WarrenClient<T> {
+    /// The draw a supervised datapath spreads a drain reconnect with.
+    fn drain_fraction(&self) -> crate::supervisor::DrainFraction {
+        #[cfg(test)]
+        if let Some(fraction) = self.drain_fraction {
+            return crate::supervisor::DrainFraction(fraction);
+        }
+        crate::supervisor::DrainFraction::default()
+    }
+
+    /// This client spreading every drain reconnect with `fraction`.
+    #[cfg(test)]
+    pub(crate) fn with_drain_fraction(mut self, fraction: fn() -> f64) -> Self {
+        self.drain_fraction = Some(fraction);
+        self
     }
 }
 

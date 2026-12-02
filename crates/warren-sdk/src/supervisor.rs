@@ -1589,6 +1589,18 @@ pub(crate) struct EpochGuards {
     pub(crate) pre_migrate: Option<PreMigrateGate>,
     pub(crate) network_watch: Option<NetworkWatch>,
     pub(crate) migration: MigrationPolicy,
+    pub(crate) drain_fraction: DrainFraction,
+}
+
+/// The draw that spreads a drain reconnect over its window: the engine's
+/// anti-stampede jitter, which a test pins to see the whole spread.
+#[derive(Clone, Copy)]
+pub(crate) struct DrainFraction(pub(crate) fn() -> f64);
+
+impl Default for DrainFraction {
+    fn default() -> Self {
+        Self(warren_transport::drain_policy::stampede_fraction)
+    }
 }
 
 /// Which of the supervisor's four independent epoch enders won the race.
@@ -2084,6 +2096,7 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
         mut pre_migrate,
         mut network_watch,
         migration,
+        drain_fraction,
     } = guards;
     // The engine redial policy: the shared full-jitter schedule (so many
     // clients losing the same exit at once do not reconnect in a synchronized
@@ -2396,7 +2409,7 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                     // Proactive drain reconnect: the engine drain policy
                     // (deadline-aware jitter) spreads the herd exactly like the
                     // app reactor, never a local backoff schedule.
-                    tokio::time::sleep(drain_spread(&advisory)).await;
+                    tokio::time::sleep(drain_spread(&advisory, drain_fraction)).await;
                 } else {
                     // The engine redial verdict: a healthy run resets the
                     // schedule and reconnects at once; a flap (died almost
@@ -2483,7 +2496,10 @@ async fn sleep_unless_woken(delay: std::time::Duration, wake: &tokio::sync::Noti
 /// Anti-stampede spread before the proactive drain reconnect: the engine
 /// drain policy (deadline-aware jitter bounded by the hard-close), so SDK
 /// clients spread exactly like the app's drain reactor.
-fn drain_spread(advisory: &warren_transport::DrainAdvisory) -> std::time::Duration {
+fn drain_spread(
+    advisory: &warren_transport::DrainAdvisory,
+    fraction: DrainFraction,
+) -> std::time::Duration {
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2491,7 +2507,7 @@ fn drain_spread(advisory: &warren_transport::DrainAdvisory) -> std::time::Durati
     warren_transport::drain_policy::jitter_delay(
         advisory.deadline_unix_secs,
         now_unix,
-        warren_transport::drain_policy::stampede_fraction(),
+        (fraction.0)(),
     )
 }
 
@@ -2839,13 +2855,19 @@ mod drain_tests {
             deadline_unix_secs: now + 3,
             reason_code: 0,
         };
-        assert_eq!(drain_spread(&imminent), Duration::ZERO);
+        assert_eq!(
+            drain_spread(&imminent, DrainFraction::default()),
+            Duration::ZERO
+        );
         // Soft drain: the spread must stay under the engine jitter cap.
         let soft = DrainAdvisory {
             deadline_unix_secs: u64::MAX,
             reason_code: 0,
         };
-        assert!(drain_spread(&soft) <= warren_transport::drain_policy::MAX_JITTER);
+        assert!(
+            drain_spread(&soft, DrainFraction::default())
+                <= warren_transport::drain_policy::MAX_JITTER
+        );
     }
 
     #[tokio::test]

@@ -3222,7 +3222,8 @@ async fn a_dead_epoch_reads_as_reconnecting_through_the_redial_backoff() {
     let kill = Arc::clone(&datapath.kill);
     let (state_tx, state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
     let (forwarder_tx, mut forwarder_rx) = tokio::sync::watch::channel(None);
-    let dial_gate = Arc::new(tokio::sync::Semaphore::new(2));
+    // One dial at a time, so no publication is overwritten before it is read.
+    let dial_gate = Arc::new(tokio::sync::Semaphore::new(1));
     let connect_gate = Arc::clone(&dial_gate);
     let task = tokio::spawn(async move {
         crate::supervisor::supervise_datapath(
@@ -3270,6 +3271,7 @@ async fn a_dead_epoch_reads_as_reconnecting_through_the_redial_backoff() {
     // The first flap redials at once; the second backs off.
     kill.notify_one();
     assert_eq!(next_published(&mut forwarder_rx, budget).await, None);
+    dial_gate.add_permits(1);
     assert_eq!(next_published(&mut forwarder_rx, budget).await, Some(2));
 
     kill.notify_one();
@@ -5579,20 +5581,27 @@ mod pinned_proxy {
         .is_some()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_drained_session_carries_its_flows_through_the_spread_and_is_closed_when_the_dial_starts()
-     {
-        // A drained exit serves until its deadline: an established flow keeps
-        // answering through the drain spread, and once the redial starts
-        // nothing is left open toward the exit, however long the dial takes.
+    /// A pinned proxy on a draining exit `a` that also lists `b`, spreading
+    /// drain reconnects over their whole window, with an echo flow through
+    /// `a` and the epoch's forwarder held as a host may hold it: the old
+    /// netstack, and the sink under it, outlive the epoch whatever its
+    /// sockets do, so only an explicit close ends the session.
+    async fn drained_proxy_with_a_flow(
+        tag: u8,
+    ) -> (
+        SupervisedProxyHandle,
+        warren_test_support::NetstackExitControl,
+        tokio::net::TcpStream,
+        crate::proxy::ProxyForwarder,
+    ) {
         let (a_addr, a_keys, a) = warren_test_support::spawn_draining_netstack_exit(
-            ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]),
-            [0x71; 16],
+            ed25519_dalek::SigningKey::from_bytes(&[tag; 32]),
+            [tag; 16],
         )
         .await;
         let (b_addr, b_keys, _b) = warren_test_support::spawn_observed_multihop_exit(
-            ed25519_dalek::SigningKey::from_bytes(&[0x72; 32]),
-            [0x72; 16],
+            ed25519_dalek::SigningKey::from_bytes(&[tag + 1; 32]),
+            [tag + 1; 16],
             true,
         )
         .await;
@@ -5617,7 +5626,7 @@ mod pinned_proxy {
             })
         });
         let listeners = socks_only_listeners().await;
-        let handle = std::sync::Arc::new(test_client())
+        let handle = std::sync::Arc::new(test_client().with_drain_fraction(|| 1.0))
             .start_pinned_with(
                 crate::ExitPin::Location {
                     country: "zz".to_owned(),
@@ -5631,6 +5640,11 @@ mod pinned_proxy {
             .await
             .expect("the listeners bind");
         assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(10)).await);
+        let held = handle
+            .forwarder_rx
+            .borrow()
+            .clone()
+            .expect("the epoch publishes its forwarder");
         let mut stream = warren_net::socks5_connect(
             handle.local_addr(),
             handle.credentials(),
@@ -5642,25 +5656,37 @@ mod pinned_proxy {
         .await
         .expect("an echo flow through the exit");
         assert!(echoes(&mut stream).await);
+        (handle, a, stream, held)
+    }
 
-        // A deadline 7 s ahead: a spread of up to 2 s past the safety margin.
-        let now_unix = std::time::SystemTime::now()
+    /// Unix seconds now.
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
-            .as_secs();
-        a.drain(now_unix + 7);
+            .as_secs()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_session_carries_its_flows_through_the_spread_and_is_closed_when_the_dial_starts()
+     {
+        // A drained exit serves until its deadline: an established flow keeps
+        // answering through the whole drain spread, and once the redial
+        // starts nothing is left open toward the exit, however long the dial
+        // takes.
+        let (handle, a, mut stream, _held) = drained_proxy_with_a_flow(0x71).await;
+
+        // A deadline 7 s ahead and the draw pinned at 1: a 2 s spread.
+        a.drain(unix_now() + 7);
         assert!(reaches_state(&handle, ConnectionState::Draining, Duration::from_secs(5)).await);
+        let mut answered = 0;
         while handle.state() == ConnectionState::Draining {
-            if !echoes(&mut stream).await {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                assert_ne!(
-                    handle.state(),
-                    ConnectionState::Draining,
-                    "the flow stopped answering during the spread"
-                );
+            if echoes(&mut stream).await {
+                answered += 1;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        assert!(answered >= 3, "{answered} echoes during the spread");
 
         tokio::time::timeout(Duration::from_secs(1), async {
             while a.open() > 0 {
@@ -5670,6 +5696,24 @@ mod pinned_proxy {
         .await
         .expect("nothing is left open toward the drained exit once the dial starts");
         assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(15)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxy_dropped_during_a_drain_spread_leaves_nothing_open() {
+        let (handle, a, mut stream, _held) = drained_proxy_with_a_flow(0x73).await;
+        a.drain(unix_now() + 7);
+        assert!(reaches_state(&handle, ConnectionState::Draining, Duration::from_secs(5)).await);
+        assert!(echoes(&mut stream).await, "the spread has begun");
+
+        drop(handle);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while a.open() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stopped supervisor closed the session it had left");
     }
 
     #[tokio::test(flavor = "multi_thread")]

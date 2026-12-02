@@ -574,17 +574,17 @@ impl PinnedConnector {
             stale_marks,
             need,
         );
-        let fresh = roster
+        let fresh_keys: std::collections::HashSet<[u8; 32]> = roster
             .relays
             .iter()
             .filter(|r| r.marks().candidacy(stale_marks) == Candidacy::Candidate)
-            .filter_map(|r| {
-                roster
-                    .directory
-                    .iter()
-                    .find(|e| e.exit_ed25519_pubkey == r.endpoint_id())
-                    .map(|e| e.exit_id)
-            })
+            .map(Relay::endpoint_id)
+            .collect();
+        let fresh = roster
+            .directory
+            .iter()
+            .filter(|e| fresh_keys.contains(&e.exit_ed25519_pubkey))
+            .map(|e| e.exit_id)
             .collect();
         (
             crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns),
@@ -592,23 +592,28 @@ impl PinnedConnector {
         )
     }
 
-    /// Re-reads the list; `true` when the read succeeded.
+    /// Re-reads the list; `true` when it brought a newer signed list.
     async fn refresh(&self, inner: &mut Inner) -> bool {
         self.roster_due.store(false, Ordering::SeqCst);
         inner.read_at = Some(Instant::now());
         match tokio::time::timeout(ROSTER_FETCH_WAIT, (self.fetch)()).await {
             Ok(Ok(roster)) => {
-                // The same signature read again is the same word: whoever can
-                // answer the API could otherwise re-serve one stale-marked
-                // list and keep its marks young until it expires.
-                let renewed = inner
+                // Only a newer signature is a newer word. A list signed no
+                // later than the one held is kept out, so the held list is
+                // always the newest seen and its age only renews above it:
+                // whoever can answer the API could otherwise re-serve one
+                // stale-marked list, or two in turn, and keep the marks young
+                // until they expire. Being older, such a list would also
+                // carry older drains. It counts as no fresh read.
+                if inner
                     .roster
                     .as_ref()
-                    .is_none_or(|held| roster.signed_at > held.signed_at);
-                if renewed || inner.roster_read.is_none() {
-                    inner.roster_read = Some(self.read_now());
+                    .is_some_and(|held| roster.signed_at <= held.signed_at)
+                {
+                    return false;
                 }
                 inner.roster = Some(roster);
+                inner.roster_read = Some(self.read_now());
                 true
             }
             Ok(Err(e)) => {

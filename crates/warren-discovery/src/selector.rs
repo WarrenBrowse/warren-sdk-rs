@@ -37,6 +37,14 @@ impl ExitSelector {
     /// Builds a selector over a list read at `read`: its stale marks are
     /// believed while the list is young ([`crate::stale_marks`]), measured at
     /// each selection, so a selector held for a long time ages with its list.
+    ///
+    /// `read` is when the list was actually read from the API:
+    /// [`ListRead::now`](crate::ListRead::now) right after a fetch,
+    /// [`ListRead::from_saved_wall`](crate::ListRead::from_saved_wall) for a
+    /// list loaded from a cache, with the wall-clock time saved beside it
+    /// when it was read. A host that caches the list must persist that time
+    /// with it: a cached list read at `now` would look young, and keep its
+    /// marks believed for another window after every load.
     #[must_use]
     pub fn read_at(relays: RelayList, read: crate::ListRead) -> Self {
         Self {

@@ -1139,3 +1139,44 @@ async fn a_known_fresh_exit_of_the_pin_is_dialled_before_one_whose_mark_is_not_b
 
     assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn two_signatures_served_in_turn_do_not_renew_a_stale_mark() {
+    // Two validly signed lists of one generation, both marking the pin
+    // stale, served in turn: the older one read again must not make the
+    // newer one look new on the read after.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let fetch: RosterFetch = Arc::new(move || {
+        let signed_at = if counted.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+            1_000
+        } else {
+            2_000
+        };
+        Box::pin(async move {
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), exit(2, "DE")],
+                relays: vec![listed(1, true).with_stale(true), listed(2, true)],
+                expires_at: u64::MAX,
+                signed_at,
+            })
+        })
+    });
+    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch));
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+
+    let exit = resolved_within(
+        &mut pick,
+        Duration::from_secs(STALE_MARK_MAX_AGE_SECS + 300),
+    )
+    .await
+    .expect("the mark aged out although two signatures were served in turn");
+    assert_eq!(exit.country, "NL");
+    assert!(
+        reads.load(Ordering::SeqCst) >= 4,
+        "both lists were read again"
+    );
+}
