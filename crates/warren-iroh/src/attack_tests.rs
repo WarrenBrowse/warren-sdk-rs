@@ -69,14 +69,26 @@ async fn connected_pair(map: &RelayMap, net: &SimNet) -> (Peer, Peer, iroh::endp
     (a, b, conn)
 }
 
-/// The connection still runs over Warren, past the path idle timeout, and
-/// carries data.
-async fn still_direct(conn: &iroh::endpoint::Connection) {
+/// The connection still runs over Warren to `b`'s own address, past the path
+/// idle timeout, and carries data.
+async fn still_direct(conn: &iroh::endpoint::Connection, b: &Peer) {
+    let b_addr = crate::warren_transport_addr(b.ep.warren_addr().expect("b is dialable"));
     tokio::time::sleep(crate::PATH_IDLE_TIMEOUT + Duration::from_secs(1)).await;
     assert_eq!(echo_once(conn, b"still here").await, b"still here");
+    // A test process starved for longer than the idle timeout less one
+    // keep-alive (seen: a 7 s sleep that took 11.7 s) gives its Warren path up
+    // when it next runs, and the keeper opens the next one to the same
+    // address within milliseconds: read at that instant, the connection has
+    // no selected path. What the attack must not change is the address the
+    // connection is on.
+    let on_warren = wait_until(Duration::from_secs(10), || {
+        crate::tests::selected(conn).as_ref() == Some(&b_addr)
+    })
+    .await;
     assert!(
-        is_warren_direct(conn),
-        "the Warren path survived the attack"
+        on_warren,
+        "the Warren path survived the attack: {:?}",
+        crate::tests::selected(conn)
     );
 }
 
@@ -93,7 +105,7 @@ async fn a_stranger_cannot_claim_a_peers_name_and_point_it_elsewhere() {
     announce_over_relay(&mallory, &a, &[b_name]).await;
     announce_over_relay(&mallory, &a, &[target]).await;
 
-    still_direct(&conn).await;
+    still_direct(&conn, &b).await;
     assert_eq!(
         seen.load(Ordering::Relaxed),
         0,
@@ -145,7 +157,7 @@ async fn a_peer_cannot_point_its_name_at_a_host_that_is_not_it() {
         probed,
         "and nothing after the probes gave up"
     );
-    still_direct(&conn).await;
+    still_direct(&conn, &b).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -163,7 +175,7 @@ async fn a_peer_cannot_announce_a_tunnel_gateway_or_private_address() {
         announce_over_relay(&b, &a, &[bad.parse().unwrap()]).await;
     }
 
-    still_direct(&conn).await;
+    still_direct(&conn, &b).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -176,6 +188,6 @@ async fn an_announced_port_outside_the_forwarded_range_is_refused() {
 
     announce_over_relay(&b, &a, &[low]).await;
 
-    still_direct(&conn).await;
+    still_direct(&conn, &b).await;
     assert_eq!(seen.load(Ordering::Relaxed), 0);
 }
