@@ -181,7 +181,10 @@ pub use config::{
     MAX_DATAGRAM_CEILING, MTU_PROBE_INTERVAL, PATH_IDLE_TIMEOUT, PATH_KEEP_ALIVE,
     QUIC_MIN_DATAGRAM, RECEIVE_WINDOW, SEND_WINDOW, STREAM_RECEIVE_WINDOW, quic_transport_config,
 };
-pub use endpoint::{WarrenEndpoint, WarrenEndpointBuilder, WarrenIrohError, WarrenPathStatus};
+pub use endpoint::{
+    PeerRestart, WarrenEndpoint, WarrenEndpointBuilder, WarrenIrohError, WarrenPathStatus,
+    WarrenRegain,
+};
 pub use ingress::IngressPolicy;
 pub use keeper::{PATH_ALPN, PathProtocol, is_warren_addr, is_warren_direct};
 pub use plane::{Closer, DatagramPlane};

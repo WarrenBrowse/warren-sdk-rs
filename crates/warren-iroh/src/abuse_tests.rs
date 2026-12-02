@@ -651,3 +651,39 @@ async fn an_id_the_policy_revokes_is_forgotten_once_its_connections_close() {
     );
     assert_eq!(a.ep.tracked_peers(), 0, "but the keeper takes none from it");
 }
+
+/// A peer on a Warren-direct connection that announces no address, then its
+/// address, over and over, cannot make this endpoint signal that a Warren path
+/// is obtainable: it already runs on one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_peer_flipping_its_announcement_fires_no_regain_event() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let own = b.ep.warren_addr().expect("b has an address");
+    let control = control_over_relay(&b, &a).await;
+    let before = a.ep.rejoin_events();
+
+    for _ in 0..5 {
+        send(&control, &Message::Announce(None)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        send(&control, &Message::Announce(Some(own))).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+
+    assert_eq!(
+        a.ep.rejoin_events(),
+        before,
+        "no event on a direct connection"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), a.ep.warren_regainable(b.ep.id()))
+            .await
+            .is_err(),
+        "nothing to regain on a direct connection"
+    );
+}

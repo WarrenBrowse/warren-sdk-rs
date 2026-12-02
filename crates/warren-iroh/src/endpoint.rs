@@ -507,6 +507,32 @@ impl Drop for WarrenEndpoint {
     }
 }
 
+/// What [`WarrenEndpoint::warren_regainable`] resolved with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarrenRegain {
+    /// A Warren path to the peer is obtainable again: close the application's
+    /// connections, [`WarrenEndpoint::restart_peer`], connect again.
+    Obtainable,
+    /// The endpoint holds no entry for the peer.
+    Forgotten,
+    /// The endpoint is closed.
+    Closed,
+}
+
+/// What [`WarrenEndpoint::restart_peer`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerRestart {
+    /// The peer's entry and control connections are gone; the next connection
+    /// to it starts fresh.
+    Restarted,
+    /// The endpoint holds no entry for the peer: nothing to restart.
+    Unknown,
+    /// The peer was not let go onto the relay: its entry is kept.
+    NotReleased,
+    /// An application connection with the peer is still open: close it first.
+    StillConnected,
+}
+
 impl WarrenEndpoint {
     /// A builder over `plane`.
     #[must_use]
@@ -583,36 +609,56 @@ impl WarrenEndpoint {
     }
 
     /// Resolves once `id` was let go onto the relay and a Warren path to it is
-    /// obtainable again: the peer announced a Warren address after the
-    /// release, or the release came from our own tunnel's gap and that gap
-    /// ended.
+    /// obtainable again ([`WarrenRegain::Obtainable`]): the peer announced a
+    /// Warren address after the release, or the release came from our own
+    /// tunnel's gap and that gap ended, and its connections are not back on
+    /// Warren meanwhile. Resolves with [`WarrenRegain::Forgotten`] when the
+    /// endpoint holds no entry for the peer (never known, or forgotten with
+    /// its last connection), and with [`WarrenRegain::Closed`] once the
+    /// endpoint is closed, so it never waits on a peer that cannot come back
+    /// through it. Cancel-safe: it holds only a watch receiver, and the state
+    /// it reads is set before the watch moves.
     ///
     /// iroh 1.5 does not move a live connection back onto a path it gave up,
     /// so such a peer stays on the relay for the life of its connections. An
     /// application that wants the direct path back closes every connection it
     /// holds with the peer, calls [`Self::restart_peer`], and connects again:
-    /// the new connection warms up on Warren alone. Pending forever for a peer
-    /// that never comes back; race it with the application's own deadline.
-    pub async fn warren_regainable(&self, id: EndpointId) {
+    /// the new connection warms up on Warren alone.
+    pub async fn warren_regainable(&self, id: EndpointId) -> WarrenRegain {
         let mut rejoin = self.keeper.watch_rejoin();
         loop {
-            if self.keeper.rejoinable(id) {
-                return;
+            if self.endpoint.is_closed() {
+                return WarrenRegain::Closed;
             }
-            if rejoin.changed().await.is_err() {
-                std::future::pending::<()>().await;
+            match self.keeper.rejoinable(id) {
+                None => return WarrenRegain::Forgotten,
+                Some(true) => return WarrenRegain::Obtainable,
+                Some(false) => {}
+            }
+            // The watch wakes on every rejoin and every forgotten entry; the
+            // endpoint's close has no such signal, so a tick checks it.
+            tokio::select! {
+                changed = rejoin.changed() => if changed.is_err() {
+                    return WarrenRegain::Closed;
+                },
+                () = tokio::time::sleep(crate::keeper::TICK) => {}
             }
         }
     }
 
-    /// Ends this endpoint's side of a peer the application no longer holds a
-    /// connection with: the keeper's control connections to it close and its
-    /// entry is forgotten, so the next [`Self::connect`] to it starts fresh and
-    /// warms up on Warren. The second half of the cycle
-    /// [`Self::warren_regainable`] opens. `false`, and nothing done, while an
-    /// application connection with the peer is still open.
+    /// Ends this endpoint's side of a peer it let go onto the relay, once the
+    /// application holds no connection with it: the keeper's control
+    /// connections to it close and its entry is forgotten, so the next
+    /// [`Self::connect`] to it starts fresh and warms up on Warren. The second
+    /// half of the cycle [`Self::warren_regainable`] opens. Nothing is done
+    /// unless it returns [`PeerRestart::Restarted`]: a peer the endpoint holds
+    /// no entry for is [`PeerRestart::Unknown`] (its next connection starts
+    /// fresh anyway), a peer that was not let go is
+    /// [`PeerRestart::NotReleased`] (a peer named or being connected to keeps
+    /// its entry), and a peer with a live application connection is
+    /// [`PeerRestart::StillConnected`].
     #[must_use]
-    pub fn restart_peer(&self, id: EndpointId) -> bool {
+    pub fn restart_peer(&self, id: EndpointId) -> PeerRestart {
         self.keeper.restart(id)
     }
 
@@ -766,6 +812,11 @@ impl WarrenEndpoint {
     #[cfg(test)]
     pub(crate) fn admits(&self, ip: std::net::Ipv4Addr) -> bool {
         self.keeper.admits(ip)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rejoin_events(&self) -> u64 {
+        self.keeper.rejoin_events()
     }
 
     #[cfg(test)]

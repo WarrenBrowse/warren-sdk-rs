@@ -12,7 +12,7 @@ use crate::tests::{
     ECHO, EXIT_1, EXIT_2, EXIT_3, echo_once, keep_talking, peer, relay, selected, settled,
     wait_until,
 };
-use crate::{PATH_ALPN, is_warren_direct, warren_transport_addr};
+use crate::{PATH_ALPN, PeerRestart, WarrenRegain, is_warren_direct, warren_transport_addr};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scanner_that_knows_the_address_gets_no_answer() {
@@ -323,11 +323,27 @@ async fn a_peer_let_go_over_its_own_gap_is_regained_by_the_applications_restart(
 
     let regainable =
         tokio::time::timeout(Duration::from_secs(20), a.ep.warren_regainable(bid)).await;
-    assert!(regainable.is_ok(), "the crate says the Warren path is back");
+    assert_eq!(
+        regainable,
+        Ok(WarrenRegain::Obtainable),
+        "the crate says the Warren path is back"
+    );
+    assert_eq!(
+        a.ep.restart_peer(bid),
+        PeerRestart::StillConnected,
+        "nothing is restarted under a live connection"
+    );
     conn.close(0u32.into(), b"restart");
     assert!(
-        wait_until(Duration::from_secs(5), || a.ep.restart_peer(bid)).await,
+        wait_until(Duration::from_secs(5), || a.ep.restart_peer(bid)
+            == PeerRestart::Restarted)
+        .await,
         "the restart goes through once the application's connection closed"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), a.ep.warren_regainable(bid)).await,
+        Ok(WarrenRegain::Forgotten),
+        "a waiter on a forgotten peer is told so"
     );
 
     let fresh = a.ep.connect(b.ep.addr(), ECHO).await.expect("reconnect");
@@ -400,9 +416,12 @@ async fn own_gaps_recurring_under_the_lost_limit_still_let_a_gone_peer_go() {
 
 /// The end of the listener's gap is announced, and that announcement restarts
 /// the dialer's regain backoff: after about 16 s of failed regains the next
-/// one is due past the lost limit, so without the announcement the dialer
-/// lets the listener go before trying again; with it, it is back on Warren
-/// within a few ticks of the listener's tunnel carrying QUIC.
+/// one is due past the 4 s this test allows, so without the announcement the
+/// connection is not back in time; with it, it is back on Warren within a few
+/// ticks of the listener's tunnel carrying QUIC. 16 s, not less: at 13 s the
+/// regain dial started at 12 s is still in flight and lands by itself once the
+/// listener carries QUIC, so the test no longer tells the two apart (checked
+/// by removing the announcement: green at 13 s, red at 16 s).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gap_end_announcement_restarts_the_dialers_regain() {
     let (map, _relay) = relay().await;
@@ -422,4 +441,82 @@ async fn the_gap_end_announcement_restarts_the_dialers_regain() {
 
     let back = wait_until(Duration::from_secs(4), || is_warren_direct(&conn)).await;
     assert!(back, "selected: {:?}", selected(&conn));
+}
+
+/// A peer the application has named, or is connecting to, was never let go:
+/// a restart keeps its entry, and the connection that follows lands on Warren
+/// with its name and proof intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_keeps_a_peer_that_was_never_let_go() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let bid = b.ep.id();
+    assert_eq!(a.ep.restart_peer(bid), PeerRestart::Unknown);
+    a.ep.add_peer_addr(b.ep.addr());
+    assert_eq!(
+        a.ep.restart_peer(bid),
+        PeerRestart::NotReleased,
+        "a named peer keeps its entry"
+    );
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    assert_eq!(a.ep.restart_peer(bid), PeerRestart::NotReleased);
+    assert_eq!(echo_once(&conn, b"x").await, b"x");
+}
+
+/// A peer let go onto the relay comes back on another address (a failover
+/// longer than the lost limit): its address is proven again, and an
+/// application that asks only after that proof still learns the Warren path
+/// is obtainable, then ends the cycle on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_peer_back_on_a_new_address_stays_regainable_after_its_proof() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let bid = b.ep.id();
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    b.handle.set_budget(1048);
+    assert!(wait_until(Duration::from_secs(15), || !is_warren_direct(&conn)).await);
+    tokio::time::sleep(LONG_GAP).await;
+    b.handle.move_to(EXIT_3);
+    b.handle.set_budget(FULL_BUDGET);
+    assert!(
+        wait_until(Duration::from_secs(10), || b.ep.warren_addr().is_some()).await,
+        "b maps its new address"
+    );
+    let moved = b.ep.warren_addr().expect("b has its new address");
+    assert!(
+        wait_until(Duration::from_secs(20), || a.ep.proven_of(bid)
+            == Some(moved))
+        .await,
+        "the new address is proven"
+    );
+    // Asked only after the proof.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), a.ep.warren_regainable(bid)).await,
+        Ok(WarrenRegain::Obtainable)
+    );
+    conn.close(0u32.into(), b"restart");
+    assert!(
+        wait_until(Duration::from_secs(5), || a.ep.restart_peer(bid)
+            == PeerRestart::Restarted)
+        .await
+    );
+    let fresh = a.ep.connect(b.ep.addr(), ECHO).await.expect("reconnect");
+    assert!(
+        wait_until(REGAIN_BOUND, || is_warren_direct(&fresh)).await,
+        "selected: {:?}",
+        selected(&fresh)
+    );
+    assert_eq!(echo_once(&fresh, b"y").await, b"y");
 }

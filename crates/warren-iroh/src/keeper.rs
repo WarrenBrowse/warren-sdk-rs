@@ -117,11 +117,13 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// How long a control connection may take to establish.
 pub(crate) const DIAL_BUDGET: Duration = Duration::from_secs(4);
 /// The longest a connection waits on the relay, once both tunnels carry QUIC
-/// again, before a regain control connection reaches the peer over Warren:
-/// the next tick, a first dial that fails at its budget, the first backoff, a
-/// second dial at its budget, and the peer's own regain dial still in flight
-/// when the gap-end announcement resets it (13.5 s). iroh's path validation
-/// (one round trip) comes on top.
+/// again, before a regain control connection reaches the peer over Warren,
+/// with one lost dial: the next tick, a first dial that fails at its budget,
+/// the first backoff, a second dial at its budget, and the peer's own regain
+/// dial still in flight when the gap-end announcement resets it (13.5 s).
+/// The backoff runs from the dial's start, so it overlaps the failed dial and
+/// the figure is conservative. iroh's path validation (one round trip) comes
+/// on top.
 #[cfg(test)]
 pub(crate) const REGAIN_WORST_CASE: Duration = TICK
     .saturating_add(DIAL_BUDGET)
@@ -272,6 +274,69 @@ pub fn is_warren_addr(addr: &TransportAddr) -> bool {
     matches!(addr, TransportAddr::Custom(custom) if parse_warren_addr(custom).is_some())
 }
 
+/// The longest step one tick adds to a [`LossClock`]: two tick lengths, so a
+/// runtime that stalled is not counted as a minute of loss in one step.
+const LOSS_STEP_CAP: Duration = TICK.saturating_mul(2);
+
+/// How long a dialed peer's Warren path has been lost, split by whose tunnel
+/// could carry QUIC meanwhile. Every tick feeds it the time since the
+/// previous tick (capped at [`LOSS_STEP_CAP`]): to `lost_for` while our own
+/// tunnel can carry QUIC, to `own_gap_for` while it cannot. Neither is reset
+/// by a tick of the other kind, so a tunnel that flaps cannot hold a peer by
+/// restarting either count; both clear only when the peer is seen on a
+/// Warren-direct path, or with its entry.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LossClock {
+    last_tick: Option<Instant>,
+    lost_for: Duration,
+    own_gap_for: Duration,
+}
+
+impl LossClock {
+    /// One tick on a lost path. `Some(own_gap)` once a limit is reached:
+    /// `false` for the lost limit (the peer is unreachable while we could
+    /// reach it), `true` for the own-gap limit (our tunnel could not carry
+    /// QUIC long enough that new connections must not wait on it).
+    pub(crate) fn lost_tick(&mut self, now: Instant, can_dial: bool) -> Option<bool> {
+        let step = self.last_tick.map_or(Duration::ZERO, |at| {
+            now.saturating_duration_since(at).min(LOSS_STEP_CAP)
+        });
+        self.last_tick = Some(now);
+        if can_dial {
+            self.lost_for = self.lost_for.saturating_add(step);
+        } else {
+            self.own_gap_for = self.own_gap_for.saturating_add(step);
+        }
+        if self.lost_for >= LOST_LIMIT {
+            Some(false)
+        } else if self.own_gap_for >= OWN_GAP_LIMIT {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// The peer is on a Warren-direct path: nothing is lost.
+    pub(crate) fn direct(&mut self, now: Instant) {
+        *self = Self {
+            last_tick: Some(now),
+            ..Self::default()
+        };
+    }
+
+    /// A tick where no loss is counted for this peer (not ours to hold):
+    /// keeps the next step from spanning it.
+    pub(crate) fn idle(&mut self, now: Instant) {
+        self.last_tick = Some(now);
+    }
+
+    /// A proof of the peer's address: the loss it had while we could reach
+    /// it is answered; our own gap time stays counted.
+    fn proven(&mut self) {
+        self.lost_for = Duration::ZERO;
+    }
+}
+
 /// Next due time and backoff for one kind of attempt.
 #[derive(Default, Clone, Copy)]
 struct Retry {
@@ -322,11 +387,8 @@ struct Peer {
     introduced: Option<(Ipv4Addr, Instant)>,
     /// Since when a client-side application connection has had no Warren
     /// path.
-    /// Time this peer's Warren path has been lost while our own tunnel could
-    /// carry QUIC (an own gap pauses it, it does not reset it).
-    lost_for: Duration,
-    /// The tick that last added to [`Self::lost_for`].
-    lost_tick: Option<Instant>,
+    /// How long this peer's Warren path has been lost.
+    loss: LossClock,
     /// Released while our own tunnel could not carry QUIC: becomes
     /// [`Self::rejoinable`] when the tunnel carries it again.
     released_own_gap: bool,
@@ -387,8 +449,7 @@ impl Peer {
             probing: None,
             budgets,
             introduced: None,
-            lost_for: Duration::ZERO,
-            lost_tick: None,
+            loss: LossClock::default(),
             released_own_gap: false,
             rejoinable: false,
             release: false,
@@ -405,6 +466,17 @@ impl Peer {
         }
     }
 
+    /// Whether this peer's client-side application connections all run on a
+    /// Warren-direct path (`false` with none).
+    fn clients_direct(&mut self) -> bool {
+        let clients: Vec<Connection> = self
+            .live_app()
+            .into_iter()
+            .filter(|c| c.side().is_client())
+            .collect();
+        !clients.is_empty() && clients.iter().all(is_warren_direct)
+    }
+
     fn live_app(&mut self) -> Vec<Connection> {
         // A closed connection can still be upgraded while a handle lingers.
         self.app
@@ -419,6 +491,8 @@ impl Peer {
 /// Ingress and route changes decided under the lock, applied after it.
 #[derive(Default)]
 struct Effects {
+    /// An entry went: a waiter on it must learn so.
+    forgotten: bool,
     admit: Vec<Ipv4Addr>,
     withdraw: Vec<Ipv4Addr>,
     names_add: Vec<SocketAddrV4>,
@@ -435,8 +509,6 @@ struct State {
     /// The budgets of endpoint ids whose entry went, with when each was
     /// retired.
     retired: HashMap<EndpointId, (Budgets, Instant)>,
-    /// Since when our own tunnel cannot carry QUIC, continuously.
-    own_gap_since: Option<Instant>,
 }
 
 impl Default for State {
@@ -446,7 +518,6 @@ impl Default for State {
             claims: HashMap::new(),
             probes: Bucket::new(PROBE_BURST_GLOBAL, PROBES_PER_SECOND),
             retired: HashMap::new(),
-            own_gap_since: None,
         }
     }
 }
@@ -490,11 +561,9 @@ impl State {
         let old = peer.proven.replace(addr);
         peer.probe.reset();
         peer.regain.reset();
-        peer.lost_for = Duration::ZERO;
-        peer.lost_tick = None;
+        peer.loss.proven();
         peer.release = false;
         peer.released_own_gap = false;
-        peer.rejoinable = false;
         peer.last_useful = Instant::now();
         effects.admit.push(*addr.ip());
         let name = peer.name;
@@ -534,6 +603,7 @@ impl State {
             effects.names_remove.push(name);
         }
         peer.controls.close();
+        effects.forgotten = true;
         self.retire(id, peer.budgets);
     }
 
@@ -652,6 +722,9 @@ impl Keeper {
 
     /// Applies what a locked section decided, after the lock is released.
     fn apply(&self, effects: Effects) {
+        if effects.forgotten {
+            self.rejoin.send_modify(|n| *n = n.wrapping_add(1));
+        }
         for ip in effects.admit {
             self.ingress.admit(ip);
         }
@@ -807,7 +880,7 @@ impl Keeper {
             // A peer we let go names a Warren address again: a direct path is
             // obtainable, but iroh 1.5 does not reselect it on a live
             // connection. The application learns it and may restart the peer.
-            if peer.release && addr.is_some() && !peer.rejoinable {
+            if peer.release && addr.is_some() && !peer.rejoinable && !peer.clients_direct() {
                 peer.rejoinable = true;
                 self.rejoin.send_modify(|n| *n = n.wrapping_add(1));
             }
@@ -896,12 +969,18 @@ impl Keeper {
     }
 
     /// Whether `id` was let go onto the relay and a Warren path is obtainable
-    /// again.
-    pub(crate) fn rejoinable(&self, id: EndpointId) -> bool {
-        self.state()
-            .peers
-            .get(&id)
-            .is_some_and(|peer| peer.rejoinable)
+    /// again, its connections not back on Warren meanwhile; `None` when the
+    /// endpoint holds no entry for it.
+    pub(crate) fn rejoinable(&self, id: EndpointId) -> Option<bool> {
+        let mut state = self.state();
+        let peer = state.peers.get_mut(&id)?;
+        Some(peer.rejoinable && !peer.clients_direct())
+    }
+
+    /// Events bumped so far (for the tests).
+    #[cfg(test)]
+    pub(crate) fn rejoin_events(&self) -> u64 {
+        *self.rejoin.borrow()
     }
 
     /// Wakes each time a peer becomes rejoinable.
@@ -911,20 +990,28 @@ impl Keeper {
 
     /// Ends the keeper's side of a released peer once the application holds
     /// no connection with it: its control connections close and its entry
-    /// goes, so the next connection to it starts fresh, on Warren. `false`,
-    /// and nothing done, while an application connection lives.
-    pub(crate) fn restart(&self, id: EndpointId) -> bool {
+    /// goes, so the next connection to it starts fresh, on Warren. The check
+    /// and the removal hold one lock, so a connection registering meanwhile
+    /// keeps the entry.
+    pub(crate) fn restart(&self, id: EndpointId) -> crate::PeerRestart {
+        let mut effects = Effects::default();
         {
             let mut state = self.state();
             let Some(peer) = state.peers.get_mut(&id) else {
-                return true;
+                return crate::PeerRestart::Unknown;
             };
-            if !peer.live_app().is_empty() {
-                return false;
+            // Let go onto the relay, or let go and proven on a new address
+            // since (a proof undoes the release, not the relay selection).
+            if !peer.release && !peer.rejoinable {
+                return crate::PeerRestart::NotReleased;
             }
+            if !peer.live_app().is_empty() {
+                return crate::PeerRestart::StillConnected;
+            }
+            state.remove(id, &mut effects);
         }
-        self.forget_if_idle(id, true);
-        true
+        self.apply(effects);
+        crate::PeerRestart::Restarted
     }
 
     /// Forgets `id` once its last application connection is gone.
@@ -1449,14 +1536,7 @@ impl KeeperTask {
         {
             let mut guard = self.keeper.state();
             let state = &mut *guard;
-            if can_dial {
-                state.own_gap_since = None;
-            } else if state.own_gap_since.is_none() {
-                state.own_gap_since = Some(now);
-            }
-            let own_gap_long = state
-                .own_gap_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= OWN_GAP_LIMIT);
+
             // Each address a peer announces as its own while its traffic is
             // seen on that IP: never probed on another peer's word.
             let vouched: HashMap<SocketAddrV4, EndpointId> = state
@@ -1503,40 +1583,30 @@ impl KeeperTask {
                     .filter(|c| c.side().is_client())
                     .all(is_warren_direct);
                 if direct {
-                    peer.lost_for = Duration::ZERO;
-                    peer.lost_tick = None;
+                    peer.loss.direct(now);
                     peer.regain.reset();
                     peer.rejoinable = false;
                     peer.released_own_gap = false;
                 } else if we_dialed && peer.name.is_some() {
-                    if can_dial {
-                        if let Some(tick) = peer.lost_tick {
-                            peer.lost_for += now.saturating_duration_since(tick);
-                        }
-                        peer.lost_tick = Some(now);
-                        if peer.lost_for >= LOST_LIMIT && !peer.release {
-                            peer.release = true;
-                        }
-                        if peer.released_own_gap && peer.release && !peer.rejoinable {
-                            // Released during our own gap, which ended: the
-                            // peer never moved, its Warren path is
-                            // obtainable again.
-                            peer.released_own_gap = false;
-                            peer.rejoinable = true;
-                            rejoined = true;
-                        }
-                    } else {
-                        // Our own tunnel cannot carry QUIC: the Warren path is
-                        // lost on this side, which says nothing about the
-                        // peer, so the loss count pauses. Past the own-gap
-                        // limit the peer is let go all the same: a kept
-                        // selection blocks every new connection to it.
-                        peer.lost_tick = None;
-                        if own_gap_long && !peer.release {
-                            peer.release = true;
-                            peer.released_own_gap = true;
-                        }
+                    // Time lost while our tunnel carries QUIC counts against
+                    // the peer; time in our own gap counts against the
+                    // own-gap limit instead, since a kept selection blocks
+                    // every new connection to the peer meanwhile.
+                    if let Some(own_gap) = peer.loss.lost_tick(now, can_dial)
+                        && !peer.release
+                    {
+                        peer.release = true;
+                        peer.released_own_gap = own_gap;
                     }
+                    if can_dial && peer.released_own_gap && peer.release && !peer.rejoinable {
+                        // Released during our own gap, which ended: the peer
+                        // never moved, its Warren path is obtainable again.
+                        peer.released_own_gap = false;
+                        peer.rejoinable = true;
+                        rejoined = true;
+                    }
+                } else {
+                    peer.loss.idle(now);
                 }
                 // A lost Warren selection is held for a regain only for a peer
                 // that can take part in one: one that ever held a control
@@ -1786,6 +1856,70 @@ mod tests {
             Some(Message::Announce(Some(addr)))
         );
         assert_eq!(decode(&[1, 3, 0]), Some(Message::Poke));
+    }
+
+    /// Ticks of `TICK` from `start`, `can_dial` per tick, until a limit is
+    /// reached: the tick count and which limit.
+    fn run_clock(pattern: impl Fn(u32) -> bool, max_ticks: u32) -> Option<(u32, bool)> {
+        let start = Instant::now();
+        let mut clock = LossClock::default();
+        for i in 0..max_ticks {
+            if let Some(own_gap) = clock.lost_tick(start + TICK * i, pattern(i)) {
+                return Some((i, own_gap));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn own_gaps_under_the_limit_split_by_one_tick_up_phases_still_add_up() {
+        // 30 s gaps (60 ticks), each followed by one dialable tick.
+        let gap = |i: u32| i % 61 == 60;
+        let (ticks, own_gap) = run_clock(gap, 1_000).expect("released");
+        assert!(own_gap, "by the own-gap limit");
+        let limit_ticks = u32::try_from(OWN_GAP_LIMIT.as_millis() / TICK.as_millis()).unwrap();
+        assert!(
+            ticks <= limit_ticks + limit_ticks / 30 + 2,
+            "released at tick {ticks}, the limit is {limit_ticks} gap ticks"
+        );
+    }
+
+    #[test]
+    fn alternating_dialable_and_gapped_ticks_still_let_a_gone_peer_go() {
+        let (ticks, own_gap) = run_clock(|i| i % 2 == 0, 1_000).expect("released");
+        assert!(!own_gap, "by the lost limit, counted on the dialable ticks");
+        let limit_ticks = u32::try_from(LOST_LIMIT.as_millis() / TICK.as_millis()).unwrap();
+        assert!(ticks <= 2 * limit_ticks + 2, "released at tick {ticks}");
+    }
+
+    #[test]
+    fn a_single_late_tick_adds_at_most_the_step_cap() {
+        let start = Instant::now();
+        let mut clock = LossClock::default();
+        assert_eq!(clock.lost_tick(start, true), None);
+        assert_eq!(
+            clock.lost_tick(start + Duration::from_secs(120), true),
+            None
+        );
+        assert_eq!(clock.lost_for, LOSS_STEP_CAP);
+    }
+
+    #[test]
+    fn a_direct_path_clears_both_counts_and_a_proof_only_the_lost_one() {
+        let start = Instant::now();
+        let mut clock = LossClock::default();
+        for i in 0..10 {
+            clock.lost_tick(start + TICK * i, i % 2 == 0);
+        }
+        assert!(clock.lost_for > Duration::ZERO && clock.own_gap_for > Duration::ZERO);
+        let gap = clock.own_gap_for;
+        clock.proven();
+        assert_eq!((clock.lost_for, clock.own_gap_for), (Duration::ZERO, gap));
+        clock.direct(start + TICK * 10);
+        assert_eq!(
+            (clock.lost_for, clock.own_gap_for),
+            (Duration::ZERO, Duration::ZERO)
+        );
     }
 
     #[test]
