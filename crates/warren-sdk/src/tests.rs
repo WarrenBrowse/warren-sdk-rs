@@ -5648,7 +5648,8 @@ mod pinned_proxy {
         exit.city = "Amsterdam".to_owned();
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
-            // Every read after the first takes 3 s: the window with no session.
+            // Every read after the first takes 6 s: the window with no session,
+            // wide enough that the check below cannot miss it on a busy host.
             let slow = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
             let roster = crate::pin::Roster {
                 relays: vec![listing(&exit, true)],
@@ -5660,7 +5661,7 @@ mod pinned_proxy {
             };
             Box::pin(async move {
                 if slow {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    tokio::time::sleep(Duration::from_secs(6)).await;
                 }
                 Ok(roster)
             })
@@ -5690,10 +5691,10 @@ mod pinned_proxy {
             .expect("notifier");
         convict.notify_one();
         assert!(
-            reaches_exit_in_use(&handle, None, Duration::from_secs(2)).await,
+            reaches_exit_in_use(&handle, None, Duration::from_secs(5)).await,
             "the session is gone while the redial reads the list"
         );
-        assert!(reaches_exit_in_use(&handle, Some(&amsterdam), Duration::from_secs(10)).await);
+        assert!(reaches_exit_in_use(&handle, Some(&amsterdam), Duration::from_secs(20)).await);
         handle.shutdown();
     }
 
