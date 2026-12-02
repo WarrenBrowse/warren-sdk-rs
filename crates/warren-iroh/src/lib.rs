@@ -131,7 +131,17 @@
 //!   application chose;
 //! - the introduction policy is asked when a connection is accepted and when
 //!   a hello arrives, not again later
-//!   ([`WarrenEndpointBuilder::introductions`] says how to revoke an id).
+//!   ([`WarrenEndpointBuilder::introductions`] says how to revoke an id);
+//! - the end of a tunnel gap is announced to every connected peer, which
+//!   tells each of them when this endpoint's tunnel recovered, to within one
+//!   500 ms tick;
+//! - without the application's cooperation, a peer let go onto the relay
+//!   (its Warren path lost past the lost limit, or our own tunnel unable to
+//!   carry QUIC past the own-gap limit) stays on the relay for the life of
+//!   its connections: iroh 1.5 does not reselect a direct path on a live
+//!   connection. [`WarrenEndpoint::warren_regainable`] says when the path is
+//!   obtainable again, and [`WarrenEndpoint::restart_peer`], once the
+//!   application closed its connections, lets the next one start on Warren.
 
 mod addr;
 mod bucket;

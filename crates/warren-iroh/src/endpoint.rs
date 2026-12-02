@@ -582,6 +582,40 @@ impl WarrenEndpoint {
         PathProtocol(self.keeper.clone())
     }
 
+    /// Resolves once `id` was let go onto the relay and a Warren path to it is
+    /// obtainable again: the peer announced a Warren address after the
+    /// release, or the release came from our own tunnel's gap and that gap
+    /// ended.
+    ///
+    /// iroh 1.5 does not move a live connection back onto a path it gave up,
+    /// so such a peer stays on the relay for the life of its connections. An
+    /// application that wants the direct path back closes every connection it
+    /// holds with the peer, calls [`Self::restart_peer`], and connects again:
+    /// the new connection warms up on Warren alone. Pending forever for a peer
+    /// that never comes back; race it with the application's own deadline.
+    pub async fn warren_regainable(&self, id: EndpointId) {
+        let mut rejoin = self.keeper.watch_rejoin();
+        loop {
+            if self.keeper.rejoinable(id) {
+                return;
+            }
+            if rejoin.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Ends this endpoint's side of a peer the application no longer holds a
+    /// connection with: the keeper's control connections to it close and its
+    /// entry is forgotten, so the next [`Self::connect`] to it starts fresh and
+    /// warms up on Warren. The second half of the cycle
+    /// [`Self::warren_regainable`] opens. `false`, and nothing done, while an
+    /// application connection with the peer is still open.
+    #[must_use]
+    pub fn restart_peer(&self, id: EndpointId) -> bool {
+        self.keeper.restart(id)
+    }
+
     /// Connects to `addr` for `alpn`, landing on the Warren path whenever the
     /// peer answers on it.
     ///

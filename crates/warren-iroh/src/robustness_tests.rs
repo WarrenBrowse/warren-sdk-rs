@@ -262,13 +262,16 @@ async fn a_budget_dip_below_quic_falls_back_to_the_relay_and_the_warren_path_ret
 }
 
 /// How soon a connection that fell to the relay over a tunnel gap is back on
-/// the Warren path once the tunnel carries QUIC again: a keeper tick, one
-/// control dial, and iroh's path opening, with room for a loaded test host.
-const REGAIN_BOUND: Duration = Duration::from_secs(10);
+/// the Warren path once the tunnel carries QUIC again: the keeper's worst case
+/// and one second for iroh's path validation on the simulated network.
+const REGAIN_BOUND: Duration =
+    crate::keeper::REGAIN_WORST_CASE.saturating_add(Duration::from_secs(1));
 
 /// A gap longer than the keeper's lost limit (20 s under test, 60 s in
 /// release), on one side's own tunnel: what a black-hole verdict that holds
-/// the budget at the floor for a minute looks like to the crate.
+/// the budget at the floor for a minute looks like to the crate. With the
+/// path's idle timeout before it (up to 6 s), still under the own-gap limit
+/// (45 s under test).
 const LONG_GAP: Duration = Duration::from_secs(25);
 
 #[tokio::test(flavor = "multi_thread")]
@@ -295,22 +298,22 @@ async fn a_long_gap_in_the_dialers_own_tunnel_does_not_let_the_peer_go() {
     assert!(!talker.is_finished(), "the stream never broke");
 }
 
-/// Open: the dialer lets the listener go after the lost limit (it cannot
-/// tell the listener's own tunnel gap from its absence), and iroh 1.5 does not
-/// select the Warren path again on a live connection once the relay is
-/// selected. Neither a re-proof nor a dial-back on the listener's return
-/// brought it back in 60 s (2026-12-02).
+/// A gap on the listener's tunnel past the lost limit: the dialer cannot tell
+/// it from the listener's absence and lets it go onto the relay, and iroh 1.5
+/// does not reselect the Warren path on a live connection. The crate says
+/// when the path is obtainable again; the application closes its connection,
+/// restarts the peer and connects again, and the new connection is direct.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "open defect: a released peer does not come back onto Warren on a live connection"]
-async fn a_long_gap_in_the_listeners_tunnel_ends_on_warren_once_it_carries_quic_again() {
+async fn a_peer_let_go_over_its_own_gap_is_regained_by_the_applications_restart() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
     let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
     b.ep.endpoint().online().await;
+    let bid = b.ep.id();
     let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
     assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
-    let (echoed, talker) = keep_talking(conn.clone());
+    let (echoed, _talker) = keep_talking(conn.clone());
     assert!(settled(&conn, &echoed).await);
 
     b.handle.set_budget(1048);
@@ -318,7 +321,105 @@ async fn a_long_gap_in_the_listeners_tunnel_ends_on_warren_once_it_carries_quic_
     tokio::time::sleep(LONG_GAP).await;
     b.handle.set_budget(FULL_BUDGET);
 
-    let back = wait_until(REGAIN_BOUND, || is_warren_direct(&conn)).await;
-    assert!(back, "selected path stayed {:?}", selected(&conn));
-    assert!(!talker.is_finished(), "the stream never broke");
+    let regainable =
+        tokio::time::timeout(Duration::from_secs(20), a.ep.warren_regainable(bid)).await;
+    assert!(regainable.is_ok(), "the crate says the Warren path is back");
+    conn.close(0u32.into(), b"restart");
+    assert!(
+        wait_until(Duration::from_secs(5), || a.ep.restart_peer(bid)).await,
+        "the restart goes through once the application's connection closed"
+    );
+
+    let fresh = a.ep.connect(b.ep.addr(), ECHO).await.expect("reconnect");
+    assert!(
+        wait_until(REGAIN_BOUND, || is_warren_direct(&fresh)).await,
+        "selected: {:?}",
+        selected(&fresh)
+    );
+    assert_eq!(echo_once(&fresh, b"y").await, b"y");
+}
+
+/// Our own tunnel stays unable to carry QUIC past the own-gap limit: the peer
+/// is let go onto the relay, so a new connection to it opens during the gap
+/// instead of following a kept selection the transport refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_gap_past_its_limit_lets_new_connections_open_over_the_relay() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    a.handle.set_budget(1048);
+    assert!(wait_until(Duration::from_secs(15), || !is_warren_direct(&conn)).await);
+    tokio::time::sleep(crate::keeper::OWN_GAP_LIMIT + Duration::from_secs(5)).await;
+
+    let second = tokio::time::timeout(Duration::from_secs(15), a.ep.connect(b.ep.addr(), ECHO))
+        .await
+        .expect("a new connection opens during the gap")
+        .expect("connect");
+    assert_eq!(echo_once(&second, b"z").await, b"z");
+}
+
+/// A peer that really left Warren is let go once the lost limit of time our
+/// own tunnel could carry QUIC has accumulated, even when own gaps recur more
+/// often than the limit (a black-hole verdict re-searched every minute).
+#[tokio::test(flavor = "multi_thread")]
+async fn own_gaps_recurring_under_the_lost_limit_still_let_a_gone_peer_go() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    b.handle.down();
+    let released = || conn.paths().iter().any(|p| p.is_selected() && p.is_relay());
+    let start = std::time::Instant::now();
+    let mut let_go = false;
+    // 8 s dialable then a 3 s own gap, over and over: no stretch reaches the
+    // 20 s lost limit, the sum does after about 28 s.
+    while start.elapsed() < Duration::from_secs(70) && !let_go {
+        let_go = wait_until(Duration::from_secs(8), released).await;
+        if let_go {
+            break;
+        }
+        a.handle.set_budget(1048);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        a.handle.set_budget(FULL_BUDGET);
+    }
+    assert!(let_go, "selected: {:?}", selected(&conn));
+}
+
+/// The end of the listener's gap is announced, and that announcement restarts
+/// the dialer's regain backoff: after about 16 s of failed regains the next
+/// one is due past the lost limit, so without the announcement the dialer
+/// lets the listener go before trying again; with it, it is back on Warren
+/// within a few ticks of the listener's tunnel carrying QUIC.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gap_end_announcement_restarts_the_dialers_regain() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    b.handle.set_budget(1048);
+    assert!(wait_until(Duration::from_secs(15), || !is_warren_direct(&conn)).await);
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    b.handle.set_budget(FULL_BUDGET);
+
+    let back = wait_until(Duration::from_secs(4), || is_warren_direct(&conn)).await;
+    assert!(back, "selected: {:?}", selected(&conn));
 }
