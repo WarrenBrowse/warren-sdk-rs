@@ -422,13 +422,13 @@ async fn own_gaps_recurring_under_the_lost_limit_still_let_a_gone_peer_go() {
 }
 
 /// The end of the listener's gap is announced, and that announcement restarts
-/// the dialer's regain backoff: after about 16 s of failed regains the next
-/// one is due past the 4 s this test allows, so without the announcement the
-/// connection is not back in time; with it, it is back on Warren within a few
-/// ticks of the listener's tunnel carrying QUIC. 16 s, not less: at 13 s the
-/// regain dial started at 12 s is still in flight and lands by itself once the
-/// listener carries QUIC, so the test no longer tells the two apart (checked
-/// by removing the announcement: green at 13 s, red at 16 s).
+/// the dialer's regain backoff. Pinned on the backoff, which only a reset
+/// brings back down: grown to 8 s while the listener cannot carry QUIC, it is
+/// back to its first steps within a second of the listener's tunnel carrying
+/// QUIC again; without the restart it would stay at 8 s or more until the next
+/// attempt. A wall-clock version, measuring how soon the path came back,
+/// flaked on macOS CI (2 tries in 3). The path then comes back within the
+/// regain worst case.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gap_end_announcement_restarts_the_dialers_regain() {
     let (map, _relay) = relay().await;
@@ -436,6 +436,7 @@ async fn the_gap_end_announcement_restarts_the_dialers_regain() {
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
     let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
     b.ep.endpoint().online().await;
+    let bid = b.ep.id();
     let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
     assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
     let (echoed, _talker) = keep_talking(conn.clone());
@@ -443,11 +444,27 @@ async fn the_gap_end_announcement_restarts_the_dialers_regain() {
 
     b.handle.set_budget(1048);
     assert!(wait_until(Duration::from_secs(15), || !is_warren_direct(&conn)).await);
-    tokio::time::sleep(Duration::from_secs(16)).await;
+    let grown = Duration::from_secs(8);
+    assert!(
+        wait_until(Duration::from_secs(14), || a.ep.regain_backoff(bid)
+            >= Some(grown))
+        .await,
+        "regains fail while the listener cannot carry QUIC: {:?}",
+        a.ep.regain_backoff(bid)
+    );
     b.handle.set_budget(FULL_BUDGET);
-
-    let back = wait_until(Duration::from_secs(4), || is_warren_direct(&conn)).await;
-    assert!(back, "selected: {:?}", selected(&conn));
+    assert!(
+        wait_until(Duration::from_secs(1), || a.ep.regain_backoff(bid)
+            < Some(grown))
+        .await,
+        "the gap-end announcement restarts the backoff: {:?}",
+        a.ep.regain_backoff(bid)
+    );
+    assert!(
+        wait_until(REGAIN_BOUND, || is_warren_direct(&conn)).await,
+        "selected: {:?}",
+        selected(&conn)
+    );
 }
 
 /// A peer the application has named, or is connecting to, was never let go:

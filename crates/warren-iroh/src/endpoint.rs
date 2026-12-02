@@ -835,6 +835,11 @@ impl WarrenEndpoint {
     }
 
     #[cfg(test)]
+    pub(crate) fn regain_backoff(&self, id: EndpointId) -> Option<Duration> {
+        self.keeper.regain_backoff(id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn rejoin_events(&self) -> u64 {
         self.keeper.rejoin_events()
     }

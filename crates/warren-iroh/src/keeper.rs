@@ -1006,6 +1006,16 @@ impl Keeper {
         Some(peer.rejoinable && !peer.clients_direct())
     }
 
+    /// The backoff of the next regain toward `id` (for the tests): `None`
+    /// once reset, the first step after one attempt.
+    #[cfg(test)]
+    pub(crate) fn regain_backoff(&self, id: EndpointId) -> Option<Duration> {
+        self.state()
+            .peers
+            .get(&id)
+            .and_then(|peer| peer.regain.backoff)
+    }
+
     /// Events bumped so far (for the tests).
     #[cfg(test)]
     pub(crate) fn rejoin_events(&self) -> u64 {
