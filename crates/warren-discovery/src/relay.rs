@@ -131,6 +131,14 @@ impl Relay {
         self.stale
     }
 
+    /// Whether a fresh selection may dial this exit: the contract's one rule
+    /// ([`warren_discovery_core::is_candidate_node`]), active, weighted and not
+    /// stale, shared with every other consumer of the signed list.
+    #[must_use]
+    pub fn is_candidate(&self) -> bool {
+        warren_discovery_core::is_candidate_node(self.active, self.weight, self.stale)
+    }
+
     /// Ed25519 identity of the exit (32-byte pubkey).
     #[must_use]
     pub fn endpoint_id(&self) -> [u8; 32] {

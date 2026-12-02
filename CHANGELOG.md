@@ -450,8 +450,11 @@ the pre-release `0.0.x` line.
   for three minutes with no egress. `Relay::is_stale` and `with_stale` are
   new, and an `ExitQuery` never matches a stale relay. Failed dials alone
   still never move a proxy off its pin, so a dead exit the list has not
-  marked yet (90 to 120 s after it died, then up to one 30 s read floor and
-  one dial) leaves the proxy with no session.
+  marked yet (61 to 91 s after it died, its last heartbeat then being more
+  than 90 s old, plus up to one 30 s read floor and one dial) leaves the
+  proxy with no session. The stale mark, and the selection rule, now come
+  from the contract (`WarrenRelay::is_stale`, `is_candidate_node`), which the
+  contract pin is advanced to carry.
 - `PinState` reports a session, not a pick: `OnPin` and `OutsidePin` while a
   session is up, the new `Connecting` while the proxy dials within a pin the
   list serves (the first dial, a redial, a pinned exit that does not answer),

@@ -4,8 +4,8 @@
 //! A rollout drains an exit by flipping it inactive in the signed exit list;
 //! the exit stays listed and refuses every new session until the drain ends.
 //! An exit that stopped reporting to the API (its process died, its host is
-//! down) stays listed active and is marked stale once it has missed its
-//! heartbeats for 90 s. Either mark withdraws the exit. A datapath pinned to
+//! down) stays listed active and is marked stale once its last heartbeat is
+//! more than 90 s old. Either mark withdraws the exit. A datapath pinned to
 //! that exit, or to a country whose only exit it is, then has two choices,
 //! and the host picks one with [`PinPolicy`]:
 //!
@@ -23,9 +23,10 @@
 //! the pinned country's exits on the path would otherwise choose the client's
 //! country. So a pinned exit that died and that the list has not marked stale
 //! yet leaves a datapath with no session under either policy
-//! ([`PinState::Connecting`]): up to 90 s after the exit's last heartbeat
-//! (heartbeats are 30 s apart, so 90 to 120 s after it died), then until the
-//! datapath's next read of the list, which a failed dial asks for at most once
+//! ([`PinState::Connecting`]): until the API marks it stale, once its last
+//! heartbeat is more than 90 s old on the API's clock (heartbeats are 30 s
+//! apart, so 61 to 91 s after the exit died), then until the datapath's next
+//! read of the list, which a failed dial asks for at most once
 //! per [`ASKED_READ_INTERVAL`] and the next dial takes. Strict then waits
 //! without dialling, re-reading the list on the pacing below; Prefer runs
 //! through another exit.
@@ -146,10 +147,10 @@ pub enum PinState {
     /// Failed dials alone never move a datapath off its pin, under either
     /// policy: whoever blocks the pinned country's exits on the path would
     /// otherwise choose the client's country. A pinned exit that died stays
-    /// here until the API marks it stale, which it does once the exit has
-    /// missed its heartbeats for 90 s (each heartbeat is 30 s apart), and the
-    /// datapath reads that at its next read of the list, asked by the failed
-    /// dial at most once per 30 s.
+    /// here until the API marks it stale, which it does once its last
+    /// heartbeat is more than 90 s old (heartbeats are 30 s apart, so 61 to
+    /// 91 s after it died), and the datapath reads that at its next read of
+    /// the list, asked by the failed dial at most once per 30 s.
     Connecting,
     /// No session: the signed exit list withdraws every exit of the pinned
     /// location (drained, or stale). Under [`PinPolicy::Strict`], or with
@@ -179,8 +180,7 @@ pub(crate) fn servable(
         .iter()
         .filter(|e| {
             relays.iter().any(|r| {
-                r.endpoint_id() == e.exit_ed25519_pubkey
-                    && (!withdrawals || (r.is_active() && !r.is_stale() && r.weight() > 0))
+                r.endpoint_id() == e.exit_ed25519_pubkey && (!withdrawals || r.is_candidate())
             })
         })
         .filter(|e| pin.is_none_or(|p| p.matches(e)))

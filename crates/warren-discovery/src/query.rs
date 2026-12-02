@@ -88,7 +88,7 @@ impl ExitQuery {
     /// `true` if `relay` satisfies every constraint.
     #[must_use]
     pub(crate) fn matches(&self, relay: &Relay) -> bool {
-        if !relay.is_active() || relay.is_stale() {
+        if !relay.is_candidate() {
             return false;
         }
         if !location_matches(&self.location, relay) {
@@ -204,6 +204,23 @@ mod tests {
         // Without the requirement, all three pass.
         assert!(ExitQuery::any().matches(&unknown));
         assert!(ExitQuery::any().matches(&disabled));
+    }
+
+    #[test]
+    fn a_relay_is_a_candidate_only_while_active_weighted_and_not_stale() {
+        let live = relay_with(&["127.0.0.1:443"], true);
+        assert!(live.is_candidate());
+        assert!(!relay_with(&["127.0.0.1:443"], false).is_candidate());
+        assert!(!live.clone().with_stale(true).is_candidate());
+        let weightless = Relay::new(
+            live.endpoint_id(),
+            live.exit_id(),
+            live.addrs().to_vec(),
+            live.location().clone(),
+            0,
+            true,
+        );
+        assert!(!weightless.is_candidate());
     }
 
     #[test]

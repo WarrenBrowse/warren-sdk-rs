@@ -50,6 +50,7 @@ fn relay_from_warren(wr: &WarrenRelay) -> Relay {
         wr.weight(),
         wr.is_active(),
     )
+    .with_stale(wr.is_stale())
     .with_ipv6_egress(wr.egress_v6())
     .with_cover_domain(wr.endpoint_addr().cover_domain.clone())
     .with_port_forward(wr.port_forward())
@@ -62,38 +63,9 @@ fn relay_from_warren(wr: &WarrenRelay) -> Relay {
     })
 }
 
-/// The endpoint ids of the nodes the list marks `stale`, read from the same
-/// document the core verifier accepted, so the signature covers every mark.
-/// The core projection to `WarrenRelay` drops the mark; reading it here keeps
-/// a node the API says stopped reporting out of every pick.
-fn stale_endpoint_ids(s: &str) -> Vec<[u8; 32]> {
-    let Ok(signed) = serde_json::from_str::<SignedRelayList>(s) else {
-        return Vec::new();
-    };
-    signed
-        .nodes
-        .iter()
-        .filter(|n| n.stale == Some(true))
-        .filter_map(|n| {
-            let mut id = [0u8; 32];
-            hex::decode_to_slice(&n.id, &mut id).ok().map(|()| id)
-        })
-        .collect()
-}
-
-fn project(v: warren_discovery_core::VerifiedRelayList, stale: &[[u8; 32]]) -> VerifiedRelayList {
+fn project(v: warren_discovery_core::VerifiedRelayList) -> VerifiedRelayList {
     VerifiedRelayList {
-        relays: RelayList::new(
-            v.relays
-                .relays()
-                .iter()
-                .map(|wr| {
-                    let relay = relay_from_warren(wr);
-                    let marked = stale.contains(&relay.endpoint_id());
-                    relay.with_stale(marked)
-                })
-                .collect(),
-        ),
+        relays: RelayList::new(v.relays.relays().iter().map(relay_from_warren).collect()),
         generation: v.generation,
         signed_at: v.signed_at,
         expires_at: v.expires_at,
@@ -110,8 +82,7 @@ pub fn verify_signed_relay_list(
     s: &str,
     expected_server_pubkey: Option<&str>,
 ) -> Result<VerifiedRelayList, SignedError> {
-    warren_discovery_core::verify_signed_relay_list(s, expected_server_pubkey)
-        .map(|v| project(v, &stale_endpoint_ids(s)))
+    warren_discovery_core::verify_signed_relay_list(s, expected_server_pubkey).map(project)
 }
 
 /// Multi-key variant for pinned-key rotation (empty slice = TOFU).
@@ -123,8 +94,7 @@ pub fn verify_signed_relay_list_any(
     s: &str,
     expected_server_pubkeys: &[&str],
 ) -> Result<VerifiedRelayList, SignedError> {
-    warren_discovery_core::verify_signed_relay_list_any(s, expected_server_pubkeys)
-        .map(|v| project(v, &stale_endpoint_ids(s)))
+    warren_discovery_core::verify_signed_relay_list_any(s, expected_server_pubkeys).map(project)
 }
 
 #[cfg(test)]
