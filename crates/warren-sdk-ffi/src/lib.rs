@@ -149,16 +149,24 @@ pub enum FfiPinPolicy {
 }
 
 /// Where a pinned proxy stands. Mirrors [`warren_sdk::PinState`]; carries
-/// nothing identifying, so a host may show it as is.
+/// nothing identifying, so a host may show it as is. `OnPin` and
+/// `OutsidePin` say a session is up; the two others say there is none, and
+/// why. New values are appended, so the ordinals bindings carry stay put.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiPinState {
-    /// Dialling, or connected, within the pin.
+    /// A session on an exit of the pin is up.
     OnPin,
-    /// The pinned location is under maintenance and the proxy waits for it.
+    /// No session: the signed exit list withdraws the pinned location
+    /// (drained, or stale). The proxy waits for it, or under `Prefer` dials
+    /// another exit.
     PinnedLocationUnavailable,
-    /// The pinned location is under maintenance and the proxy runs through
-    /// another exit until it is back.
+    /// The pinned location is withdrawn and a session through another exit
+    /// is up until it is back.
     OutsidePin,
+    /// No session yet: the proxy dials within the pin, which the signed exit
+    /// list still serves. A pinned exit that does not answer reads so until
+    /// the list marks it stale; failed dials alone never move the proxy.
+    Connecting,
 }
 
 fn map_pin_policy(policy: FfiPinPolicy) -> warren_sdk::PinPolicy {
@@ -173,6 +181,7 @@ fn map_pin_state(state: warren_sdk::PinState) -> FfiPinState {
         warren_sdk::PinState::OnPin => FfiPinState::OnPin,
         warren_sdk::PinState::PinnedLocationUnavailable => FfiPinState::PinnedLocationUnavailable,
         warren_sdk::PinState::OutsidePin => FfiPinState::OutsidePin,
+        warren_sdk::PinState::Connecting => FfiPinState::Connecting,
     }
 }
 
@@ -1890,6 +1899,10 @@ mod tests {
         assert_eq!(
             super::map_pin_state(warren_sdk::PinState::OnPin),
             super::FfiPinState::OnPin
+        );
+        assert_eq!(
+            super::map_pin_state(warren_sdk::PinState::Connecting),
+            super::FfiPinState::Connecting
         );
     }
 

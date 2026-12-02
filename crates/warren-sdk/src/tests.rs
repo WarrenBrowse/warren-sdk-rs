@@ -4809,7 +4809,7 @@ mod pinned_proxy {
         pin_state.borrow_and_update();
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        assert_eq!(handle.pin_state(), crate::PinState::OnPin);
+        assert_eq!(handle.pin_state(), crate::PinState::Connecting);
         assert!(!pin_state.has_changed().unwrap());
         assert_ne!(handle.state(), ConnectionState::Connected);
     }
@@ -5154,8 +5154,9 @@ mod pinned_proxy {
             .expect("the listeners bind");
 
         assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
-        assert_eq!(handle.pin_state(), crate::PinState::OnPin);
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(5)).await);
         let mut pin_state = handle.watch_pin_state();
+        pin_state.borrow_and_update();
         drop(handle);
         let ended = tokio::time::timeout(Duration::from_secs(5), pin_state.changed()).await;
         assert!(
@@ -5163,5 +5164,324 @@ mod pinned_proxy {
             "dropping the handle stops the supervisor and the return task, which held the \
              pin state's only sender"
         );
+    }
+
+    /// The signed list's word on `exit` once the API stopped hearing from it:
+    /// still active, marked stale.
+    fn stale_listing(exit: &VerifiedExit) -> warren_discovery::Relay {
+        listing(exit, true).with_stale(true)
+    }
+
+    /// A pinned exit whose process is stopped: nothing answers on its port.
+    fn dead_exit(tag: u8) -> (std::net::UdpSocket, VerifiedExit) {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[tag; 32]);
+        let keys = warren_test_support::MultihopExitKeys {
+            ed25519_pubkey: key.verifying_key().to_bytes(),
+            x25519_pubkey: [tag; 32],
+            exit_id: [tag; 16],
+        };
+        let exit = fake_verified_exit(silent.local_addr().expect("addr"), &keys);
+        (silent, exit)
+    }
+
+    /// A client whose dial into silence fails at a 2 s idle timeout.
+    fn short_idle_client() -> std::sync::Arc<DefaultClient> {
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(
+            Duration::from_secs(2).try_into().expect("an idle timeout"),
+        ));
+        let (id, _m) = WarrenIdentity::generate();
+        std::sync::Arc::new(
+            WarrenClient::builder()
+                .identity(id)
+                .api_base("https://api.example.test")
+                .allow_any_server_key()
+                .transport_config(std::sync::Arc::new(transport))
+                .build()
+                .expect("build"),
+        )
+    }
+
+    /// A list over `pin` and `others`: `pin` as the first read lists it, then
+    /// as `later` lists it on every read after.
+    fn pin_listed_then(
+        pin: VerifiedExit,
+        others: Vec<VerifiedExit>,
+        later: fn(&VerifiedExit) -> warren_discovery::Relay,
+    ) -> crate::pin::RosterFetch {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::sync::Arc::new(move || {
+            let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let mut relays = vec![if first {
+                listing(&pin, true)
+            } else {
+                later(&pin)
+            }];
+            relays.extend(others.iter().map(|e| listing(e, true)));
+            let mut directory = vec![pin.clone()];
+            directory.extend(others.iter().cloned());
+            let roster = crate::pin::Roster {
+                relays,
+                directory,
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move { Ok(roster) })
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preferring_pin_whose_dead_exit_the_list_marks_stale_runs_through_another_exit() {
+        // Real exit, 2026-12-02: the pinned exit's process stopped, the API
+        // marked it stale and kept it active, and the client dialled it for
+        // three minutes, reporting itself on its pin with no egress.
+        let (silent, pin) = dead_exit(0x51);
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[0x52; 32]);
+        let (other_addr, other_keys, other_seen) =
+            warren_test_support::spawn_observed_multihop_exit(other_key, [0x53; 16], true).await;
+        let pinned_key = pin.exit_ed25519_pubkey;
+        let fetch = pin_listed_then(
+            pin,
+            vec![fake_verified_exit(other_addr, &other_keys)],
+            stale_listing,
+        );
+        let listeners = socks_only_listeners().await;
+
+        let handle = short_idle_client()
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(pinned_key),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fetch,
+            )
+            .await
+            .expect("the listeners bind");
+
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::OutsidePin,
+                Duration::from_secs(20)
+            )
+            .await
+        );
+        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(5)).await);
+        assert_eq!(other_seen.accepts(), 1);
+        drop(silent);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_exit_that_does_not_answer_while_the_list_serves_it_keeps_the_client_on_its_pin()
+     {
+        // Failed dials alone never move a client: whoever drops the pinned
+        // country's exits on the path would otherwise pick its country.
+        let (silent, pin) = dead_exit(0x54);
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]);
+        let (other_addr, other_keys, other_seen) =
+            warren_test_support::spawn_observed_multihop_exit(other_key, [0x56; 16], true).await;
+        let pinned_key = pin.exit_ed25519_pubkey;
+        let fetch = pin_listed_then(
+            pin,
+            vec![fake_verified_exit(other_addr, &other_keys)],
+            |exit| listing(exit, true),
+        );
+        let listeners = socks_only_listeners().await;
+
+        let handle = short_idle_client()
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(pinned_key),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fetch,
+            )
+            .await
+            .expect("the listeners bind");
+        let mut states = handle.watch_pin_state();
+        states.borrow_and_update();
+        tokio::time::sleep(Duration::from_secs(12)).await;
+
+        assert_eq!(other_seen.accepts(), 0, "the other exit is never dialled");
+        assert_eq!(
+            handle.pin_state(),
+            crate::PinState::Connecting,
+            "no session: the state does not claim the pin"
+        );
+        assert!(
+            !states.has_changed().expect("live"),
+            "and never claimed it meanwhile"
+        );
+        assert_ne!(handle.state(), ConnectionState::Connected);
+        drop(silent);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_proxy_whose_session_ended_says_so_until_the_redial_is_up() {
+        let first_key = ed25519_dalek::SigningKey::from_bytes(&[0x57; 32]);
+        let (first_addr, first_keys, _first_seen) =
+            warren_test_support::spawn_observed_multihop_exit(first_key, [0x58; 16], true).await;
+        let second_key = ed25519_dalek::SigningKey::from_bytes(&[0x59; 32]);
+        let (second_addr, second_keys, second_seen) =
+            warren_test_support::spawn_observed_multihop_exit(second_key, [0x5a; 16], true).await;
+        let exits = vec![
+            fake_verified_exit(first_addr, &first_keys),
+            fake_verified_exit(second_addr, &second_keys),
+        ];
+        // Every read after the first takes 3 s: the window between the end of
+        // a session and the next one, which the state must not paper over.
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let slow = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+            let roster = crate::pin::Roster {
+                relays: exits.iter().map(|e| listing(e, true)).collect(),
+                directory: exits.clone(),
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move {
+                if slow {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                Ok(roster)
+            })
+        });
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_probed(
+                crate::ExitPin::Location {
+                    country: "zz".to_owned(),
+                    city: None,
+                },
+                crate::PinPolicy::Strict,
+                &listeners,
+                None,
+                fetch,
+                crate::supervisor::EgressProbeArm::Publish(probe_tx),
+            )
+            .await
+            .expect("the listeners bind");
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(10)).await);
+
+        let convict = tokio::time::timeout(Duration::from_secs(5), probe_rx.recv())
+            .await
+            .expect("the epoch armed its probe")
+            .expect("notifier");
+        convict.notify_one();
+
+        assert!(
+            reaches_pin_state(&handle, crate::PinState::Connecting, Duration::from_secs(2)).await,
+            "the session is gone while the redial reads the list"
+        );
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(10)).await);
+        assert_eq!(second_seen.accepts(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_the_fallback_for_the_pin_leaves_nothing_open_toward_it() {
+        // Real exit, 2026-12-02: about 24 packets a minute kept going to the
+        // fallback exit after the return, its session's keep-alives: the
+        // epoch that ended still held it.
+        let pin_key = ed25519_dalek::SigningKey::from_bytes(&[0x5b; 32]);
+        let (pin_addr, pin_keys, pin_seen) =
+            warren_test_support::spawn_observed_multihop_exit(pin_key, [0x5c; 16], true).await;
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[0x5d; 32]);
+        let (other_addr, other_keys, other_seen) =
+            warren_test_support::spawn_observed_multihop_exit(other_key, [0x5e; 16], true).await;
+        let pin = fake_verified_exit(pin_addr, &pin_keys);
+        let other = fake_verified_exit(other_addr, &other_keys);
+        let pin_served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served = std::sync::Arc::clone(&pin_served);
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let pin_active = served.load(std::sync::atomic::Ordering::SeqCst);
+            let roster = crate::pin::Roster {
+                relays: vec![listing(&pin, pin_active), listing(&other, true)],
+                directory: vec![pin.clone(), other.clone()],
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move { Ok(roster) })
+        });
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_probed(
+                crate::ExitPin::ExitKey(pin_keys.ed25519_pubkey),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fetch,
+                crate::supervisor::EgressProbeArm::Publish(probe_tx),
+            )
+            .await
+            .expect("the listeners bind");
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::OutsidePin,
+                Duration::from_secs(10)
+            )
+            .await
+        );
+        assert_eq!(other_seen.open(), 1);
+
+        // The pin is served again and the fallback's epoch ends; the
+        // conviction makes the redial read the list, as a return does.
+        pin_served.store(true, std::sync::atomic::Ordering::SeqCst);
+        let convict = tokio::time::timeout(Duration::from_secs(5), probe_rx.recv())
+            .await
+            .expect("the epoch armed its probe")
+            .expect("notifier");
+        convict.notify_one();
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(10)).await);
+        assert_eq!(pin_seen.open(), 1);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while other_seen.open() > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the session to the exit that was left is closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebuild_the_return_asks_for_closes_the_session_it_replaces() {
+        // The way back to the pin ends the epoch with the host's own rebuild
+        // request; the session it ran on is closed, not left to its
+        // keep-alives.
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[0x5f; 32]);
+        let (addr, keys, seen) =
+            warren_test_support::spawn_observed_multihop_exit(exit_key, [0x60; 16], true).await;
+        let exit = fake_verified_exit(addr, &keys);
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let roster = crate::pin::Roster {
+                relays: vec![listing(&exit, true)],
+                directory: vec![exit.clone()],
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move { Ok(roster) })
+        });
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(keys.ed25519_pubkey),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fetch,
+            )
+            .await
+            .expect("the listeners bind");
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(10)).await);
+
+        handle.request_reconnect();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen.accepts() < 2 || seen.open() != 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("one session open after the rebuild, the replaced one closed");
     }
 }

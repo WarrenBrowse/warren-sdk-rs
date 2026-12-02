@@ -88,7 +88,7 @@ impl ExitQuery {
     /// `true` if `relay` satisfies every constraint.
     #[must_use]
     pub(crate) fn matches(&self, relay: &Relay) -> bool {
-        if !relay.is_active() {
+        if !relay.is_active() || relay.is_stale() {
             return false;
         }
         if !location_matches(&self.location, relay) {
@@ -204,6 +204,14 @@ mod tests {
         // Without the requirement, all three pass.
         assert!(ExitQuery::any().matches(&unknown));
         assert!(ExitQuery::any().matches(&disabled));
+    }
+
+    #[test]
+    fn a_relay_the_list_marks_stale_never_matches() {
+        let stale = relay_with(&["127.0.0.1:443"], true).with_stale(true);
+
+        assert!(!ExitQuery::any().matches(&stale));
+        assert!(ExitQuery::any().matches(&stale.with_stale(false)));
     }
 
     #[test]

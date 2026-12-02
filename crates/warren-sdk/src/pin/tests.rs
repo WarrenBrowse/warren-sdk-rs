@@ -42,10 +42,11 @@ fn nl() -> ExitPin {
     }
 }
 
-/// What the API serves: NL (tag 1) and DE (tag 2), NL withdrawn or not;
-/// `failing` makes every read fail.
+/// What the API serves: NL (tag 1) and DE (tag 2), NL withdrawn or not,
+/// marked stale or not; `failing` makes every read fail.
 struct Served {
     nl_active: Mutex<bool>,
+    nl_stale: Mutex<bool>,
     fetches: AtomicUsize,
     failing: Mutex<bool>,
 }
@@ -54,6 +55,7 @@ impl Served {
     fn new(nl_active: bool) -> Arc<Self> {
         Arc::new(Self {
             nl_active: Mutex::new(nl_active),
+            nl_stale: Mutex::new(false),
             fetches: AtomicUsize::new(0),
             failing: Mutex::new(false),
         })
@@ -61,6 +63,12 @@ impl Served {
 
     fn set_nl_active(&self, active: bool) {
         *self.nl_active.lock().unwrap() = active;
+    }
+
+    /// The API's mark for an exit that stopped reporting: still listed
+    /// active, past its heartbeat window.
+    fn set_nl_stale(&self, stale: bool) {
+        *self.nl_stale.lock().unwrap() = stale;
     }
 
     fn fetches(&self) -> usize {
@@ -72,6 +80,7 @@ impl Served {
         Arc::new(move || {
             served.fetches.fetch_add(1, Ordering::SeqCst);
             let nl_active = *served.nl_active.lock().unwrap();
+            let nl_stale = *served.nl_stale.lock().unwrap();
             let failing = *served.failing.lock().unwrap();
             Box::pin(async move {
                 if failing {
@@ -80,7 +89,7 @@ impl Served {
                 Ok(Roster {
                     expires_at: u64::MAX,
                     directory: vec![exit(1, "NL"), exit(2, "DE")],
-                    relays: vec![listed(1, nl_active), listed(2, true)],
+                    relays: vec![listed(1, nl_active).with_stale(nl_stale), listed(2, true)],
                 })
             })
         })
@@ -143,7 +152,7 @@ async fn strict_waits_while_the_pin_is_withdrawn_and_dials_it_once_it_is_served_
         .expect("the pin is dialled once the list serves it again");
 
     assert_eq!(exit.country, "NL");
-    assert_eq!(*state.borrow(), PinState::OnPin);
+    assert_eq!(*state.borrow(), PinState::Connecting);
 }
 
 #[tokio::test(start_paused = true)]
@@ -154,6 +163,8 @@ async fn prefer_leaves_a_withdrawn_pin_and_returns_once_it_held_servable() {
 
     let elsewhere = pinned.next_exit().await;
     assert_eq!(elsewhere.country, "DE");
+    assert_eq!(*state.borrow(), PinState::PinnedLocationUnavailable);
+    pinned.session_up();
     assert_eq!(*state.borrow(), PinState::OutsidePin);
 
     served.set_nl_active(true);
@@ -174,7 +185,9 @@ async fn prefer_leaves_a_withdrawn_pin_and_returns_once_it_held_servable() {
         "the datapath is told to go back once the hold is over"
     );
 
+    pinned.session_down();
     assert_eq!(pinned.next_exit().await.country, "NL");
+    pinned.session_up();
     assert_eq!(*state.borrow(), PinState::OnPin);
 }
 
@@ -186,11 +199,14 @@ async fn a_reconnect_during_the_hold_dials_the_servable_pin_at_once() {
     let served = Served::new(false);
     let pinned = connector(PinPolicy::Prefer, &served);
     assert_eq!(pinned.next_exit().await.country, "DE");
+    pinned.session_up();
 
     served.set_nl_active(true);
     pinned.roster_due();
+    pinned.session_down();
 
     assert_eq!(pinned.next_exit().await.country, "NL");
+    pinned.session_up();
     assert_eq!(*pinned.watch_state().borrow(), PinState::OnPin);
 }
 
@@ -199,6 +215,7 @@ async fn the_return_waits_for_a_read_that_succeeded() {
     let served = Served::new(false);
     let pinned = connector(PinPolicy::Prefer, &served);
     assert_eq!(pinned.next_exit().await.country, "DE");
+    pinned.session_up();
     served.set_nl_active(true);
     let mut back = tokio::spawn({
         let pinned = Arc::clone(&pinned);
@@ -273,6 +290,7 @@ async fn a_drain_makes_the_next_pick_decide_on_a_fresh_list() {
 async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
     let served = Arc::new(Served {
         nl_active: Mutex::new(false),
+        nl_stale: Mutex::new(false),
         fetches: AtomicUsize::new(0),
         failing: Mutex::new(false),
     });
@@ -345,9 +363,11 @@ fn counting_rebuilds(
         let picker = Arc::clone(&picker);
         let before_pick = Arc::clone(&before_pick);
         tokio::spawn(async move {
+            picker.session_down();
             before_pick();
             picker.roster_due();
             picker.next_exit().await;
+            picker.session_up();
         });
     }));
     (rebuilds, task)
@@ -358,6 +378,7 @@ async fn a_return_rebuild_lands_back_on_the_pin() {
     let served = Served::new(false);
     let pinned = connector(PinPolicy::Prefer, &served);
     assert_eq!(pinned.next_exit().await.country, "DE");
+    pinned.session_up();
     let (rebuilds, _task) = counting_rebuilds(&pinned, || {});
 
     served.set_nl_active(true);
@@ -375,6 +396,7 @@ async fn a_return_whose_rebuild_finds_the_pin_withdrawn_again_is_watched_for_aga
     let served = Served::new(false);
     let pinned = connector(PinPolicy::Prefer, &served);
     assert_eq!(pinned.next_exit().await.country, "DE");
+    pinned.session_up();
     let flapped = Arc::new(AtomicUsize::new(0));
     let (rebuilds, _task) = {
         let (served, flapped) = (Arc::clone(&served), Arc::clone(&flapped));
@@ -465,7 +487,7 @@ async fn a_list_never_read_is_not_reported_as_maintenance() {
             .await
             .is_none()
     );
-    assert_eq!(*pinned.watch_state().borrow(), PinState::OnPin);
+    assert_eq!(*pinned.watch_state().borrow(), PinState::Connecting);
     assert!(reads.load(Ordering::SeqCst) >= 3, "the read is tried again");
 }
 
@@ -492,7 +514,7 @@ async fn a_read_that_times_out_is_tried_again_without_claiming_maintenance() {
         .is_none()
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
-    assert_eq!(*pinned.watch_state().borrow(), PinState::OnPin);
+    assert_eq!(*pinned.watch_state().borrow(), PinState::Connecting);
 }
 
 #[tokio::test(start_paused = true)]
@@ -539,6 +561,7 @@ async fn blocked_rereads_cannot_keep_a_prefer_client_off_its_pin_past_the_lists_
     let pinned =
         Arc::new(PinnedConnector::new(nl(), PinPolicy::Prefer, false, fetch).with_clock(wall));
     assert_eq!(pinned.next_exit().await.country, "DE");
+    pinned.session_up();
     *failing.lock().unwrap() = true;
     let mut back = tokio::spawn({
         let pinned = Arc::clone(&pinned);
@@ -665,4 +688,172 @@ async fn a_session_the_exit_closed_for_a_drain_reads_the_list_before_the_redial(
     pinned.next_exit().await;
 
     assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn an_exit_the_list_marks_stale_is_not_servable() {
+    let directory = vec![exit(1, "NL"), exit(2, "NL")];
+    let relays = vec![listed(1, true).with_stale(true), listed(2, true)];
+
+    let picked = servable(&directory, &relays, Some(&nl()), true);
+
+    assert_eq!(
+        picked.iter().map(|e| e.exit_id[0]).collect::<Vec<_>>(),
+        vec![2]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefer_leaves_a_pin_the_list_marks_stale_on_the_first_dial() {
+    // Real exit, 2026-12-02: the pinned exit's process was stopped before the
+    // first dial, and the client dialled it for three minutes with no egress,
+    // never leaving, whatever the list said of it.
+    let served = Served::new(true);
+    served.set_nl_stale(true);
+    let pinned = connector(PinPolicy::Prefer, &served);
+
+    assert_eq!(pinned.next_exit().await.country, "DE");
+    assert_eq!(
+        *pinned.watch_state().borrow(),
+        PinState::PinnedLocationUnavailable
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefer_leaves_a_pin_the_list_marks_stale_on_a_redial() {
+    let served = Served::new(true);
+    let pinned = connector(PinPolicy::Prefer, &served);
+    assert_eq!(pinned.next_exit().await.country, "NL");
+
+    served.set_nl_stale(true);
+    pinned.dial_failed([1; 16]);
+
+    assert_eq!(pinned.next_exit().await.country, "DE");
+}
+
+/// Ten minutes of a strict pick on a pin the list marks stale: no exit, the
+/// state says why, and the list is read on the pacing alone.
+async fn strict_waits_ten_stale_minutes(served: &Arc<Served>, pinned: &Arc<PinnedConnector>) {
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(pinned);
+        async move { pinned.next_exit().await }
+    });
+    let before = served.fetches();
+
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(10 * 60))
+            .await
+            .is_none(),
+        "a strict pin neither dials a stale exit nor leaves its location"
+    );
+    assert_eq!(
+        *pinned.watch_state().borrow(),
+        PinState::PinnedLocationUnavailable
+    );
+    // The pacing: 24 to 36 s, then 48 to 72 s, then 96 to 144 s apart.
+    let reads = served.fetches() - before;
+    assert!(
+        (5..=8).contains(&reads),
+        "the list is read on the pacing, not at the dial rate: {reads} reads"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn strict_waits_on_a_pin_the_list_marks_stale_on_the_first_dial() {
+    let served = Served::new(true);
+    served.set_nl_stale(true);
+    let pinned = connector(PinPolicy::Strict, &served);
+
+    strict_waits_ten_stale_minutes(&served, &pinned).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn strict_waits_on_a_pin_the_list_marks_stale_on_a_redial() {
+    let served = Served::new(true);
+    let pinned = connector(PinPolicy::Strict, &served);
+    assert_eq!(pinned.next_exit().await.country, "NL");
+
+    served.set_nl_stale(true);
+    pinned.dial_failed([1; 16]);
+
+    strict_waits_ten_stale_minutes(&served, &pinned).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_dials_on_a_pin_the_list_still_serves_never_move_either_policy() {
+    // Whoever blocks the pinned country's exits on the path makes every dial
+    // fail; only the signed list may move a client to another country.
+    for policy in [PinPolicy::Strict, PinPolicy::Prefer] {
+        let served = Served::new(true);
+        let pinned = connector(policy, &served);
+
+        for _ in 0..20 {
+            let exit = tokio::time::timeout(Duration::from_secs(60), pinned.next_exit())
+                .await
+                .expect("a pin the list serves is dialled again");
+            assert_eq!(exit.country, "NL", "{policy:?}");
+            pinned.dial_failed(exit.exit_id);
+            tokio::time::advance(Duration::from_secs(15)).await;
+        }
+        assert_eq!(*pinned.watch_state().borrow(), PinState::Connecting);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_state_says_on_the_pin_only_while_a_session_there_is_up() {
+    let served = Served::new(true);
+    let pinned = connector(PinPolicy::Prefer, &served);
+    let state = pinned.watch_state();
+    assert_eq!(*state.borrow(), PinState::Connecting, "nothing dialled yet");
+
+    pinned.next_exit().await;
+    assert_eq!(
+        *state.borrow(),
+        PinState::Connecting,
+        "a pick is not a session"
+    );
+    pinned.session_up();
+    assert_eq!(*state.borrow(), PinState::OnPin);
+    pinned.session_down();
+    assert_eq!(*state.borrow(), PinState::Connecting);
+
+    served.set_nl_active(false);
+    pinned.roster_due();
+    pinned.next_exit().await;
+    pinned.session_up();
+    assert_eq!(*state.borrow(), PinState::OutsidePin);
+    pinned.session_down();
+    assert_eq!(
+        *state.borrow(),
+        PinState::PinnedLocationUnavailable,
+        "no session, and the list withdraws the pin"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_preferring_pin_leaves_a_dead_exit_within_one_read_floor_of_its_stale_mark() {
+    // The bound the docs state: once the list marks the dead exit stale, the
+    // failed dials' asked reads see it within one floor and one dial.
+    const DIAL_EVERY: Duration = Duration::from_secs(15);
+    let served = Served::new(true);
+    let pinned = connector(PinPolicy::Prefer, &served);
+    for _ in 0..4 {
+        let exit = pinned.next_exit().await;
+        assert_eq!(exit.country, "NL");
+        pinned.dial_failed(exit.exit_id);
+        tokio::time::advance(DIAL_EVERY).await;
+    }
+
+    served.set_nl_stale(true);
+    let marked = Instant::now();
+    loop {
+        let exit = pinned.next_exit().await;
+        if exit.country == "DE" {
+            break;
+        }
+        pinned.dial_failed(exit.exit_id);
+        tokio::time::advance(DIAL_EVERY).await;
+    }
+
+    assert!(Instant::now() - marked <= ASKED_READ_INTERVAL + DIAL_EVERY);
 }

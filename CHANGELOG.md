@@ -439,6 +439,33 @@ the pre-release `0.0.x` line.
   times across the wclaude fleet in three days. The message now names both
   causes; a caller that knows whether the host has a route decides.
 
+### Fixed
+
+- A pinned proxy treats an exit the signed exit list marks `stale` (it
+  stopped reporting to the API, and stays listed active) like a withdrawn
+  one, on its first dial as on a redial: `Prefer` runs through another exit
+  and returns through the usual hold, `Strict` waits without dialling and
+  reads the list on the pacing. The mark used to be dropped when the list was
+  verified: on a real exit whose process was stopped, both policies dialled it
+  for three minutes with no egress. `Relay::is_stale` and `with_stale` are
+  new, and an `ExitQuery` never matches a stale relay. Failed dials alone
+  still never move a proxy off its pin, so a dead exit the list has not
+  marked yet (90 to 120 s after it died, then up to one 30 s read floor and
+  one dial) leaves the proxy with no session.
+- `PinState` reports a session, not a pick: `OnPin` and `OutsidePin` while a
+  session is up, the new `Connecting` while the proxy dials within a pin the
+  list serves (the first dial, a redial, a pinned exit that does not answer),
+  and `PinnedLocationUnavailable` while the list withdraws the pin and no
+  session is up. A proxy whose pinned exit was dead used to report `OnPin`
+  with no egress. The FFI's `FfiPinState` gains `Connecting`, appended.
+- An epoch of a supervised datapath closes its session when it ends, whatever
+  ended it (a host rebuild, the way back to a pin, an egress-dead conviction,
+  a moved path, a drain). The netstack held the ended session while it
+  waited for a packet, and its keep-alives reached the exit that was left,
+  about 24 packets a minute on a real exit after a return to the pin.
+- The `live_pinned` example prints the SDK's log lines on stderr, level from
+  `RUST_LOG` (default `info`).
+
 ### Added
 
 - `PathQuality` reports `sent_packets` (QUIC packets that reached the wire),

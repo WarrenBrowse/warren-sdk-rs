@@ -1993,9 +1993,10 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
     /// list, re-read when the one held is two minutes old, after a failed dial
     /// or a drain (an advisory, a refused dial, a drain close), and, while the
     /// pin is withdrawn, on the pacing described on
-    /// [`PinPolicy`](crate::PinPolicy). An exit the list read last withdraws is
-    /// not dialled, until that list passes its signed expiry with no fresher
-    /// one readable (the pin then wins; see the `pin` module).
+    /// [`PinPolicy`](crate::PinPolicy). An exit the list read last withdraws
+    /// (inactive, or stale) is not dialled, until that list passes its signed
+    /// expiry with no fresher one readable (the pin then wins; see the `pin`
+    /// module). Failed dials alone never move the proxy off its pin.
     /// [`SupervisedProxyHandle::watch_pin_state`] says when the pinned
     /// location is under maintenance.
     ///
@@ -2135,12 +2136,13 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         let _ = epoch_ends.set(std::sync::Mutex::new(handle.watch_epoch_end()));
         handle.pin_state_rx = connector.watch_state();
         let reconnect = Arc::clone(&handle.reconnect_request);
-        handle.pin_task = Some(tokio::spawn(crate::pin::return_loop(
-            connector,
-            move || {
-                reconnect.notify_one();
-            },
-        )));
+        let sessions = crate::pin::follow_sessions(Arc::clone(&connector), handle.watch_state());
+        let returns = crate::pin::return_loop(connector, move || {
+            reconnect.notify_one();
+        });
+        handle.pin_task = Some(tokio::spawn(async move {
+            tokio::join!(sessions, returns);
+        }));
         Ok(handle)
     }
 }

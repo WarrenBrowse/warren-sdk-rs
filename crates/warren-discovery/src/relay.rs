@@ -49,6 +49,7 @@ pub struct Relay {
     cover_domain: Option<String>,
     port_forward: Option<bool>,
     tcp_fallback: Option<bool>,
+    stale: bool,
 }
 
 impl Relay {
@@ -74,6 +75,7 @@ impl Relay {
             cover_domain: None,
             port_forward: None,
             tcp_fallback: None,
+            stale: false,
         }
     }
 
@@ -110,6 +112,23 @@ impl Relay {
     pub fn with_tcp_fallback(mut self, tcp_fallback: Option<bool>) -> Self {
         self.tcp_fallback = tcp_fallback;
         self
+    }
+
+    /// Sets the signed list's verdict that the exit missed its heartbeats
+    /// (v11 `stale`). An absent mark is `false`.
+    #[must_use]
+    pub fn with_stale(mut self, stale: bool) -> Self {
+        self.stale = stale;
+        self
+    }
+
+    /// `true` when the signed list says the exit stopped reporting to the API
+    /// past its heartbeat window. The API's rule is that such an exit is a
+    /// diagnostic and never a candidate: it is still listed so a client can
+    /// tell "stopped answering" from "decommissioned", not to be dialled.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.stale
     }
 
     /// Ed25519 identity of the exit (32-byte pubkey).

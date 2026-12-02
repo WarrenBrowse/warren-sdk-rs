@@ -2338,6 +2338,15 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                     up_since.elapsed(),
                     post_handshake_kill(cause, close),
                 );
+                // The epoch is over whatever ended it, so its session goes
+                // with it. Dropping the epoch's handles is not enough: the
+                // netstack's reader holds the sink while it waits for a
+                // packet an idle session never brings, and the session's
+                // keep-alives then reach the exit that was left for as long
+                // as the process runs.
+                if let Some(session) = &closing {
+                    session.force_close_for_reconnect();
+                }
                 drop(closing);
                 let _ = outputs.epoch_end_tx.send(Some(EpochEnd {
                     cause,

@@ -816,6 +816,7 @@ async fn next_downlink(
 #[derive(Clone, Default)]
 pub struct ExitObserver {
     accepts: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
     client_addrs: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 }
 
@@ -825,6 +826,13 @@ impl ExitObserver {
     #[must_use]
     pub fn accepts(&self) -> usize {
         self.accepts.load(Ordering::SeqCst)
+    }
+
+    /// How many accepted connections are still open, as the exit sees them:
+    /// a client that left an exit and still holds its session keeps it here.
+    #[must_use]
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
     }
 
     /// The successive client source addresses seen on the accepted
@@ -886,6 +894,13 @@ pub async fn spawn_observed_multihop_exit(
                 continue;
             };
             spawned.accepts.fetch_add(1, Ordering::SeqCst);
+            spawned.open.fetch_add(1, Ordering::SeqCst);
+            let open = Arc::clone(&spawned.open);
+            let closing = conn.clone();
+            tokio::spawn(async move {
+                closing.closed().await;
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
             let recipient_priv = Arc::clone(&recipient_priv);
             let addrs = Arc::clone(&spawned.client_addrs);
             tokio::spawn(async move {

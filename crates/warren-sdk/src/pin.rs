@@ -3,8 +3,11 @@
 //!
 //! A rollout drains an exit by flipping it inactive in the signed exit list;
 //! the exit stays listed and refuses every new session until the drain ends.
-//! A datapath pinned to that exit, or to a country whose only exit it is, then
-//! has two choices, and the host picks one with [`PinPolicy`]:
+//! An exit that stopped reporting to the API (its process died, its host is
+//! down) stays listed active and is marked stale once it has missed its
+//! heartbeats for 90 s. Either mark withdraws the exit. A datapath pinned to
+//! that exit, or to a country whose only exit it is, then has two choices,
+//! and the host picks one with [`PinPolicy`]:
 //!
 //! - [`PinPolicy::Strict`] keeps the pin: no service while it is withdrawn.
 //!   The datapath re-reads the signed list on the pacing below and dials the
@@ -14,6 +17,18 @@
 //!   withdrawn and comes back once it has stayed servable for the hold.
 //!
 //! Either way [`PinState`] says what is happening, for a host to show.
+//!
+//! The signed list is the only thing that moves a datapath off its pin, on
+//! its first dial as on every redial. Failed dials never do: whoever drops
+//! the pinned country's exits on the path would otherwise choose the client's
+//! country. So a pinned exit that died and that the list has not marked stale
+//! yet leaves a datapath with no session under either policy
+//! ([`PinState::Connecting`]): up to 90 s after the exit's last heartbeat
+//! (heartbeats are 30 s apart, so 90 to 120 s after it died), then until the
+//! datapath's next read of the list, which a failed dial asks for at most once
+//! per [`ASKED_READ_INTERVAL`] and the next dial takes. Strict then waits
+//! without dialling, re-reading the list on the pacing below; Prefer runs
+//! through another exit.
 //!
 //! The pacing and the return rule are the shared ones of
 //! [`warren_pin_return`], which the Warren desktop daemon runs too:
@@ -118,24 +133,41 @@ impl ExitPin {
 /// Where a pinned datapath stands. Carries nothing about the exits
 /// themselves, so a host may show or log it as is. Exhaustive for the same
 /// reason as [`PinPolicy`].
+///
+/// [`Self::OnPin`] and [`Self::OutsidePin`] say a session is up; the two
+/// others say there is none, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinState {
-    /// Dialling, or connected, within the pin.
+    /// A session on an exit of the pin is up.
     OnPin,
-    /// The pinned location is under maintenance: the signed exit list
-    /// withdraws every exit of it and, under [`PinPolicy::Strict`] (or with
-    /// nothing servable anywhere), the datapath waits for it.
+    /// No session yet: the datapath is dialling within the pin, which the
+    /// signed exit list still serves. The first dial, a redial after a
+    /// session ended, and a pinned exit that does not answer all read so.
+    /// Failed dials alone never move a datapath off its pin, under either
+    /// policy: whoever blocks the pinned country's exits on the path would
+    /// otherwise choose the client's country. A pinned exit that died stays
+    /// here until the API marks it stale, which it does once the exit has
+    /// missed its heartbeats for 90 s (each heartbeat is 30 s apart), and the
+    /// datapath reads that at its next read of the list, asked by the failed
+    /// dial at most once per 30 s.
+    Connecting,
+    /// No session: the signed exit list withdraws every exit of the pinned
+    /// location (drained, or stale). Under [`PinPolicy::Strict`], or with
+    /// nothing servable anywhere, the datapath waits for it; under
+    /// [`PinPolicy::Prefer`] it is dialling another exit.
     PinnedLocationUnavailable,
-    /// The pinned location is under maintenance and, under
-    /// [`PinPolicy::Prefer`], the datapath runs through another exit until it
-    /// is back.
+    /// The signed exit list withdraws the pinned location and, under
+    /// [`PinPolicy::Prefer`], a session through another exit is up until the
+    /// pin is back.
     OutsidePin,
 }
 
 /// The exits a dial may go to under the signed exit list `relays`: those of
 /// `directory` it lists (an exit it does not vouch for is never dialled),
-/// active with a positive weight while its signature holds (`withdrawals`),
-/// within `pin` when given, highest weight first.
+/// active, not stale and with a positive weight while its signature holds
+/// (`withdrawals`), within `pin` when given, highest weight first. The API
+/// lists an exit that stopped reporting as stale so a client can tell it from
+/// a decommissioned one; it is never a candidate.
 #[must_use]
 pub(crate) fn servable(
     directory: &[VerifiedExit],
@@ -148,7 +180,7 @@ pub(crate) fn servable(
         .filter(|e| {
             relays.iter().any(|r| {
                 r.endpoint_id() == e.exit_ed25519_pubkey
-                    && (!withdrawals || (r.is_active() && r.weight() > 0))
+                    && (!withdrawals || (r.is_active() && !r.is_stale() && r.weight() > 0))
             })
         })
         .filter(|e| pin.is_none_or(|p| p.matches(e)))
@@ -200,6 +232,8 @@ pub(crate) struct PinnedConnector {
     unix_now: fn() -> u64,
     /// The exit the last pick returned, which the epoch now ending ran on.
     last_picked: std::sync::Mutex<Option<[u8; 16]>>,
+    /// Whether that exit is within the pin: what a session up on it is.
+    last_on_pin: AtomicBool,
     /// Exits whose dial failed or whose session was convicted, with when:
     /// tried after the others until the entry lapses, so an exit listed live
     /// but failing is not redialled for ever while another exit could serve.
@@ -256,10 +290,11 @@ impl PinnedConnector {
                 poll_at: None,
                 read_at: None,
             }),
-            state_tx: tokio::sync::watch::channel(PinState::OnPin).0,
+            state_tx: tokio::sync::watch::channel(PinState::Connecting).0,
             picks_tx: tokio::sync::watch::channel(0).0,
             unix_now: now_unix_secs,
             last_picked: std::sync::Mutex::new(None),
+            last_on_pin: AtomicBool::new(true),
             failed: std::sync::Mutex::new(Vec::new()),
             asked_read_at: std::sync::Mutex::new(None),
         }
@@ -365,6 +400,30 @@ impl PinnedConnector {
         }
     }
 
+    /// A session on the exit the last pick returned is up.
+    pub(crate) fn session_up(&self) {
+        self.set_state(if self.last_on_pin.load(Ordering::SeqCst) {
+            PinState::OnPin
+        } else {
+            PinState::OutsidePin
+        });
+    }
+
+    /// The session is gone. A state that says why there is none (set by a
+    /// pick) is kept; one that says a session is up is not true any more.
+    pub(crate) fn session_down(&self) {
+        self.state_tx.send_if_modified(|current| {
+            let down = match *current {
+                PinState::OnPin => PinState::Connecting,
+                PinState::OutsidePin => PinState::PinnedLocationUnavailable,
+                other => other,
+            };
+            let changed = *current != down;
+            *current = down;
+            changed
+        });
+    }
+
     /// Where the datapath stands, for the host.
     pub(crate) fn watch_state(&self) -> tokio::sync::watch::Receiver<PinState> {
         self.state_tx.subscribe()
@@ -463,8 +522,9 @@ impl PinnedConnector {
                     tracing::info!("pinned datapath: back on the pinned location");
                 }
                 inner.poll_at = None;
-                self.set_state(PinState::OnPin);
+                self.set_state(PinState::Connecting);
                 *lock(&self.last_picked) = Some(on_pin.exit_id);
+                self.last_on_pin.store(true, Ordering::SeqCst);
                 self.picked();
                 return on_pin;
             }
@@ -473,13 +533,14 @@ impl PinnedConnector {
             if self.policy == PinPolicy::Prefer
                 && let Some(elsewhere) = self.ordered(outside, &inner, now).into_iter().next()
             {
-                if self.set_state(PinState::OutsidePin) {
+                if self.set_state(PinState::PinnedLocationUnavailable) {
                     tracing::warn!(
                         "pinned datapath: the signed exit list withdraws the pinned location; \
                          running through another exit until it is back"
                     );
                 }
                 *lock(&self.last_picked) = Some(elsewhere.exit_id);
+                self.last_on_pin.store(false, Ordering::SeqCst);
                 self.picked();
                 return elsewhere;
             }
@@ -571,6 +632,26 @@ pub(crate) async fn return_loop(connector: Arc<PinnedConnector>, reconnect: impl
         // a pin withdrawn again by then leaves the state outside the pin,
         // unchanged, and only a new watch polls for the next return.
         if picks.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Keeps the pin state true to the datapath: a session up reads as on or
+/// outside the pin, any other connection state as no session, until the
+/// supervisor is gone. Only the latest connection state counts, so a late
+/// wake-up cannot leave a session state behind a session that ended.
+pub(crate) async fn follow_sessions(
+    connector: Arc<PinnedConnector>,
+    mut states: tokio::sync::watch::Receiver<crate::ConnectionState>,
+) {
+    loop {
+        if *states.borrow_and_update() == crate::ConnectionState::Connected {
+            connector.session_up();
+        } else {
+            connector.session_down();
+        }
+        if states.changed().await.is_err() {
             return;
         }
     }

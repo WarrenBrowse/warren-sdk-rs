@@ -62,9 +62,38 @@ fn relay_from_warren(wr: &WarrenRelay) -> Relay {
     })
 }
 
-fn project(v: warren_discovery_core::VerifiedRelayList) -> VerifiedRelayList {
+/// The endpoint ids of the nodes the list marks `stale`, read from the same
+/// document the core verifier accepted, so the signature covers every mark.
+/// The core projection to `WarrenRelay` drops the mark; reading it here keeps
+/// a node the API says stopped reporting out of every pick.
+fn stale_endpoint_ids(s: &str) -> Vec<[u8; 32]> {
+    let Ok(signed) = serde_json::from_str::<SignedRelayList>(s) else {
+        return Vec::new();
+    };
+    signed
+        .nodes
+        .iter()
+        .filter(|n| n.stale == Some(true))
+        .filter_map(|n| {
+            let mut id = [0u8; 32];
+            hex::decode_to_slice(&n.id, &mut id).ok().map(|()| id)
+        })
+        .collect()
+}
+
+fn project(v: warren_discovery_core::VerifiedRelayList, stale: &[[u8; 32]]) -> VerifiedRelayList {
     VerifiedRelayList {
-        relays: RelayList::new(v.relays.relays().iter().map(relay_from_warren).collect()),
+        relays: RelayList::new(
+            v.relays
+                .relays()
+                .iter()
+                .map(|wr| {
+                    let relay = relay_from_warren(wr);
+                    let marked = stale.contains(&relay.endpoint_id());
+                    relay.with_stale(marked)
+                })
+                .collect(),
+        ),
         generation: v.generation,
         signed_at: v.signed_at,
         expires_at: v.expires_at,
@@ -81,7 +110,8 @@ pub fn verify_signed_relay_list(
     s: &str,
     expected_server_pubkey: Option<&str>,
 ) -> Result<VerifiedRelayList, SignedError> {
-    warren_discovery_core::verify_signed_relay_list(s, expected_server_pubkey).map(project)
+    warren_discovery_core::verify_signed_relay_list(s, expected_server_pubkey)
+        .map(|v| project(v, &stale_endpoint_ids(s)))
 }
 
 /// Multi-key variant for pinned-key rotation (empty slice = TOFU).
@@ -93,7 +123,8 @@ pub fn verify_signed_relay_list_any(
     s: &str,
     expected_server_pubkeys: &[&str],
 ) -> Result<VerifiedRelayList, SignedError> {
-    warren_discovery_core::verify_signed_relay_list_any(s, expected_server_pubkeys).map(project)
+    warren_discovery_core::verify_signed_relay_list_any(s, expected_server_pubkeys)
+        .map(|v| project(v, &stale_endpoint_ids(s)))
 }
 
 #[cfg(test)]
@@ -103,6 +134,7 @@ mod tests {
     use warren_discovery_core::warren_types::ExitId;
     use warren_discovery_core::{
         JsonEgress, JsonEndpoint, JsonListener, JsonLocation, JsonNode, sign_relay_list,
+        sign_relay_list_v2,
     };
 
     fn node(port_forward: Option<bool>) -> JsonNode {
@@ -219,6 +251,42 @@ mod tests {
         assert!(
             !relay.supports_tcp_fallback(),
             "unknown carrier capability is not supported for the gate"
+        );
+    }
+
+    #[test]
+    fn signed_v11_list_projects_each_nodes_stale_mark_onto_its_relay() {
+        // A node past its heartbeat window is announced `stale: true` and
+        // stays `active`: only this mark says it cannot be served.
+        let key = SigningKey::from_bytes(&[0x0b; 32]);
+        let pin = hex::encode(key.verifying_key().as_bytes());
+        let mut stale = node(None);
+        stale.stale = Some(true);
+        let mut live = node(None);
+        live.id = "22".repeat(32);
+        live.stale = Some(false);
+        let mut unmarked = node(None);
+        unmarked.id = "33".repeat(32);
+        let signed = sign_relay_list_v2(
+            vec![live, stale, unmarked],
+            &key,
+            1,
+            1_700_000_000,
+            1_700_086_400,
+        );
+        let json = serde_json::to_string(&signed).expect("serialize");
+
+        let verified = verify_signed_relay_list(&json, Some(&pin)).expect("verify must pass");
+
+        let marks: Vec<(u8, bool, bool)> = verified
+            .relays
+            .relays()
+            .iter()
+            .map(|r| (r.endpoint_id()[0], r.is_stale(), r.is_active()))
+            .collect();
+        assert_eq!(
+            marks,
+            vec![(0x22, false, true), (0x11, true, true), (0x33, false, true)]
         );
     }
 }
