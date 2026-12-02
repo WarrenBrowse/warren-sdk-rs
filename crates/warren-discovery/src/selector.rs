@@ -21,32 +21,50 @@ pub enum SelectorError {
 #[derive(Debug, Clone)]
 pub struct ExitSelector {
     relays: RelayList,
-    /// Seconds since the list was read, for its stale marks.
-    list_age_secs: u64,
+    /// When the list was read, for its stale marks; `None` when unknown.
+    read: Option<crate::ListRead>,
 }
 
 impl ExitSelector {
-    /// Builds a selector from a resolved relay list.
+    /// Builds a selector from a resolved relay list whose read time is
+    /// unknown: its stale marks are never believed. Use [`Self::read_at`] for
+    /// a list the caller read, or holds in a cache it knows the age of.
     #[must_use]
     pub fn new(relays: RelayList) -> Self {
+        Self { relays, read: None }
+    }
+
+    /// Builds a selector over a list read at `read`: its stale marks are
+    /// believed while the list is young ([`crate::stale_marks`]), measured at
+    /// each selection, so a selector held for a long time ages with its list.
+    #[must_use]
+    pub fn read_at(relays: RelayList, read: crate::ListRead) -> Self {
         Self {
             relays,
-            list_age_secs: 0,
+            read: Some(read),
         }
     }
 
-    /// The same selector over a list read `list_age_secs` ago: past
-    /// [`crate::STALE_MARK_MAX_AGE_SECS`] its stale marks withdraw nothing.
-    /// [`Self::new`] treats its list as just read.
-    #[must_use]
-    pub fn with_list_age(mut self, list_age_secs: u64) -> Self {
-        self.list_age_secs = list_age_secs;
-        self
-    }
-
-    /// The list's stale marks, believed or not, at this selector's age.
-    fn stale_marks(&self) -> warren_discovery_core::StaleMarks {
-        self.relays.stale_marks(self.list_age_secs)
+    /// The relays a selection draws from: those `query` matches under the
+    /// list's stale marks now, the known-fresh ones only when there are any,
+    /// so an exit whose stale mark is merely not believed is tried after one
+    /// known to serve.
+    fn eligible(&self, query: &ExitQuery) -> Vec<&Relay> {
+        let marks = self
+            .relays
+            .stale_marks(self.read.map_or(u64::MAX, |read| read.age_secs()));
+        let matching: Vec<&Relay> = self
+            .relays
+            .relays()
+            .iter()
+            .filter(|relay| query.matches_under(relay, marks))
+            .collect();
+        let fresh: Vec<&Relay> = matching
+            .iter()
+            .copied()
+            .filter(|relay| relay.marks().candidacy(marks) == crate::Candidacy::Candidate)
+            .collect();
+        if fresh.is_empty() { matching } else { fresh }
     }
 
     /// All relays in the underlying list (e.g. to cross-check another source,
@@ -63,10 +81,9 @@ impl ExitSelector {
     ///
     /// [`SelectorError::NoRelayMatch`] if nothing matches.
     pub fn select(&self, query: &ExitQuery) -> Result<&Relay, SelectorError> {
-        self.relays
-            .relays()
-            .iter()
-            .find(|relay| query.matches_under(relay, self.stale_marks()))
+        self.eligible(query)
+            .first()
+            .copied()
             .ok_or(SelectorError::NoRelayMatch)
     }
 
@@ -96,13 +113,7 @@ impl ExitSelector {
         query: &ExitQuery,
         rng: &mut R,
     ) -> Result<&Relay, SelectorError> {
-        let marks = self.stale_marks();
-        let candidates: Vec<&Relay> = self
-            .relays
-            .relays()
-            .iter()
-            .filter(|relay| query.matches_under(relay, marks))
-            .collect();
+        let candidates = self.eligible(query);
         if candidates.is_empty() {
             return Err(SelectorError::NoRelayMatch);
         }
@@ -143,12 +154,9 @@ impl ExitSelector {
         now_unix_secs: u64,
         rng: &mut R,
     ) -> Result<&Relay, SelectorError> {
-        let marks = self.stale_marks();
         let scored: Vec<(&Relay, u64)> = self
-            .relays
-            .relays()
-            .iter()
-            .filter(|relay| query.matches_under(relay, marks))
+            .eligible(query)
+            .into_iter()
             .map(|relay| {
                 let rtt = effective_rtt_ms(
                     rtt_cache,
@@ -298,36 +306,78 @@ mod tests {
         )
     }
 
+    fn in_country(tag: u8, weight: u64, country: &str) -> Relay {
+        Relay::new(
+            [tag; 32],
+            ExitId::from_bytes([tag; 16]),
+            vec!["127.0.0.1:7000".parse().unwrap()],
+            Location::new(country, "_"),
+            weight,
+            true,
+        )
+    }
+
+    /// One dead exit in DE, one live in FR.
+    fn dead_de_live_fr() -> RelayList {
+        RelayList::new(vec![
+            in_country(1, 100, "DE").with_stale(true),
+            in_country(2, 1, "FR"),
+        ])
+    }
+
     #[test]
     fn a_young_list_never_selects_the_exit_it_marks_stale() {
-        let list = RelayList::new(vec![tagged(1, 100).with_stale(true), tagged(2, 1)]);
-        let sel = ExitSelector::new(list);
+        let sel = ExitSelector::read_at(dead_de_live_fr(), crate::ListRead::now());
 
-        for seed in 0..32 {
-            let mut rng = StdRng::seed_from_u64(seed);
-            let got = sel
-                .select_with_rng(&ExitQuery::any(), &mut rng)
-                .expect("the live exit");
-            assert_eq!(got.endpoint_id()[0], 2);
-        }
+        assert!(sel.select(&ExitQuery::country("de")).is_err());
+    }
+
+    #[test]
+    fn a_selector_that_does_not_know_when_its_list_was_read_believes_no_stale_mark() {
+        let sel = ExitSelector::new(dead_de_live_fr());
+
+        assert_eq!(
+            sel.select(&ExitQuery::country("de"))
+                .expect("an unknown exit may be dialled")
+                .endpoint_id()[0],
+            1
+        );
     }
 
     #[test]
     fn a_list_where_every_exit_is_stale_still_selects() {
         let list = RelayList::new(vec![tagged(1, 100).with_stale(true)]);
 
-        assert!(ExitSelector::new(list).select(&ExitQuery::any()).is_ok());
+        assert!(
+            ExitSelector::read_at(list, crate::ListRead::now())
+                .select(&ExitQuery::any())
+                .is_ok()
+        );
     }
 
     #[test]
     fn a_stale_mark_past_the_apis_stale_window_withdraws_nothing() {
-        let list = RelayList::new(vec![tagged(1, 100).with_stale(true), tagged(2, 1)]);
-        let old = ExitSelector::new(list).with_list_age(crate::STALE_MARK_MAX_AGE_SECS);
+        let long_ago = crate::ListRead::at(std::time::Instant::now(), 0);
+        let old = ExitSelector::read_at(dead_de_live_fr(), long_ago);
+
+        assert!(old.select(&ExitQuery::country("de")).is_ok());
+    }
+
+    #[test]
+    fn a_known_fresh_exit_is_tried_before_one_whose_mark_is_not_believed() {
+        let sel = ExitSelector::new(dead_de_live_fr());
 
         assert_eq!(
-            old.select(&ExitQuery::any()).expect("a pick").endpoint_id()[0],
-            1
+            sel.select(&ExitQuery::any()).expect("a pick").endpoint_id()[0],
+            2
         );
+        for seed in 0..32 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let got = sel
+                .select_with_rng(&ExitQuery::any(), &mut rng)
+                .expect("a pick");
+            assert_eq!(got.endpoint_id()[0], 2);
+        }
     }
 
     #[test]

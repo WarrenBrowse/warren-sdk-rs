@@ -4910,6 +4910,7 @@ mod pinned_proxy {
                 relays,
                 directory,
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -5036,6 +5037,7 @@ mod pinned_proxy {
                 relays,
                 directory,
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move { Ok(roster) })
         })
@@ -5151,6 +5153,7 @@ mod pinned_proxy {
                 relays: exits.iter().map(|e| listing(e, true)).collect(),
                 directory: exits.clone(),
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -5206,6 +5209,7 @@ mod pinned_proxy {
             relays: vec![listing(&exit, true)],
             directory: vec![exit.clone()],
             expires_at: u64::MAX,
+            signed_at: crate::pin::next_signed_at(),
         };
         let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
             let roster = roster.clone();
@@ -5296,6 +5300,7 @@ mod pinned_proxy {
                 relays,
                 directory,
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move { Ok(roster) })
         })
@@ -5408,6 +5413,7 @@ mod pinned_proxy {
                 relays: exits.iter().map(|e| listing(e, true)).collect(),
                 directory: exits.clone(),
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move {
                 if slow {
@@ -5469,6 +5475,7 @@ mod pinned_proxy {
                 relays: vec![listing(&pin, pin_active), listing(&other, true)],
                 directory: vec![pin.clone(), other.clone()],
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -5529,6 +5536,7 @@ mod pinned_proxy {
                 relays: vec![listing(&exit, true)],
                 directory: vec![exit.clone()],
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -5556,25 +5564,42 @@ mod pinned_proxy {
         .expect("one session open after the rebuild, the replaced one closed");
     }
 
+    /// One echo round trip over `stream`, within a second.
+    async fn echoes(stream: &mut tokio::net::TcpStream) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(1), async {
+            stream.write_all(b"ping").await.ok()?;
+            let mut back = [0u8; 4];
+            stream.read_exact(&mut back).await.ok()?;
+            (&back == b"ping").then_some(())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_drained_session_keeps_carrying_until_the_redial_has_resolved() {
-        // A drained exit serves until its deadline: a flow already on it must
-        // not die when the advisory arrives, only once the next session is
-        // there.
-        let (a_addr, a_keys, a) = warren_test_support::spawn_token_multihop_exit_with_id(
-            ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]),
-            [0x62; 16],
+    async fn a_drained_session_carries_its_flows_through_the_spread_and_is_closed_when_the_dial_starts()
+     {
+        // A drained exit serves until its deadline: an established flow keeps
+        // answering through the drain spread, and once the redial starts
+        // nothing is left open toward the exit, however long the dial takes.
+        let (a_addr, a_keys, a) = warren_test_support::spawn_draining_netstack_exit(
+            ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]),
+            [0x71; 16],
         )
         .await;
-        let (b_addr, b_keys, b) = warren_test_support::spawn_token_multihop_exit_with_id(
-            ed25519_dalek::SigningKey::from_bytes(&[0x63; 32]),
-            [0x64; 16],
+        let (b_addr, b_keys, _b) = warren_test_support::spawn_observed_multihop_exit(
+            ed25519_dalek::SigningKey::from_bytes(&[0x72; 32]),
+            [0x72; 16],
+            true,
         )
         .await;
         let draining = fake_verified_exit(a_addr, &a_keys);
         let other = fake_verified_exit(b_addr, &b_keys);
         // Every read after the first withdraws the draining exit and takes
-        // 3 s: the window the drained session must keep carrying through.
+        // 3 s: the redial's dial, during which the left session must be gone.
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
             let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
@@ -5582,6 +5607,7 @@ mod pinned_proxy {
                 relays: vec![listing(&draining, first), listing(&other, true)],
                 directory: vec![draining.clone(), other.clone()],
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move {
                 if !first {
@@ -5605,57 +5631,45 @@ mod pinned_proxy {
             .await
             .expect("the listeners bind");
         assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(10)).await);
-        assert_eq!((a.open(), b.open()), (1, 0));
-        // A flow in flight on the drained session: a connect the echoing exit
-        // never completes, which keeps the epoch's netstack busy.
-        let proxy = handle.local_addr();
-        let credentials = handle.credentials().clone();
-        let in_flight = tokio::spawn(async move {
-            let _ = warren_net::socks5_connect(
-                proxy,
-                &credentials,
-                &warren_net::socks5::Target::Ip("192.0.2.80:80".parse().unwrap()),
-            )
-            .await;
-        });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut stream = warren_net::socks5_connect(
+            handle.local_addr(),
+            handle.credentials(),
+            &warren_net::socks5::Target::Ip(std::net::SocketAddr::from((
+                [10, 66, 0, 1],
+                warren_test_support::NETSTACK_EXIT_PORT,
+            ))),
+        )
+        .await
+        .expect("an echo flow through the exit");
+        assert!(echoes(&mut stream).await);
 
+        // A deadline 7 s ahead: a spread of up to 2 s past the safety margin.
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_secs();
-        a.send_control(
-            warrenguard_multihop::WarrenControlMessage::ExitDraining {
-                deadline_unix_secs: now_unix,
-                reason_code: 0,
-            },
-            None,
-        );
-        assert!(
-            reaches_state(
-                &handle,
-                ConnectionState::Reconnecting,
-                Duration::from_secs(5)
-            )
-            .await
-        );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(
-            a.open(),
-            1,
-            "the drained session carries while the redial runs"
-        );
+        a.drain(now_unix + 7);
+        assert!(reaches_state(&handle, ConnectionState::Draining, Duration::from_secs(5)).await);
+        while handle.state() == ConnectionState::Draining {
+            if !echoes(&mut stream).await {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_ne!(
+                    handle.state(),
+                    ConnectionState::Draining,
+                    "the flow stopped answering during the spread"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
 
-        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
-        assert_eq!(b.open(), 1);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(1), async {
             while a.open() > 0 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("the drained session is closed once the next one is up");
-        in_flight.abort();
+        .expect("nothing is left open toward the drained exit once the dial starts");
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(15)).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5677,6 +5691,7 @@ mod pinned_proxy {
                 relays: vec![listing(&pin, pin_active), listing(&other, true)],
                 directory: vec![pin.clone(), other.clone()],
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             };
             Box::pin(async move { Ok(roster) })
         });

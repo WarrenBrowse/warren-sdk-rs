@@ -35,12 +35,20 @@
 //!
 //! A stale mark is believed only under the contract's list rule
 //! ([`warren_discovery::stale_marks`]): while the list carrying it is younger
-//! than the API's 600 s stale window, and only beside at least one fresh
-//! candidate. A list in which every exit is stale says the API stopped
-//! recording heartbeats; a mark held past the window says nothing any more.
-//! An unbelieved mark is unknown, and unknown never moves a datapath: one
-//! with no session dials its pin, one on a fallback stays there until a list
-//! read again serves the pin.
+//! than the API's 600 s stale window, and only while at least half the
+//! active, weighted fleet it lists is fresh. A list where most exits are
+//! stale says the API stopped recording heartbeats, or that someone on the
+//! heartbeat path drops most of them; a mark held past the window says
+//! nothing any more. The age runs from the first read of a signature (the
+//! same list read again does not renew it) and is the larger of the
+//! monotonic and the wall-clock time since, so a device's sleep ages it. An
+//! unbelieved mark is unknown, and unknown never moves a datapath: one with
+//! no session dials its pin, after the exits of it known to serve, and one on
+//! a fallback stays there until a list read again serves the pin.
+//!
+//! Assumption: a shared cache in front of the API (`public, max-age=60`) can
+//! hand out a list up to 60 s after it was signed, so the age is undercounted
+//! by up to that much.
 //!
 //! The pacing and the return rule are the shared ones of
 //! [`warren_pin_return`], which the Warren desktop daemon runs too:
@@ -229,6 +237,17 @@ pub(crate) struct Roster {
     pub relays: Vec<Relay>,
     /// The signed exit list's expiry, unix seconds.
     pub expires_at: u64,
+    /// When the API signed the list, unix seconds on its clock: a list read
+    /// again with no newer signature is the same word, and does not renew
+    /// the age of its stale marks.
+    pub signed_at: u64,
+}
+
+/// A signing time later than every one handed out before, for test lists.
+#[cfg(test)]
+pub(crate) fn next_signed_at() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 /// Fetches and verifies a fresh [`Roster`].
@@ -288,8 +307,9 @@ struct Inner {
     /// When the list was last read, or tried: past [`LIST_MAX_AGE`] a pick
     /// tries again, and an API that cannot answer costs one wait per age.
     read_at: Option<Instant>,
-    /// When the list held was read: the age its stale marks are judged at.
-    roster_read_at: Option<Instant>,
+    /// When the list held was first read under its signature: the age its
+    /// stale marks are judged at, on both clocks.
+    roster_read: Option<warren_discovery::ListRead>,
     /// The last pick found nothing to dial and waits: said once per wait,
     /// whatever the state said before (a preferring datapath that ran
     /// through another exit is already "unavailable" when it starts to wait).
@@ -332,7 +352,7 @@ impl PinnedConnector {
                 pacing: PinReturn::default(),
                 poll_at: None,
                 read_at: None,
-                roster_read_at: None,
+                roster_read: None,
                 waiting: false,
             }),
             state_tx: tokio::sync::watch::channel(PinState::Connecting).0,
@@ -406,7 +426,7 @@ impl PinnedConnector {
     /// and the other clients replay.
     fn ordered(
         &self,
-        mut exits: Vec<VerifiedExit>,
+        (mut exits, fresh): (Vec<VerifiedExit>, Vec<[u8; 16]>),
         inner: &Inner,
         now: Instant,
     ) -> Vec<VerifiedExit> {
@@ -419,6 +439,9 @@ impl PinnedConnector {
         exits.sort_by_key(|e| {
             (
                 failed.contains(&e.exit_id),
+                // An exit known to serve before one whose stale mark is
+                // merely not believed.
+                !fresh.contains(&e.exit_id),
                 country
                     .as_deref()
                     .is_some_and(|c| !e.country.eq_ignore_ascii_case(c)),
@@ -519,16 +542,28 @@ impl PinnedConnector {
         self.roster_due();
     }
 
+    /// Now, on both clocks: the monotonic one the pacing runs on, and the
+    /// wall clock that counts a device's sleep.
+    fn read_now(&self) -> warren_discovery::ListRead {
+        warren_discovery::ListRead::at(Instant::now().into_std(), (self.unix_now)())
+    }
+
     /// The exits of `pin` (any when `None`) that meet `need` under the list
-    /// held, read `inner.roster_read_at`.
-    fn candidates(&self, inner: &Inner, pin: Option<&ExitPin>, need: Need) -> Vec<VerifiedExit> {
+    /// held, aged from `inner.roster_read`, with the ids of those known to
+    /// serve. A list of unknown age believes no stale mark.
+    fn candidates(
+        &self,
+        inner: &Inner,
+        pin: Option<&ExitPin>,
+        need: Need,
+    ) -> (Vec<VerifiedExit>, Vec<[u8; 16]>) {
         let Some(roster) = inner.roster.as_ref() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let withdrawals = (self.unix_now)() < roster.expires_at;
-        let list_age = inner.roster_read_at.map_or(u64::MAX, |at| {
-            Instant::now().saturating_duration_since(at).as_secs()
-        });
+        let list_age = inner
+            .roster_read
+            .map_or(u64::MAX, |read| read.age_secs_at(self.read_now()));
         let stale_marks =
             warren_discovery::stale_marks(list_age, roster.relays.iter().map(Relay::marks));
         let exits = servable(
@@ -539,7 +574,22 @@ impl PinnedConnector {
             stale_marks,
             need,
         );
-        crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns)
+        let fresh = roster
+            .relays
+            .iter()
+            .filter(|r| r.marks().candidacy(stale_marks) == Candidacy::Candidate)
+            .filter_map(|r| {
+                roster
+                    .directory
+                    .iter()
+                    .find(|e| e.exit_ed25519_pubkey == r.endpoint_id())
+                    .map(|e| e.exit_id)
+            })
+            .collect();
+        (
+            crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns),
+            fresh,
+        )
     }
 
     /// Re-reads the list; `true` when the read succeeded.
@@ -548,8 +598,17 @@ impl PinnedConnector {
         inner.read_at = Some(Instant::now());
         match tokio::time::timeout(ROSTER_FETCH_WAIT, (self.fetch)()).await {
             Ok(Ok(roster)) => {
+                // The same signature read again is the same word: whoever can
+                // answer the API could otherwise re-serve one stale-marked
+                // list and keep its marks young until it expires.
+                let renewed = inner
+                    .roster
+                    .as_ref()
+                    .is_none_or(|held| roster.signed_at > held.signed_at);
+                if renewed || inner.roster_read.is_none() {
+                    inner.roster_read = Some(self.read_now());
+                }
                 inner.roster = Some(roster);
-                inner.roster_read_at = Some(Instant::now());
                 true
             }
             Ok(Err(e)) => {
@@ -594,11 +653,12 @@ impl PinnedConnector {
                 continue;
             }
             let pinned = self.candidates(&inner, Some(&self.pin), Need::Dial);
-            let outside: Vec<VerifiedExit> = self
-                .candidates(&inner, None, Need::Dial)
+            let (everywhere, fresh) = self.candidates(&inner, None, Need::Dial);
+            let outside: Vec<VerifiedExit> = everywhere
                 .into_iter()
                 .filter(|e| !self.pin.matches(e))
                 .collect();
+            let outside = (outside, fresh);
             // A reconnect has no session to keep on the fallback, so the hold
             // buys nothing here: a servable pin is dialled at once.
             if let Some(on_pin) = self.ordered(pinned, &inner, now).into_iter().next() {
@@ -697,6 +757,7 @@ impl PinnedConnector {
                     .is_some_and(|r| (self.unix_now)() >= r.expires_at);
             let servable = !self
                 .candidates(&inner, Some(&self.pin), Need::Served)
+                .0
                 .is_empty();
             let now = Instant::now();
             match inner.pacing.decide(&(), servable, fresh, now) {

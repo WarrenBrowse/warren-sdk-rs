@@ -95,6 +95,7 @@ impl Served {
                 }
                 Ok(Roster {
                     expires_at: u64::MAX,
+                    signed_at: crate::pin::next_signed_at(),
                     directory: vec![exit(1, "NL"), exit(2, "DE")],
                     relays: vec![
                         listed(1, nl_active).with_stale(nl_stale),
@@ -294,6 +295,7 @@ async fn a_strict_pin_is_dialled_when_the_list_withdrawing_it_has_expired() {
                 directory: vec![exit(1, "NL")],
                 relays: vec![listed(1, false)],
                 expires_at: 1,
+                signed_at: crate::pin::next_signed_at(),
             })
         })
     });
@@ -342,6 +344,7 @@ async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
             Box::pin(async move {
                 Ok(Roster {
                     expires_at: u64::MAX,
+                    signed_at: crate::pin::next_signed_at(),
                     directory: vec![exit(1, "NL")],
                     relays: vec![listed(1, nl_active)],
                 })
@@ -378,6 +381,7 @@ async fn an_exit_that_cannot_resolve_names_is_skipped_without_a_host_resolver() 
             no_dns.dns_disabled = true;
             Ok(Roster {
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
                 directory: vec![no_dns, exit(2, "NL")],
                 relays: vec![listed(1, true), listed(2, true)],
             })
@@ -471,6 +475,7 @@ async fn a_failed_exit_goes_behind_a_live_one_of_the_pin_until_its_avoid_window_
                 directory: vec![exit(1, "NL"), exit(3, "NL")],
                 relays: vec![listed(1, true), listed(3, true)],
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             })
         })
     });
@@ -500,6 +505,7 @@ async fn prefer_leaves_a_pinned_exit_for_its_own_country_first() {
                 directory: vec![exit(1, "NL"), heavy, light],
                 relays: vec![listed(1, false), listed(2, true), listed(3, true)],
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             })
         })
     });
@@ -594,6 +600,7 @@ async fn blocked_rereads_cannot_keep_a_prefer_client_off_its_pin_past_the_lists_
                     directory: vec![exit(1, "NL"), exit(2, "DE")],
                     relays: vec![listed(1, false), listed(2, true)],
                     expires_at: 2_000,
+                    signed_at: crate::pin::next_signed_at(),
                 })
             })
         })
@@ -631,6 +638,7 @@ async fn an_exit_convicted_of_forwarding_nothing_goes_behind_a_live_one() {
                 directory: vec![exit(1, "NL"), exit(3, "NL")],
                 relays: vec![listed(1, true), listed(3, true)],
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             })
         })
     });
@@ -667,6 +675,7 @@ fn counted_list() -> (RosterFetch, Arc<AtomicUsize>) {
                 directory: vec![exit(1, "NL")],
                 relays: vec![listed(1, true)],
                 expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
             })
         })
     });
@@ -1031,4 +1040,102 @@ async fn prefer_says_it_waits_once_nothing_is_left_to_run_through() {
             .is_none()
     );
     assert_eq!(pinned.waits_said.load(Ordering::SeqCst), 1);
+}
+
+/// A list that marks NL stale beside a live DE, signed once at `signed_at`
+/// and served again as is on every read.
+fn the_same_stale_list(signed_at: u64) -> RosterFetch {
+    Arc::new(move || {
+        Box::pin(async move {
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), exit(2, "DE")],
+                relays: vec![listed(1, true).with_stale(true), listed(2, true)],
+                expires_at: u64::MAX,
+                signed_at,
+            })
+        })
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_served_again_unchanged_does_not_renew_its_stale_mark() {
+    // Whoever can answer the API can re-serve one stale-marked list; the
+    // mark ages from the first read of that signature, whatever is read
+    // since.
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        the_same_stale_list(1_000),
+    ));
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+
+    let exit = resolved_within(
+        &mut pick,
+        Duration::from_secs(STALE_MARK_MAX_AGE_SECS + 150),
+    )
+    .await
+    .expect("the mark aged out although the list was read again");
+    assert_eq!(exit.country, "NL");
+}
+
+static SLEPT_WALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+fn slept_wall() -> u64 {
+    SLEPT_WALL.load(Ordering::SeqCst)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_sleep_ages_the_list_held() {
+    // The monotonic clock does not count a sleep: an hour asleep must still
+    // age the list read before it.
+    let served = Served::new(true);
+    served.set_nl_stale(true);
+    let pinned = Arc::new(
+        PinnedConnector::new(nl(), PinPolicy::Strict, false, served.fetch()).with_clock(slept_wall),
+    );
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(5))
+            .await
+            .is_none()
+    );
+    *served.failing.lock().unwrap() = true;
+
+    SLEPT_WALL.store(1_000 + 3_600, Ordering::SeqCst);
+
+    let exit = resolved_within(&mut pick, Duration::from_secs(150))
+        .await
+        .expect("the sleep aged the list");
+    assert_eq!(exit.country, "NL");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_known_fresh_exit_of_the_pin_is_dialled_before_one_whose_mark_is_not_believed() {
+    // Too few fresh exits for the marks to be believed: the stale ones are
+    // unknown, and a live one of the pin goes first.
+    let fetch: RosterFetch = Arc::new(|| {
+        Box::pin(async {
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), exit(2, "DE"), exit(3, "NL"), exit(4, "DE")],
+                relays: vec![
+                    listed(1, true).with_stale(true),
+                    listed(2, true).with_stale(true),
+                    listed(3, true),
+                    listed(4, true).with_stale(true),
+                ],
+                expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
+            })
+        })
+    });
+    let pinned = PinnedConnector::new(nl(), PinPolicy::Prefer, false, fetch);
+
+    assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
 }

@@ -9,6 +9,11 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# `PinReturn::with_hold`, for the tests of a consumer that must see a return in
+# seconds. Off in every build that ships.
+test-hold = []
+
 [dependencies]
 tokio = { workspace = true }
 

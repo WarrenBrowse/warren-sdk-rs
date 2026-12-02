@@ -470,17 +470,24 @@ the pre-release `0.0.x` line.
   `stale_marks`), whose pin is advanced to carry them: a mark is believed only
   while its list is younger than the API's 600 s stale window and shows a
   fresh candidate, so an API that stops recording heartbeats, or a blocked API
-  after a list that marked an exit stale, moves no client. `ExitSelector`
-  reads the same rule (`with_list_age`), and its `select` no longer returns
-  an exit weighted to zero.
-- An ended epoch's session is closed once the next dial has resolved,
-  whatever ended it (a host rebuild, the way back to a pin, an egress-dead
-  conviction, a moved path, a drain): the flows already on it keep running
-  through the drain spread, the backoff and the dial, and nothing stays open
-  toward the exit that was left. A netstack nobody uses any more now ends and
-  lets go of its sink; it used to hold an idle session for ever, and its
-  keep-alives reached the exit that was left, about 24 packets a minute on a
-  real exit after a return to the pin.
+  after a list that marked an exit stale, moves no client. The marks also
+  need at least half the active, weighted fleet fresh, the age runs from the
+  first read of a signature and counts a device's sleep, and an exit known
+  to serve is tried before one whose mark is not believed.
+- **Breaking**: `ExitSelector::new` takes a list whose read time is unknown,
+  and believes none of its stale marks; `ExitSelector::read_at` takes the
+  read time (`ListRead`), and `fetch_exits` returns a selector read at the
+  fetch, which ages while the caller holds it. `select` no longer returns an
+  exit weighted to zero.
+- An ended epoch's session is closed when the next dial starts, whatever
+  ended it (a host rebuild, the way back to a pin, an egress-dead conviction,
+  a moved path, a drain), and when the supervisor stops in between. The flows
+  on it run through the drain spread or the backoff and end with the epoch,
+  as before; what the close adds is that its idle QUIC session no longer
+  outlives them. A netstack nobody uses any more now ends and lets go of its
+  sink; it used to hold an idle session for ever, and its keep-alives reached
+  the exit that was left, about 24 packets a minute on a real exit after a
+  return to the pin.
 - A supervised datapath reads `Reconnecting` as soon as an epoch ends, through
   the redial backoff, instead of `Connected` over a session that is gone.
 - The `live_pinned` example prints the SDK's log lines on stderr, level from

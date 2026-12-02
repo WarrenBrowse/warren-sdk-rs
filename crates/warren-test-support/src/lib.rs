@@ -1040,11 +1040,71 @@ pub async fn spawn_refusing_multihop_exit(
 ///
 /// Panics on any setup failure (test helper).
 pub async fn spawn_netstack_multihop_exit(exit_key: SigningKey) -> (SocketAddr, MultihopExitKeys) {
+    let (addr, keys, _control) =
+        spawn_netstack_exit_with_control(exit_key, [0x11u8; EXIT_ID_LEN]).await;
+    (addr, keys)
+}
+
+/// What a test does to a [`spawn_draining_netstack_exit`] exit, and sees of it.
+#[derive(Clone)]
+pub struct NetstackExitControl {
+    drain: Arc<tokio::sync::watch::Sender<Option<u64>>>,
+    open: Arc<AtomicUsize>,
+}
+
+impl NetstackExitControl {
+    /// Sends the session a sealed `ExitDraining` advisory with this deadline,
+    /// and keeps serving it, as a real exit does until its deadline.
+    pub fn drain(&self, deadline_unix_secs: u64) {
+        let _ = self.drain.send(Some(deadline_unix_secs));
+    }
+
+    /// Whether the session is still open, as the exit sees it (0 or 1).
+    #[must_use]
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+}
+
+/// [`spawn_netstack_multihop_exit`] under `exit_id`, which a test can drain
+/// while its TCP echo keeps answering.
+///
+/// # Panics
+///
+/// Panics on any setup failure (test helper).
+pub async fn spawn_draining_netstack_exit(
+    exit_key: SigningKey,
+    exit_id: [u8; EXIT_ID_LEN],
+) -> (SocketAddr, MultihopExitKeys, NetstackExitControl) {
+    spawn_netstack_exit_with_control(exit_key, exit_id).await
+}
+
+/// The advisory deadline a test asked for next, or never without one.
+async fn next_drain(rx: &mut tokio::sync::watch::Receiver<Option<u64>>) -> u64 {
+    loop {
+        if rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+        if let Some(deadline) = *rx.borrow_and_update() {
+            return deadline;
+        }
+    }
+}
+
+async fn spawn_netstack_exit_with_control(
+    exit_key: SigningKey,
+    exit_id: [u8; EXIT_ID_LEN],
+) -> (SocketAddr, MultihopExitKeys, NetstackExitControl) {
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
     let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
-    let exit_id = [0x11u8; EXIT_ID_LEN];
+    let (drain_tx, mut drain_rx) = tokio::sync::watch::channel(None);
+    let control = NetstackExitControl {
+        drain: Arc::new(drain_tx),
+        open: Arc::default(),
+    };
+    let open = Arc::clone(&control.open);
 
     let cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
         .expect("server config");
@@ -1059,6 +1119,12 @@ pub async fn spawn_netstack_multihop_exit(exit_key: SigningKey) -> (SocketAddr, 
             .expect("incoming")
             .await
             .expect("conn");
+        open.fetch_add(1, Ordering::SeqCst);
+        let closing = conn.clone();
+        tokio::spawn(async move {
+            closing.closed().await;
+            open.fetch_sub(1, Ordering::SeqCst);
+        });
         let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
         let request_bytes = recv.read_to_end(65536).await.expect("read setup request");
         let request = WarrenMultihopFrame::decode(&request_bytes).expect("decode request");
@@ -1169,6 +1235,22 @@ pub async fn spawn_netstack_multihop_exit(exit_key: SigningKey) -> (SocketAddr, 
                     }
                     Err(_) => break,
                 },
+                deadline_unix_secs = next_drain(&mut drain_rx) => {
+                    let advisory = WarrenControlMessage::ExitDraining {
+                        deadline_unix_secs,
+                        reason_code: 0,
+                    };
+                    let frame = exit_seal(
+                        &ctx,
+                        &exit_id,
+                        request.encapsulated_key,
+                        &encode_control(&advisory).expect("encode advisory"),
+                        epoch,
+                        reverse_seq,
+                    );
+                    reverse_seq += 1;
+                    let _ = conn.send_datagram(frame.encode().expect("encode advisory").into());
+                }
                 _ = tokio::time::sleep(delay) => {}
             }
         }
@@ -1182,6 +1264,7 @@ pub async fn spawn_netstack_multihop_exit(exit_key: SigningKey) -> (SocketAddr, 
             x25519_pubkey,
             exit_id,
         },
+        control,
     )
 }
 

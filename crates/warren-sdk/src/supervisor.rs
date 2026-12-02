@@ -2101,28 +2101,31 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
     // The advisory of an in-flight drain migration; consumed by the next
     // successful connect to emit the `Completed` migration event.
     let mut migrating: Option<warren_transport::DrainAdvisory> = None;
-    // The session the last epoch ran on, closed once the next dial resolved.
-    let mut left_session: Option<std::sync::Weak<warren_transport::MultihopSession>> = None;
+    // The session the last epoch ran on, closed when the next dial starts, and
+    // when the supervisor stops in between (the guard closes it on drop).
+    let mut left_session = LeftSession::default();
     loop {
-        let _ = outputs.state_tx.send(if first {
+        let state = if first {
             ConnectionState::Connecting
         } else {
             ConnectionState::Reconnecting
+        };
+        // A dead epoch already said Reconnecting: say it once.
+        outputs.state_tx.send_if_modified(|current| {
+            let changed = *current != state;
+            *current = state;
+            changed
         });
         first = false;
-        let dialled = connect().await;
-        // The ended epoch's session kept carrying the flows already on it
-        // through the drain spread or the backoff, and through this dial: a
-        // drained exit serves until its deadline, and a pin return or a host
-        // rebuild leaves a working session. Once the dial has resolved, it
-        // goes. Dropping the epoch's handles is not enough: the netstack's
-        // reader can hold the sink while it waits for a packet an idle
-        // session never brings, and the keep-alives would then reach the
-        // exit that was left for as long as the process runs.
-        if let Some(session) = left_session.take().and_then(|s| s.upgrade()) {
-            session.force_close_for_reconnect();
-        }
-        match dialled {
+        // The ended epoch's flows ran through the drain spread or the
+        // backoff, until its `served` went at the end of that epoch's arm;
+        // what is left is its QUIC session, idle. It goes before the dial,
+        // which may wait a long time (a strict pin waiting for the list), and
+        // anything still holding the sink (a host's forwarder clone, a TCP
+        // socket the netstack has not freed) would otherwise keep its
+        // keep-alives reaching the exit that was left.
+        left_session.close();
+        match connect().await {
             Ok(est) => {
                 let gateway = est.gateway;
                 // ADR 36: grab the drain watch before the sink is moved into the
@@ -2356,7 +2359,7 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                     post_handshake_kill(cause, close),
                 );
                 drop(closing);
-                left_session = Some(closing_session);
+                left_session.hold(closing_session);
                 if drained.is_none() {
                     // The epoch is over before anything about it is published,
                     // so no reader sees a session through the backoff. A drain
@@ -2441,6 +2444,31 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                 }
             }
         }
+    }
+}
+
+/// The QUIC session an ended epoch ran on, until it is closed: by
+/// [`Self::close`], or on drop, so a supervisor that stops (aborted with its
+/// handle, or given up on a fatal refusal) leaves nothing open behind it.
+#[derive(Default)]
+struct LeftSession(Option<std::sync::Weak<warren_transport::MultihopSession>>);
+
+impl LeftSession {
+    fn hold(&mut self, session: std::sync::Weak<warren_transport::MultihopSession>) {
+        self.close();
+        self.0 = Some(session);
+    }
+
+    fn close(&mut self) {
+        if let Some(session) = self.0.take().and_then(|s| s.upgrade()) {
+            session.force_close_for_reconnect();
+        }
+    }
+}
+
+impl Drop for LeftSession {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

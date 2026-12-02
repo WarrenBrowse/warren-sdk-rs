@@ -131,6 +131,8 @@ bytes = { workspace = true }
 tempfile = { workspace = true }
 # The live examples print the SDK's own log lines (`live_pinned`).
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
+# Lets the pinned proxy tests return to a pin within seconds.
+warren-pin-return = { path = "../warren-pin-return", features = ["test-hold"] }
 
 [lints]
 workspace = true

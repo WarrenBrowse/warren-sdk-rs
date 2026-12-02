@@ -91,10 +91,12 @@ impl<K> Default for PinReturn<K> {
     }
 }
 
+#[cfg(any(test, feature = "test-hold"))]
 impl<K> PinReturn<K> {
     /// A way back whose first hold is `hold` instead of [`RETURN_HOLD`]; the
-    /// doubling and its [`RETURN_HOLD_MAX`] ceiling are unchanged. For a host
-    /// that must observe a return in seconds, a test harness first.
+    /// doubling and its [`RETURN_HOLD_MAX`] ceiling are unchanged. Behind the
+    /// `test-hold` feature: only a consumer's tests shorten the hold, which
+    /// every shipped client keeps at the daemon's value.
     #[must_use]
     pub fn with_hold(hold: Duration) -> Self {
         Self {

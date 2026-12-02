@@ -755,8 +755,11 @@ impl<T: HttpTransport> WarrenClient<T> {
     }
 
     /// [`Self::fetch_exits`], with the list's signed expiry (unix seconds),
-    /// past which its withdrawals no longer speak for the fleet.
-    pub(crate) async fn fetch_exits_with_expiry(&self) -> Result<(ExitSelector, u64), SdkError> {
+    /// past which its withdrawals no longer speak for the fleet, and when it
+    /// was signed.
+    pub(crate) async fn fetch_exits_with_expiry(
+        &self,
+    ) -> Result<(ExitSelector, u64, u64), SdkError> {
         let json = self.api.list_exits().await?;
 
         // Effective pin: an explicit pin wins; otherwise a TOFU store's
@@ -792,7 +795,11 @@ impl<T: HttpTransport> WarrenClient<T> {
             store.store_pin(&verified.server_pubkey_hex);
         }
 
-        Ok((ExitSelector::new(verified.relays), verified.expires_at))
+        Ok((
+            ExitSelector::read_at(verified.relays, warren_discovery::ListRead::now()),
+            verified.expires_at,
+            verified.signed_at,
+        ))
     }
 
     /// Record a measured path RTT for the exit identified by its Ed25519
@@ -2018,12 +2025,13 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
             Arc::new(move || {
                 let client = Arc::clone(&client);
                 Box::pin(async move {
-                    let (exits, expires_at) = client.fetch_exits_with_expiry().await?;
+                    let (exits, expires_at, signed_at) = client.fetch_exits_with_expiry().await?;
                     let directory = client.fetch_multihop_directory().await?;
                     Ok(crate::pin::Roster {
                         directory,
                         relays: exits.relays().to_vec(),
                         expires_at,
+                        signed_at,
                     })
                 })
             })
