@@ -784,13 +784,20 @@ async fn serve_echo_connection(
             reverse_seq,
         );
         reverse_seq += 1;
-        if conn
-            .send_datagram(echo.encode().expect("encode echo").into())
-            .is_err()
-        {
+        if send_ends_session(&conn.send_datagram(echo.encode().expect("encode echo").into())) {
             break;
         }
     }
+}
+
+/// Whether a datagram the fake exit failed to send ends its session. As on a
+/// real exit, only a connection that can no longer carry datagrams does: a
+/// datagram larger than this side's current path MTU estimate is dropped. The
+/// client can send one in the first round trips, its own estimate rising
+/// before the exit's, and an echo of it that closed the session made the
+/// client redial a healthy tunnel.
+fn send_ends_session(sent: &Result<(), quinn::SendDatagramError>) -> bool {
+    !matches!(sent, Ok(()) | Err(quinn::SendDatagramError::TooLarge))
 }
 
 /// The next downlink control message a test queued, or never when the exit
@@ -1109,10 +1116,9 @@ pub async fn spawn_netstack_multihop_exit(exit_key: SigningKey) -> (SocketAddr, 
                     reverse_seq,
                 );
                 reverse_seq += 1;
-                if conn
-                    .send_datagram(frame.encode().expect("encode out frame").into())
-                    .is_err()
-                {
+                if send_ends_session(
+                    &conn.send_datagram(frame.encode().expect("encode out frame").into()),
+                ) {
                     return;
                 }
             }
@@ -1236,7 +1242,7 @@ pub async fn spawn_replaying_multihop_exit(exit_key: SigningKey) -> (SocketAddr,
             let bytes = echo.encode().expect("encode echo");
             // Send the identical sealed frame TWICE (same seq): the client must
             // accept it once and drop the replay.
-            if conn.send_datagram(bytes.clone().into()).is_err() {
+            if send_ends_session(&conn.send_datagram(bytes.clone().into())) {
                 break;
             }
             let _ = conn.send_datagram(bytes.into());
@@ -1321,5 +1327,23 @@ impl warren_transport::SessionTokenSource for StaticTokens {
             token: *token,
             held: Arc::clone(&self.held),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::send_ends_session;
+
+    #[test]
+    fn an_echo_too_large_for_the_path_keeps_the_session() {
+        assert!(!send_ends_session(&Ok(())));
+        assert!(
+            !send_ends_session(&Err(quinn::SendDatagramError::TooLarge)),
+            "a transient path MTU estimate drops the echo, not the session"
+        );
+        assert!(send_ends_session(&Err(
+            quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::LocallyClosed)
+        )));
+        assert!(send_ends_session(&Err(quinn::SendDatagramError::Disabled)));
     }
 }
