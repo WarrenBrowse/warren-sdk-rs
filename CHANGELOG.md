@@ -369,6 +369,19 @@ the pre-release `0.0.x` line.
 
 ### Changed
 
+- **Breaking**: `PinState` reports a session, not a pick, and gains
+  `Connecting`. `OnPin` and `OutsidePin` mean a session is up;
+  `Connecting` means the proxy dials within a pin the list serves (the first
+  dial, a redial, a pinned exit that does not answer, the way back to the
+  pin); `PinnedLocationUnavailable` means the list withdraws the pin and no
+  session is up. An unpinned proxy reads `OnPin` while a session is up and
+  `Connecting` otherwise, and the FFI reads `Connecting` for a proxy shut
+  down. A proxy whose pinned exit was dead used to report `OnPin` with no
+  egress. The enum is exhaustive, so every `match` on it must add the
+  variant. The FFI's `FfiPinState` gains `Connecting`, appended, so the
+  ordinals the bindings carry stay put.
+- `warren_pin_return::PinReturn::with_hold` sets the first hold of an episode.
+
 - The pacing of the way back to a withdrawn pin (the jittered re-reads of the
   signed exit list and the hold before the return) moved into its own crate,
   `warren-pin-return`, with its tests. The pinned proxy runs it unchanged, and
@@ -452,20 +465,24 @@ the pre-release `0.0.x` line.
   still never move a proxy off its pin, so a dead exit the list has not
   marked yet (61 to 91 s after it died, its last heartbeat then being more
   than 90 s old, plus up to one 30 s read floor and one dial) leaves the
-  proxy with no session. The stale mark, and the selection rule, now come
-  from the contract (`WarrenRelay::is_stale`, `is_candidate_node`), which the
-  contract pin is advanced to carry.
-- `PinState` reports a session, not a pick: `OnPin` and `OutsidePin` while a
-  session is up, the new `Connecting` while the proxy dials within a pin the
-  list serves (the first dial, a redial, a pinned exit that does not answer),
-  and `PinnedLocationUnavailable` while the list withdraws the pin and no
-  session is up. A proxy whose pinned exit was dead used to report `OnPin`
-  with no egress. The FFI's `FfiPinState` gains `Connecting`, appended.
-- An epoch of a supervised datapath closes its session when it ends, whatever
-  ended it (a host rebuild, the way back to a pin, an egress-dead conviction,
-  a moved path, a drain). The netstack held the ended session while it
-  waited for a packet, and its keep-alives reached the exit that was left,
-  about 24 packets a minute on a real exit after a return to the pin.
+  proxy with no session. The stale mark and the selection rule come from the
+  contract (`WarrenRelay::is_stale`, `NodeMarks`, `Candidacy`,
+  `stale_marks`), whose pin is advanced to carry them: a mark is believed only
+  while its list is younger than the API's 600 s stale window and shows a
+  fresh candidate, so an API that stops recording heartbeats, or a blocked API
+  after a list that marked an exit stale, moves no client. `ExitSelector`
+  reads the same rule (`with_list_age`), and its `select` no longer returns
+  an exit weighted to zero.
+- An ended epoch's session is closed once the next dial has resolved,
+  whatever ended it (a host rebuild, the way back to a pin, an egress-dead
+  conviction, a moved path, a drain): the flows already on it keep running
+  through the drain spread, the backoff and the dial, and nothing stays open
+  toward the exit that was left. A netstack nobody uses any more now ends and
+  lets go of its sink; it used to hold an idle session for ever, and its
+  keep-alives reached the exit that was left, about 24 packets a minute on a
+  real exit after a return to the pin.
+- A supervised datapath reads `Reconnecting` as soon as an epoch ends, through
+  the redial backoff, instead of `Connected` over a session that is gone.
 - The `live_pinned` example prints the SDK's log lines on stderr, level from
   `RUST_LOG` (default `info`).
 

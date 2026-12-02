@@ -1881,6 +1881,8 @@ impl<T: HttpTransport> WarrenClient<T> {
         let credentials = listeners.credentials().clone();
 
         let (state_tx, state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+        let (pin_state_rx, follow) = crate::pin::follow_unpinned(state_rx.clone());
+        let pin_task = tokio::spawn(follow);
         let (forwarder_tx, forwarder_rx) = tokio::sync::watch::channel(None);
         let (metrics_tx, metrics_rx) = tokio::sync::watch::channel(None);
         let (migration_tx, migration_rx) = tokio::sync::watch::channel(None);
@@ -1977,8 +1979,8 @@ impl<T: HttpTransport> WarrenClient<T> {
             epoch_end_rx,
             reconnect_request,
             system_exit_rx,
-            pin_state_rx: tokio::sync::watch::channel(crate::PinState::OnPin).1,
-            pin_task: None,
+            pin_state_rx,
+            pin_task: Some(pin_task),
             task,
         })
     }
@@ -2062,12 +2064,20 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         fetch: crate::pin::RosterFetch,
         egress_probe: crate::supervisor::EgressProbeArm,
     ) -> Result<SupervisedProxyHandle, SdkError> {
-        let connector = Arc::new(crate::pin::PinnedConnector::new(
-            pin,
-            policy,
-            dns_server.is_none(),
-            fetch,
-        ));
+        let connector = crate::pin::PinnedConnector::new(pin, policy, dns_server.is_none(), fetch);
+        self.start_pinned_on(connector, listeners, dns_server, egress_probe)
+            .await
+    }
+
+    /// [`Self::start_pinned_probed`] over a connector built by the caller.
+    pub(crate) async fn start_pinned_on(
+        self: Arc<Self>,
+        connector: crate::pin::PinnedConnector,
+        listeners: &crate::proxy::ProxyListeners,
+        dns_server: Option<std::net::Ipv4Addr>,
+        egress_probe: crate::supervisor::EgressProbeArm,
+    ) -> Result<SupervisedProxyHandle, SdkError> {
+        let connector = Arc::new(connector);
         let auth = self.auth.clone();
         let auto_local_ip = self.auto_local_ip;
         let wants_ipv6 = self.wants_ipv6;
@@ -2134,6 +2144,10 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
             )
             .await?;
         let _ = epoch_ends.set(std::sync::Mutex::new(handle.watch_epoch_end()));
+        // The unpinned reading spawned with the handle gives way to the pin's.
+        if let Some(unpinned) = handle.pin_task.take() {
+            unpinned.abort();
+        }
         handle.pin_state_rx = connector.watch_state();
         let reconnect = Arc::clone(&handle.reconnect_request);
         let sessions = crate::pin::follow_sessions(Arc::clone(&connector), handle.watch_state());

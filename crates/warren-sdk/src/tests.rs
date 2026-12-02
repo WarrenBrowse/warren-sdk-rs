@@ -3214,6 +3214,77 @@ async fn supervise_datapath_starts_a_fresh_epoch_per_tunnel_and_stamps_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_dead_epoch_reads_as_reconnecting_through_the_redial_backoff() {
+    // A short-lived session backs off before the redial (the second draw is
+    // 250 to 500 ms here, up to 15 s later on): the state must not keep
+    // saying Connected over a session that is gone.
+    let datapath = FakeDatapath::new();
+    let kill = Arc::clone(&datapath.kill);
+    let (state_tx, state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+    let (forwarder_tx, mut forwarder_rx) = tokio::sync::watch::channel(None);
+    let dial_gate = Arc::new(tokio::sync::Semaphore::new(2));
+    let connect_gate = Arc::clone(&dial_gate);
+    let task = tokio::spawn(async move {
+        crate::supervisor::supervise_datapath(
+            datapath,
+            crate::supervisor::SupervisorOutputs {
+                wake: Default::default(),
+                egress_probe: crate::supervisor::EgressProbeArm::Off,
+                reconnect_request: Arc::new(tokio::sync::Notify::new()),
+                epoch_end_tx: tokio::sync::watch::channel(None).0,
+                state_tx,
+                forwarder_tx,
+                metrics_tx: tokio::sync::watch::channel(None).0,
+                migration_tx: tokio::sync::watch::channel(None).0,
+                fatal_tx: tokio::sync::watch::channel(None).0,
+            },
+            crate::supervisor::EpochGuards {
+                pre_migrate: None,
+                network_watch: None,
+                ..Default::default()
+            },
+            move || {
+                let gate = Arc::clone(&connect_gate);
+                async move {
+                    gate.acquire()
+                        .await
+                        .expect("the dial gate stays open")
+                        .forget();
+                    Ok::<_, SdkError>(EstablishedTunnel {
+                        sink: ClosableSink {
+                            close: Arc::new(tokio::sync::Notify::new()),
+                        },
+                        local_ip: "10.66.0.2".parse().unwrap(),
+                        prefix: 24,
+                        gateway: "10.66.0.1".parse().unwrap(),
+                        ipv6: None,
+                    })
+                }
+            },
+            || {},
+        )
+        .await;
+    });
+    let budget = std::time::Duration::from_secs(5);
+    assert_eq!(next_published(&mut forwarder_rx, budget).await, Some(1));
+    // The first flap redials at once; the second backs off.
+    kill.notify_one();
+    assert_eq!(next_published(&mut forwarder_rx, budget).await, None);
+    assert_eq!(next_published(&mut forwarder_rx, budget).await, Some(2));
+
+    kill.notify_one();
+    assert_eq!(next_published(&mut forwarder_rx, budget).await, None);
+
+    assert_ne!(
+        *state_rx.borrow(),
+        ConnectionState::Connected,
+        "the epoch is over before the backoff starts"
+    );
+    kill.notify_waiters();
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn supervise_datapath_ends_the_epoch_on_a_host_request() {
     // The host's own verdict, reported apart from the exit's: a device that
     // knows it is carrying nothing asks for a rebuild, and the cause published
@@ -5483,5 +5554,202 @@ mod pinned_proxy {
         })
         .await
         .expect("one session open after the rebuild, the replaced one closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_session_keeps_carrying_until_the_redial_has_resolved() {
+        // A drained exit serves until its deadline: a flow already on it must
+        // not die when the advisory arrives, only once the next session is
+        // there.
+        let (a_addr, a_keys, a) = warren_test_support::spawn_token_multihop_exit_with_id(
+            ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]),
+            [0x62; 16],
+        )
+        .await;
+        let (b_addr, b_keys, b) = warren_test_support::spawn_token_multihop_exit_with_id(
+            ed25519_dalek::SigningKey::from_bytes(&[0x63; 32]),
+            [0x64; 16],
+        )
+        .await;
+        let draining = fake_verified_exit(a_addr, &a_keys);
+        let other = fake_verified_exit(b_addr, &b_keys);
+        // Every read after the first withdraws the draining exit and takes
+        // 3 s: the window the drained session must keep carrying through.
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let roster = crate::pin::Roster {
+                relays: vec![listing(&draining, first), listing(&other, true)],
+                directory: vec![draining.clone(), other.clone()],
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move {
+                if !first {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                Ok(roster)
+            })
+        });
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(
+                crate::ExitPin::Location {
+                    country: "zz".to_owned(),
+                    city: None,
+                },
+                crate::PinPolicy::Strict,
+                &listeners,
+                None,
+                fetch,
+            )
+            .await
+            .expect("the listeners bind");
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(10)).await);
+        assert_eq!((a.open(), b.open()), (1, 0));
+        // A flow in flight on the drained session: a connect the echoing exit
+        // never completes, which keeps the epoch's netstack busy.
+        let proxy = handle.local_addr();
+        let credentials = handle.credentials().clone();
+        let in_flight = tokio::spawn(async move {
+            let _ = warren_net::socks5_connect(
+                proxy,
+                &credentials,
+                &warren_net::socks5::Target::Ip("192.0.2.80:80".parse().unwrap()),
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        a.send_control(
+            warrenguard_multihop::WarrenControlMessage::ExitDraining {
+                deadline_unix_secs: now_unix,
+                reason_code: 0,
+            },
+            None,
+        );
+        assert!(
+            reaches_state(
+                &handle,
+                ConnectionState::Reconnecting,
+                Duration::from_secs(5)
+            )
+            .await
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            a.open(),
+            1,
+            "the drained session carries while the redial runs"
+        );
+
+        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
+        assert_eq!(b.open(), 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while a.open() > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the drained session is closed once the next one is up");
+        in_flight.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_return_to_the_pin_leaves_nothing_open_toward_the_fallback() {
+        // The way back itself, hold and re-reads included, run fast.
+        let pin_key = ed25519_dalek::SigningKey::from_bytes(&[0x65; 32]);
+        let (pin_addr, pin_keys, pin_seen) =
+            warren_test_support::spawn_observed_multihop_exit(pin_key, [0x66; 16], true).await;
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[0x67; 32]);
+        let (other_addr, other_keys, other_seen) =
+            warren_test_support::spawn_observed_multihop_exit(other_key, [0x68; 16], true).await;
+        let pin = fake_verified_exit(pin_addr, &pin_keys);
+        let other = fake_verified_exit(other_addr, &other_keys);
+        let pin_served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served = std::sync::Arc::clone(&pin_served);
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let pin_active = served.load(std::sync::atomic::Ordering::SeqCst);
+            let roster = crate::pin::Roster {
+                relays: vec![listing(&pin, pin_active), listing(&other, true)],
+                directory: vec![pin.clone(), other.clone()],
+                expires_at: u64::MAX,
+            };
+            Box::pin(async move { Ok(roster) })
+        });
+        let connector = crate::pin::PinnedConnector::new(
+            crate::ExitPin::ExitKey(pin_keys.ed25519_pubkey),
+            crate::PinPolicy::Prefer,
+            true,
+            fetch,
+        )
+        .with_quick_return();
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_on(
+                connector,
+                &listeners,
+                None,
+                crate::supervisor::EgressProbeArm::Spawn,
+            )
+            .await
+            .expect("the listeners bind");
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::OutsidePin,
+                Duration::from_secs(10)
+            )
+            .await
+        );
+        assert_eq!(other_seen.open(), 1);
+
+        pin_served.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(20)).await);
+        assert_eq!(pin_seen.open(), 1);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while other_seen.open() > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the fallback's session is closed after the return");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unpinned_proxy_reads_on_its_pin_only_while_a_session_is_up() {
+        // An unpinned proxy may exit anywhere, so its pin is wherever it
+        // runs: on it while a session is up, connecting otherwise.
+        let (silent, dead) = dead_exit(0x69);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x6a; 32]);
+        let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(key).await;
+        let live = fake_verified_exit(addr, &keys);
+        let client = short_idle_client();
+
+        let down = client
+            .start_proxy_supervised_on(
+                &Circuit::SingleHop(dead),
+                &socks_only_listeners().await,
+                None,
+            )
+            .await
+            .expect("the listeners bind");
+        let up = client
+            .start_proxy_supervised_on(
+                &Circuit::SingleHop(live),
+                &socks_only_listeners().await,
+                None,
+            )
+            .await
+            .expect("the listeners bind");
+
+        assert!(reaches_state(&up, ConnectionState::Connected, Duration::from_secs(10)).await);
+        assert!(reaches_pin_state(&up, crate::PinState::OnPin, Duration::from_secs(5)).await);
+        assert_eq!(down.pin_state(), crate::PinState::Connecting);
+        drop(silent);
     }
 }

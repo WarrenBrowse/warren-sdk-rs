@@ -1679,16 +1679,17 @@ impl WarrenFfiSupervisedProxy {
             .unwrap_or(FfiConnectionState::Failed)
     }
 
-    /// Where a pinned proxy stands; `OnPin` for a proxy that is not pinned
-    /// through [`WarrenFfiClient::start_proxy_supervised_pinned`], and once
-    /// shut down.
+    /// Where a pinned proxy stands. A proxy not pinned through
+    /// [`WarrenFfiClient::start_proxy_supervised_pinned`] may exit anywhere:
+    /// `OnPin` while a session is up, `Connecting` otherwise. A proxy shut
+    /// down has no session: `Connecting`.
     #[must_use]
     pub fn pin_state(&self) -> FfiPinState {
         self.handle
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|h| map_pin_state(h.pin_state())))
-            .unwrap_or(FfiPinState::OnPin)
+            .unwrap_or(FfiPinState::Connecting)
     }
 
     /// The definitive cause behind a [`FfiConnectionState::Failed`], or `None`

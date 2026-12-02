@@ -131,12 +131,17 @@ impl Relay {
         self.stale
     }
 
-    /// Whether a fresh selection may dial this exit: the contract's one rule
-    /// ([`warren_discovery_core::is_candidate_node`]), active, weighted and not
-    /// stale, shared with every other consumer of the signed list.
+    /// What the signed list says of this exit for selection. Its
+    /// [`NodeMarks::candidacy`](warren_discovery_core::NodeMarks::candidacy),
+    /// under the list's [`RelayList::stale_marks`], is the contract's one rule
+    /// for whether a selection may dial it.
     #[must_use]
-    pub fn is_candidate(&self) -> bool {
-        warren_discovery_core::is_candidate_node(self.active, self.weight, self.stale)
+    pub fn marks(&self) -> warren_discovery_core::NodeMarks {
+        warren_discovery_core::NodeMarks {
+            active: self.active,
+            weight: self.weight,
+            stale: self.stale,
+        }
     }
 
     /// Ed25519 identity of the exit (32-byte pubkey).
@@ -243,6 +248,14 @@ pub struct RelayList {
 }
 
 impl RelayList {
+    /// Whether this list's stale marks are believed, read `list_age_secs`
+    /// ago: the contract's list-level rule
+    /// ([`warren_discovery_core::stale_marks`]).
+    #[must_use]
+    pub fn stale_marks(&self, list_age_secs: u64) -> warren_discovery_core::StaleMarks {
+        warren_discovery_core::stale_marks(list_age_secs, self.relays.iter().map(Relay::marks))
+    }
+
     /// Builds a list from a vector of relays.
     #[must_use]
     pub fn new(relays: Vec<Relay>) -> Self {

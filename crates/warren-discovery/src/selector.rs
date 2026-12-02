@@ -21,13 +21,32 @@ pub enum SelectorError {
 #[derive(Debug, Clone)]
 pub struct ExitSelector {
     relays: RelayList,
+    /// Seconds since the list was read, for its stale marks.
+    list_age_secs: u64,
 }
 
 impl ExitSelector {
     /// Builds a selector from a resolved relay list.
     #[must_use]
     pub fn new(relays: RelayList) -> Self {
-        Self { relays }
+        Self {
+            relays,
+            list_age_secs: 0,
+        }
+    }
+
+    /// The same selector over a list read `list_age_secs` ago: past
+    /// [`crate::STALE_MARK_MAX_AGE_SECS`] its stale marks withdraw nothing.
+    /// [`Self::new`] treats its list as just read.
+    #[must_use]
+    pub fn with_list_age(mut self, list_age_secs: u64) -> Self {
+        self.list_age_secs = list_age_secs;
+        self
+    }
+
+    /// The list's stale marks, believed or not, at this selector's age.
+    fn stale_marks(&self) -> warren_discovery_core::StaleMarks {
+        self.relays.stale_marks(self.list_age_secs)
     }
 
     /// All relays in the underlying list (e.g. to cross-check another source,
@@ -37,7 +56,8 @@ impl ExitSelector {
         self.relays.relays()
     }
 
-    /// Deterministically selects the first matching relay (ignores weight).
+    /// Deterministically selects the first matching relay. A relay weighted
+    /// to zero is parked and never returned, here as on the weighted paths.
     ///
     /// # Errors
     ///
@@ -46,15 +66,15 @@ impl ExitSelector {
         self.relays
             .relays()
             .iter()
-            .find(|relay| query.matches(relay))
+            .find(|relay| query.matches_under(relay, self.stale_marks()))
             .ok_or(SelectorError::NoRelayMatch)
     }
 
     /// Selects a weighted-random matching relay using the thread RNG.
     ///
     /// This is the recommended default: it honors `weight` and excludes
-    /// zero-weight relays, unlike [`Self::select`] (which returns the first
-    /// match regardless of weight). Use [`Self::select_for_attempt`] when you
+    /// zero-weight relays, like every path here; [`Self::select`] returns the
+    /// first match instead of a weighted draw. Use [`Self::select_for_attempt`] when you
     /// need a deterministic, per-retry choice.
     ///
     /// # Errors
@@ -76,11 +96,12 @@ impl ExitSelector {
         query: &ExitQuery,
         rng: &mut R,
     ) -> Result<&Relay, SelectorError> {
+        let marks = self.stale_marks();
         let candidates: Vec<&Relay> = self
             .relays
             .relays()
             .iter()
-            .filter(|relay| relay.weight() > 0 && query.matches(relay))
+            .filter(|relay| query.matches_under(relay, marks))
             .collect();
         if candidates.is_empty() {
             return Err(SelectorError::NoRelayMatch);
@@ -122,11 +143,12 @@ impl ExitSelector {
         now_unix_secs: u64,
         rng: &mut R,
     ) -> Result<&Relay, SelectorError> {
+        let marks = self.stale_marks();
         let scored: Vec<(&Relay, u64)> = self
             .relays
             .relays()
             .iter()
-            .filter(|relay| relay.weight() > 0 && query.matches(relay))
+            .filter(|relay| query.matches_under(relay, marks))
             .map(|relay| {
                 let rtt = effective_rtt_ms(
                     rtt_cache,
@@ -262,6 +284,62 @@ mod tests {
         assert_eq!(
             sel.select(&ExitQuery::country("RO")).unwrap_err(),
             SelectorError::NoRelayMatch
+        );
+    }
+
+    fn tagged(tag: u8, weight: u64) -> Relay {
+        Relay::new(
+            [tag; 32],
+            ExitId::from_bytes([tag; 16]),
+            vec!["127.0.0.1:7000".parse().unwrap()],
+            Location::new("RO", "Bucharest"),
+            weight,
+            true,
+        )
+    }
+
+    #[test]
+    fn a_young_list_never_selects_the_exit_it_marks_stale() {
+        let list = RelayList::new(vec![tagged(1, 100).with_stale(true), tagged(2, 1)]);
+        let sel = ExitSelector::new(list);
+
+        for seed in 0..32 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let got = sel
+                .select_with_rng(&ExitQuery::any(), &mut rng)
+                .expect("the live exit");
+            assert_eq!(got.endpoint_id()[0], 2);
+        }
+    }
+
+    #[test]
+    fn a_list_where_every_exit_is_stale_still_selects() {
+        let list = RelayList::new(vec![tagged(1, 100).with_stale(true)]);
+
+        assert!(ExitSelector::new(list).select(&ExitQuery::any()).is_ok());
+    }
+
+    #[test]
+    fn a_stale_mark_past_the_apis_stale_window_withdraws_nothing() {
+        let list = RelayList::new(vec![tagged(1, 100).with_stale(true), tagged(2, 1)]);
+        let old = ExitSelector::new(list).with_list_age(crate::STALE_MARK_MAX_AGE_SECS);
+
+        assert_eq!(
+            old.select(&ExitQuery::any()).expect("a pick").endpoint_id()[0],
+            1
+        );
+    }
+
+    #[test]
+    fn select_never_returns_a_parked_exit() {
+        let list = RelayList::new(vec![tagged(1, 0), tagged(2, 1)]);
+
+        assert_eq!(
+            ExitSelector::new(list)
+                .select(&ExitQuery::any())
+                .expect("a pick")
+                .endpoint_id()[0],
+            2
         );
     }
 

@@ -37,6 +37,10 @@ pub use signed::{
 };
 /// Wire identity types (ExitId, WarrenPubkey) for building test fixtures.
 pub use warren_discovery_core::warren_types;
+/// The contract's rule for whether a selection may dial a listed exit.
+pub use warren_discovery_core::{
+    Candidacy, NodeMarks, STALE_MARK_MAX_AGE_SECS, StaleMarks, stale_marks,
+};
 /// The deterministic exit and entry picks promoted from the app daemon, so an
 /// embedding that ranks candidates itself (a geo pre-filter, a bindings layer)
 /// lands on the same node as the daemon on the same directory.

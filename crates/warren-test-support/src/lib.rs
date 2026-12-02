@@ -272,6 +272,8 @@ pub struct TokenExit {
     /// A sealed control datagram for every admitted connection, optionally
     /// followed by a close with the given application code.
     downlink: tokio::sync::broadcast::Sender<(WarrenControlMessage, Option<u32>)>,
+    /// Accepted connections not closed yet, as the exit sees them.
+    open: Arc<AtomicUsize>,
 }
 
 impl Default for TokenExit {
@@ -290,6 +292,7 @@ impl Default for TokenExit {
             lease_requests: Arc::default(),
             lease_script: Arc::default(),
             downlink: tokio::sync::broadcast::channel(16).0,
+            open: Arc::default(),
         }
     }
 }
@@ -400,6 +403,12 @@ impl TokenExit {
             .lock()
             .expect("lease-script lock")
             .extend(statuses);
+    }
+
+    /// How many accepted connections are still open, as the exit sees them.
+    #[must_use]
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
     }
 
     /// Sends `message`, sealed, to every admitted connection, and closes each
@@ -591,6 +600,13 @@ pub async fn spawn_token_multihop_exit_with_id(
             let Ok(conn) = incoming.await else {
                 continue;
             };
+            served.open.fetch_add(1, Ordering::SeqCst);
+            let open = Arc::clone(&served.open);
+            let closing = conn.clone();
+            tokio::spawn(async move {
+                closing.closed().await;
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
             let recipient_priv = Arc::clone(&recipient_priv);
             let served = served.clone();
             tokio::spawn(async move {

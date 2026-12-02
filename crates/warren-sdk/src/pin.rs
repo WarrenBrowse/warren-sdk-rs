@@ -27,9 +27,20 @@
 //! heartbeat is more than 90 s old on the API's clock (heartbeats are 30 s
 //! apart, so 61 to 91 s after the exit died), then until the datapath's next
 //! read of the list, which a failed dial asks for at most once
-//! per [`ASKED_READ_INTERVAL`] and the next dial takes. Strict then waits
+//! per [`ASKED_READ_INTERVAL`] and the next dial takes: up to one read floor
+//! and one dial cycle after the mark, a cycle being the handshake into
+//! silence failing and then the redial backoff, up to 15 s. Strict then waits
 //! without dialling, re-reading the list on the pacing below; Prefer runs
 //! through another exit.
+//!
+//! A stale mark is believed only under the contract's list rule
+//! ([`warren_discovery::stale_marks`]): while the list carrying it is younger
+//! than the API's 600 s stale window, and only beside at least one fresh
+//! candidate. A list in which every exit is stale says the API stopped
+//! recording heartbeats; a mark held past the window says nothing any more.
+//! An unbelieved mark is unknown, and unknown never moves a datapath: one
+//! with no session dials its pin, one on a fallback stays there until a list
+//! read again serves the pin.
 //!
 //! The pacing and the return rule are the shared ones of
 //! [`warren_pin_return`], which the Warren desktop daemon runs too:
@@ -68,7 +79,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
-use warren_discovery::{Relay, VerifiedExit};
+use warren_discovery::{Candidacy, Relay, StaleMarks, VerifiedExit};
 
 use crate::SdkError;
 
@@ -163,25 +174,45 @@ pub enum PinState {
     OutsidePin,
 }
 
-/// The exits a dial may go to under the signed exit list `relays`: those of
+/// What a pick asks of the signed exit list about an exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// A datapath with no session may dial it: not withdrawn. An exit whose
+    /// stale mark is not believed is unknown, and unknown may be dialled.
+    Dial,
+    /// A datapath on its fallback may go back to it: a candidate. Unknown
+    /// never moves a client off a session that works.
+    Served,
+}
+
+/// The exits a pick may go to under the signed exit list `relays`: those of
 /// `directory` it lists (an exit it does not vouch for is never dialled),
-/// active, not stale and with a positive weight while its signature holds
-/// (`withdrawals`), within `pin` when given, highest weight first. The API
-/// lists an exit that stopped reporting as stale so a client can tell it from
-/// a decommissioned one; it is never a candidate.
+/// whose candidacy under the contract's rule meets `need` while the list's
+/// signature holds (`withdrawals`), within `pin` when given, highest weight
+/// first. `stale_marks` says whether the list's stale marks are believed
+/// ([`warren_discovery::stale_marks`]).
 #[must_use]
 pub(crate) fn servable(
     directory: &[VerifiedExit],
     relays: &[Relay],
     pin: Option<&ExitPin>,
     withdrawals: bool,
+    stale_marks: StaleMarks,
+    need: Need,
 ) -> Vec<VerifiedExit> {
+    let meets = |r: &Relay| {
+        let candidacy = r.marks().candidacy(stale_marks);
+        match need {
+            Need::Dial => candidacy.may_dial(),
+            Need::Served => candidacy == Candidacy::Candidate,
+        }
+    };
     let mut exits: Vec<VerifiedExit> = directory
         .iter()
         .filter(|e| {
-            relays.iter().any(|r| {
-                r.endpoint_id() == e.exit_ed25519_pubkey && (!withdrawals || r.is_candidate())
-            })
+            relays
+                .iter()
+                .any(|r| r.endpoint_id() == e.exit_ed25519_pubkey && (!withdrawals || meets(r)))
         })
         .filter(|e| pin.is_none_or(|p| p.matches(e)))
         .cloned()
@@ -242,6 +273,12 @@ pub(crate) struct PinnedConnector {
     failed: std::sync::Mutex<Vec<([u8; 16], Instant)>>,
     /// When a dial result last asked for a read of the list.
     asked_read_at: std::sync::Mutex<Option<Instant>>,
+    /// Divides every wait of the pacing, so a test sees a return in seconds.
+    #[cfg(test)]
+    pace_divisor: u32,
+    /// How many times a wait was said, for a test.
+    #[cfg(test)]
+    pub(crate) waits_said: std::sync::atomic::AtomicUsize,
 }
 
 struct Inner {
@@ -251,6 +288,12 @@ struct Inner {
     /// When the list was last read, or tried: past [`LIST_MAX_AGE`] a pick
     /// tries again, and an API that cannot answer costs one wait per age.
     read_at: Option<Instant>,
+    /// When the list held was read: the age its stale marks are judged at.
+    roster_read_at: Option<Instant>,
+    /// The last pick found nothing to dial and waits: said once per wait,
+    /// whatever the state said before (a preferring datapath that ran
+    /// through another exit is already "unavailable" when it starts to wait).
+    waiting: bool,
 }
 
 /// How long an exit whose dial failed goes to the back of the picks: the
@@ -289,6 +332,8 @@ impl PinnedConnector {
                 pacing: PinReturn::default(),
                 poll_at: None,
                 read_at: None,
+                roster_read_at: None,
+                waiting: false,
             }),
             state_tx: tokio::sync::watch::channel(PinState::Connecting).0,
             picks_tx: tokio::sync::watch::channel(0).0,
@@ -297,7 +342,29 @@ impl PinnedConnector {
             last_on_pin: AtomicBool::new(true),
             failed: std::sync::Mutex::new(Vec::new()),
             asked_read_at: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            pace_divisor: 1,
+            #[cfg(test)]
+            waits_said: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// [`Self::new`] returning to its pin within seconds: a one-second hold,
+    /// and every wait of the pacing divided by sixty.
+    #[cfg(test)]
+    pub(crate) fn with_quick_return(mut self) -> Self {
+        self.inner.get_mut().pacing = PinReturn::with_hold(Duration::from_secs(1));
+        self.pace_divisor = 60;
+        self
+    }
+
+    /// `at`, a deadline of the pacing set at `now`, as this connector waits
+    /// for it.
+    fn paced(&self, now: Instant, at: Instant) -> Instant {
+        #[cfg(test)]
+        let at = now + at.saturating_duration_since(now) / self.pace_divisor;
+        let _ = now;
+        at
     }
 
     /// [`Self::new`] on another wall clock.
@@ -452,9 +519,26 @@ impl PinnedConnector {
         self.roster_due();
     }
 
-    fn candidates(&self, roster: &Roster, pin: Option<&ExitPin>) -> Vec<VerifiedExit> {
+    /// The exits of `pin` (any when `None`) that meet `need` under the list
+    /// held, read `inner.roster_read_at`.
+    fn candidates(&self, inner: &Inner, pin: Option<&ExitPin>, need: Need) -> Vec<VerifiedExit> {
+        let Some(roster) = inner.roster.as_ref() else {
+            return Vec::new();
+        };
         let withdrawals = (self.unix_now)() < roster.expires_at;
-        let exits = servable(&roster.directory, &roster.relays, pin, withdrawals);
+        let list_age = inner.roster_read_at.map_or(u64::MAX, |at| {
+            Instant::now().saturating_duration_since(at).as_secs()
+        });
+        let stale_marks =
+            warren_discovery::stale_marks(list_age, roster.relays.iter().map(Relay::marks));
+        let exits = servable(
+            &roster.directory,
+            &roster.relays,
+            pin,
+            withdrawals,
+            stale_marks,
+            need,
+        );
         crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns)
     }
 
@@ -465,6 +549,7 @@ impl PinnedConnector {
         match tokio::time::timeout(ROSTER_FETCH_WAIT, (self.fetch)()).await {
             Ok(Ok(roster)) => {
                 inner.roster = Some(roster);
+                inner.roster_read_at = Some(Instant::now());
                 true
             }
             Ok(Err(e)) => {
@@ -497,7 +582,7 @@ impl PinnedConnector {
                 let _ = self.refresh(&mut inner).await;
             }
             let now = Instant::now();
-            let Some(roster) = inner.roster.as_ref() else {
+            if inner.roster.is_none() {
                 // Nothing was ever read: nothing is known about the pin, so
                 // the state says nothing about it either.
                 tracing::warn!(
@@ -507,10 +592,10 @@ impl PinnedConnector {
                 tokio::time::sleep(FIRST_READ_RETRY).await;
                 self.roster_due();
                 continue;
-            };
-            let pinned = self.candidates(roster, Some(&self.pin));
+            }
+            let pinned = self.candidates(&inner, Some(&self.pin), Need::Dial);
             let outside: Vec<VerifiedExit> = self
-                .candidates(roster, None)
+                .candidates(&inner, None, Need::Dial)
                 .into_iter()
                 .filter(|e| !self.pin.matches(e))
                 .collect();
@@ -522,6 +607,7 @@ impl PinnedConnector {
                     tracing::info!("pinned datapath: back on the pinned location");
                 }
                 inner.poll_at = None;
+                inner.waiting = false;
                 self.set_state(PinState::Connecting);
                 *lock(&self.last_picked) = Some(on_pin.exit_id);
                 self.last_on_pin.store(true, Ordering::SeqCst);
@@ -539,22 +625,28 @@ impl PinnedConnector {
                          running through another exit until it is back"
                     );
                 }
+                inner.waiting = false;
                 *lock(&self.last_picked) = Some(elsewhere.exit_id);
                 self.last_on_pin.store(false, Ordering::SeqCst);
                 self.picked();
                 return elsewhere;
             }
-            if self.set_state(PinState::PinnedLocationUnavailable) {
+            let changed = self.set_state(PinState::PinnedLocationUnavailable);
+            if changed || !inner.waiting {
                 tracing::warn!(
                     "pinned datapath: the signed exit list withdraws the pinned location; \
                      waiting for it to be served again"
                 );
+                #[cfg(test)]
+                self.waits_said.fetch_add(1, Ordering::SeqCst);
             }
+            inner.waiting = true;
             let armed = inner.poll_at;
             let at = inner
                 .pacing
                 .poll_deadline(armed, now, rand::random::<f64>())
                 .unwrap_or(now + pacing::ROSTER_POLL_MIN);
+            let at = self.paced(now, at);
             inner.poll_at = Some(at);
             drop(inner);
             tokio::time::sleep_until(at).await;
@@ -587,6 +679,7 @@ impl PinnedConnector {
                     .pacing
                     .poll_deadline(armed, now, rand::random::<f64>())
                     .unwrap_or(now + pacing::ROSTER_POLL_MIN);
+                let at = self.paced(now, at);
                 inner.poll_at = Some(at);
                 at
             };
@@ -602,10 +695,9 @@ impl PinnedConnector {
                     .roster
                     .as_ref()
                     .is_some_and(|r| (self.unix_now)() >= r.expires_at);
-            let servable = inner
-                .roster
-                .as_ref()
-                .is_some_and(|r| !self.candidates(r, Some(&self.pin)).is_empty());
+            let servable = !self
+                .candidates(&inner, Some(&self.pin), Need::Served)
+                .is_empty();
             let now = Instant::now();
             match inner.pacing.decide(&(), servable, fresh, now) {
                 Pace::Return => return,
@@ -627,6 +719,9 @@ pub(crate) async fn return_loop(connector: Arc<PinnedConnector>, reconnect: impl
     loop {
         connector.return_due().await;
         picks.borrow_and_update();
+        // The way back is a dial to the pin, not a withdrawal: the session on
+        // the fallback ends on purpose, so the state skips "unavailable".
+        connector.set_state(PinState::Connecting);
         reconnect();
         // One rebuild per return, then watch again whatever its pick found:
         // a pin withdrawn again by then leaves the state outside the pin,
@@ -655,6 +750,38 @@ pub(crate) async fn follow_sessions(
             return;
         }
     }
+}
+
+/// The pin state of a datapath that is not pinned through the signed list:
+/// it may exit anywhere, so it is on its pin while a session is up and
+/// connecting otherwise. Returns the state to hand out and the task that keeps
+/// it, which ends with the supervisor.
+pub(crate) fn follow_unpinned(
+    mut states: tokio::sync::watch::Receiver<crate::ConnectionState>,
+) -> (
+    tokio::sync::watch::Receiver<PinState>,
+    impl Future<Output = ()> + Send + 'static,
+) {
+    let (pin_tx, pin_rx) = tokio::sync::watch::channel(PinState::Connecting);
+    let follow = async move {
+        loop {
+            let up = *states.borrow_and_update() == crate::ConnectionState::Connected;
+            let state = if up {
+                PinState::OnPin
+            } else {
+                PinState::Connecting
+            };
+            pin_tx.send_if_modified(|current| {
+                let changed = *current != state;
+                *current = state;
+                changed
+            });
+            if states.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    (pin_rx, follow)
 }
 
 /// `mutex`, whatever a panicked holder left: its data is plain values, never

@@ -76,6 +76,8 @@ pub struct PinReturn<K> {
     last_return: Option<Instant>,
     /// Pins left again within [`FLAP_WINDOW`] of a return, in a row.
     flaps: u32,
+    /// The first hold of an episode, before any doubling.
+    base_hold: Duration,
 }
 
 impl<K> Default for PinReturn<K> {
@@ -84,6 +86,20 @@ impl<K> Default for PinReturn<K> {
             off_pin: None,
             last_return: None,
             flaps: 0,
+            base_hold: RETURN_HOLD,
+        }
+    }
+}
+
+impl<K> PinReturn<K> {
+    /// A way back whose first hold is `hold` instead of [`RETURN_HOLD`]; the
+    /// doubling and its [`RETURN_HOLD_MAX`] ceiling are unchanged. For a host
+    /// that must observe a return in seconds, a test harness first.
+    #[must_use]
+    pub fn with_hold(hold: Duration) -> Self {
+        Self {
+            base_hold: hold,
+            ..Self::default()
         }
     }
 }
@@ -110,7 +126,8 @@ impl<K: PartialEq> PinReturn<K> {
             }
             _ => 0,
         };
-        let hold = RETURN_HOLD
+        let hold = self
+            .base_hold
             .checked_mul(1 << self.flaps.min(8))
             .map_or(RETURN_HOLD_MAX, |hold| hold.min(RETURN_HOLD_MAX));
         self.off_pin = Some(OffPin {
@@ -198,6 +215,26 @@ mod tests {
     }
 
     const MID: f64 = 0.5;
+
+    #[test]
+    fn a_shorter_first_hold_returns_sooner_and_still_doubles_on_a_flap() {
+        let t0 = Instant::now();
+        let mut pacing = PinReturn::<String>::with_hold(Duration::from_secs(2));
+        pacing.left_pin(pin("nl"), t0);
+        pacing.decide(&pin("nl"), true, true, t0 + Duration::from_secs(1));
+
+        assert_eq!(
+            pacing.decide(&pin("nl"), true, true, t0 + Duration::from_secs(3)),
+            Pace::Return
+        );
+        pacing.returned(t0 + Duration::from_secs(3));
+        let t1 = t0 + Duration::from_secs(10);
+        pacing.left_pin(pin("nl"), t1);
+        assert_eq!(
+            pacing.decide(&pin("nl"), true, true, t1),
+            Pace::Hold(Duration::from_secs(4))
+        );
+    }
 
     #[test]
     fn a_pin_seen_servable_again_is_returned_to_only_after_the_hold() {

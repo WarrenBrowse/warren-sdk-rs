@@ -85,10 +85,23 @@ impl ExitQuery {
         self
     }
 
-    /// `true` if `relay` satisfies every constraint.
-    #[must_use]
+    /// `true` if `relay` satisfies every constraint, its list's stale marks
+    /// being believed.
+    #[cfg(test)]
     pub(crate) fn matches(&self, relay: &Relay) -> bool {
-        if !relay.is_candidate() {
+        self.matches_under(relay, warren_discovery_core::StaleMarks::Believed)
+    }
+
+    /// `true` if `relay` may be dialled under its list's `stale_marks` and
+    /// satisfies every constraint: the one place a selection reads the list's
+    /// word on an exit.
+    #[must_use]
+    pub(crate) fn matches_under(
+        &self,
+        relay: &Relay,
+        stale_marks: warren_discovery_core::StaleMarks,
+    ) -> bool {
+        if !relay.marks().candidacy(stale_marks).may_dial() {
             return false;
         }
         if !location_matches(&self.location, relay) {
@@ -209,9 +222,13 @@ mod tests {
     #[test]
     fn a_relay_is_a_candidate_only_while_active_weighted_and_not_stale() {
         let live = relay_with(&["127.0.0.1:443"], true);
-        assert!(live.is_candidate());
-        assert!(!relay_with(&["127.0.0.1:443"], false).is_candidate());
-        assert!(!live.clone().with_stale(true).is_candidate());
+        let believed = |r: &Relay| {
+            r.marks()
+                .candidacy(warren_discovery_core::StaleMarks::Believed)
+        };
+        assert_eq!(believed(&live), warren_discovery_core::Candidacy::Candidate);
+        assert!(!believed(&relay_with(&["127.0.0.1:443"], false)).may_dial());
+        assert!(!believed(&live.clone().with_stale(true)).may_dial());
         let weightless = Relay::new(
             live.endpoint_id(),
             live.exit_id(),
@@ -220,7 +237,7 @@ mod tests {
             0,
             true,
         );
-        assert!(!weightless.is_candidate());
+        assert!(!believed(&weightless).may_dial());
     }
 
     #[test]

@@ -91,8 +91,9 @@ pub struct SupervisedProxyHandle {
     /// Where the system Warren tunnel comes out while the proxy stands aside
     /// behind it, `None` while the proxy carries its clients itself.
     pub(crate) system_exit_rx: tokio::sync::watch::Receiver<Option<crate::SystemExit>>,
-    /// Where a pinned datapath stands; [`crate::PinState::OnPin`] for ever on a
-    /// datapath that is not pinned through the signed exit list.
+    /// Where a pinned datapath stands. A datapath that is not pinned through
+    /// the signed exit list may exit anywhere: `OnPin` while a session is up,
+    /// `Connecting` otherwise.
     pub(crate) pin_state_rx: tokio::sync::watch::Receiver<crate::PinState>,
     /// Asks a preferring pinned datapath back onto its pin; aborted with it.
     pub(crate) pin_task: Option<tokio::task::JoinHandle<()>>,
@@ -102,6 +103,8 @@ pub struct SupervisedProxyHandle {
 impl SupervisedProxyHandle {
     /// Where a pinned datapath stands (see
     /// [`WarrenClient::start_proxy_supervised_pinned`](crate::WarrenClient::start_proxy_supervised_pinned)).
+    /// An unpinned one may exit anywhere: `OnPin` while a session is up,
+    /// `Connecting` otherwise.
     #[must_use]
     pub fn pin_state(&self) -> crate::PinState {
         *self.pin_state_rx.borrow()
@@ -2098,6 +2101,8 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
     // The advisory of an in-flight drain migration; consumed by the next
     // successful connect to emit the `Completed` migration event.
     let mut migrating: Option<warren_transport::DrainAdvisory> = None;
+    // The session the last epoch ran on, closed once the next dial resolved.
+    let mut left_session: Option<std::sync::Weak<warren_transport::MultihopSession>> = None;
     loop {
         let _ = outputs.state_tx.send(if first {
             ConnectionState::Connecting
@@ -2105,7 +2110,19 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
             ConnectionState::Reconnecting
         });
         first = false;
-        match connect().await {
+        let dialled = connect().await;
+        // The ended epoch's session kept carrying the flows already on it
+        // through the drain spread or the backoff, and through this dial: a
+        // drained exit serves until its deadline, and a pin return or a host
+        // rebuild leaves a working session. Once the dial has resolved, it
+        // goes. Dropping the epoch's handles is not enough: the netstack's
+        // reader can hold the sink while it waits for a packet an idle
+        // session never brings, and the keep-alives would then reach the
+        // exit that was left for as long as the process runs.
+        if let Some(session) = left_session.take().and_then(|s| s.upgrade()) {
+            session.force_close_for_reconnect();
+        }
+        match dialled {
             Ok(est) => {
                 let gateway = est.gateway;
                 // ADR 36: grab the drain watch before the sink is moved into the
@@ -2338,16 +2355,14 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                     up_since.elapsed(),
                     post_handshake_kill(cause, close),
                 );
-                // The epoch is over whatever ended it, so its session goes
-                // with it. Dropping the epoch's handles is not enough: the
-                // netstack's reader holds the sink while it waits for a
-                // packet an idle session never brings, and the session's
-                // keep-alives then reach the exit that was left for as long
-                // as the process runs.
-                if let Some(session) = &closing {
-                    session.force_close_for_reconnect();
-                }
                 drop(closing);
+                left_session = Some(closing_session);
+                if drained.is_none() {
+                    // The epoch is over before anything about it is published,
+                    // so no reader sees a session through the backoff. A drain
+                    // says Draining instead, below.
+                    let _ = outputs.state_tx.send(ConnectionState::Reconnecting);
+                }
                 let _ = outputs.epoch_end_tx.send(Some(EpochEnd {
                     cause,
                     close,

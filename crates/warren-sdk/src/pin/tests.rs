@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use warren_discovery::{ExitId, Location};
 
 use super::*;
+use warren_discovery::STALE_MARK_MAX_AGE_SECS;
 
 fn exit(tag: u8, country: &str) -> VerifiedExit {
     VerifiedExit {
@@ -47,6 +48,8 @@ fn nl() -> ExitPin {
 struct Served {
     nl_active: Mutex<bool>,
     nl_stale: Mutex<bool>,
+    de_stale: Mutex<bool>,
+    de_active: Mutex<bool>,
     fetches: AtomicUsize,
     failing: Mutex<bool>,
 }
@@ -56,6 +59,8 @@ impl Served {
         Arc::new(Self {
             nl_active: Mutex::new(nl_active),
             nl_stale: Mutex::new(false),
+            de_stale: Mutex::new(false),
+            de_active: Mutex::new(true),
             fetches: AtomicUsize::new(0),
             failing: Mutex::new(false),
         })
@@ -81,6 +86,8 @@ impl Served {
             served.fetches.fetch_add(1, Ordering::SeqCst);
             let nl_active = *served.nl_active.lock().unwrap();
             let nl_stale = *served.nl_stale.lock().unwrap();
+            let de_stale = *served.de_stale.lock().unwrap();
+            let de_active = *served.de_active.lock().unwrap();
             let failing = *served.failing.lock().unwrap();
             Box::pin(async move {
                 if failing {
@@ -89,7 +96,10 @@ impl Served {
                 Ok(Roster {
                     expires_at: u64::MAX,
                     directory: vec![exit(1, "NL"), exit(2, "DE")],
-                    relays: vec![listed(1, nl_active).with_stale(nl_stale), listed(2, true)],
+                    relays: vec![
+                        listed(1, nl_active).with_stale(nl_stale),
+                        listed(2, de_active).with_stale(de_stale),
+                    ],
                 })
             })
         })
@@ -113,7 +123,14 @@ fn only_exits_the_signed_list_keeps_active_are_servable_within_the_pin() {
     // 1 withdrawn by a rollout, 2 live, 3 outside the pin, 4 not vouched for.
     let relays = vec![listed(1, false), listed(2, true), listed(3, true)];
 
-    let picked = servable(&directory, &relays, Some(&nl()), true);
+    let picked = servable(
+        &directory,
+        &relays,
+        Some(&nl()),
+        true,
+        StaleMarks::Believed,
+        Need::Dial,
+    );
 
     assert_eq!(
         picked.iter().map(|e| e.exit_id[0]).collect::<Vec<_>>(),
@@ -244,8 +261,29 @@ fn a_list_past_its_signed_expiry_withdraws_nothing() {
     let directory = vec![exit(1, "NL")];
     let relays = vec![listed(1, false)];
 
-    assert!(servable(&directory, &relays, Some(&nl()), true).is_empty());
-    assert_eq!(servable(&directory, &relays, Some(&nl()), false).len(), 1);
+    assert!(
+        servable(
+            &directory,
+            &relays,
+            Some(&nl()),
+            true,
+            StaleMarks::Believed,
+            Need::Dial
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        servable(
+            &directory,
+            &relays,
+            Some(&nl()),
+            false,
+            StaleMarks::Believed,
+            Need::Dial
+        )
+        .len(),
+        1
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -291,6 +329,8 @@ async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
     let served = Arc::new(Served {
         nl_active: Mutex::new(false),
         nl_stale: Mutex::new(false),
+        de_stale: Mutex::new(false),
+        de_active: Mutex::new(true),
         fetches: AtomicUsize::new(0),
         failing: Mutex::new(false),
     });
@@ -695,7 +735,14 @@ fn an_exit_the_list_marks_stale_is_not_servable() {
     let directory = vec![exit(1, "NL"), exit(2, "NL")];
     let relays = vec![listed(1, true).with_stale(true), listed(2, true)];
 
-    let picked = servable(&directory, &relays, Some(&nl()), true);
+    let picked = servable(
+        &directory,
+        &relays,
+        Some(&nl()),
+        true,
+        StaleMarks::Believed,
+        Need::Dial,
+    );
 
     assert_eq!(
         picked.iter().map(|e| e.exit_id[0]).collect::<Vec<_>>(),
@@ -833,7 +880,10 @@ async fn the_state_says_on_the_pin_only_while_a_session_there_is_up() {
 #[tokio::test(start_paused = true)]
 async fn a_preferring_pin_leaves_a_dead_exit_within_one_read_floor_of_its_stale_mark() {
     // The bound the docs state: once the list marks the dead exit stale, the
-    // failed dials' asked reads see it within one floor and one dial.
+    // failed dials' asked reads see it within one read floor and one dial
+    // cycle. A cycle here is the redial backoff's 15 s ceiling; on a real
+    // path it also holds the handshake into silence, and the bound is the
+    // same in cycles.
     const DIAL_EVERY: Duration = Duration::from_secs(15);
     let served = Served::new(true);
     let pinned = connector(PinPolicy::Prefer, &served);
@@ -846,14 +896,139 @@ async fn a_preferring_pin_leaves_a_dead_exit_within_one_read_floor_of_its_stale_
 
     served.set_nl_stale(true);
     let marked = Instant::now();
-    loop {
+    let mut left = false;
+    for _ in 0..10 {
         let exit = pinned.next_exit().await;
         if exit.country == "DE" {
+            left = true;
             break;
         }
         pinned.dial_failed(exit.exit_id);
         tokio::time::advance(DIAL_EVERY).await;
     }
 
+    assert!(left, "the stale mark never moved the client");
     assert!(Instant::now() - marked <= ASKED_READ_INTERVAL + DIAL_EVERY);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_api_that_stopped_recording_heartbeats_moves_no_pinned_client() {
+    // 2026-08-29 class: the API stalls, and 90 s later the list it signs
+    // marks every exit stale. That says nothing about the exits.
+    for policy in [PinPolicy::Strict, PinPolicy::Prefer] {
+        let served = Served::new(true);
+        served.set_nl_stale(true);
+        *served.de_stale.lock().unwrap() = true;
+        let pinned = connector(policy, &served);
+
+        let exit = tokio::time::timeout(Duration::from_secs(60), pinned.next_exit())
+            .await
+            .expect("the pin is dialled");
+
+        assert_eq!(exit.country, "NL", "{policy:?}");
+        assert_eq!(*pinned.watch_state().borrow(), PinState::Connecting);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strict_client_dials_its_pin_again_once_an_unrefreshed_stale_mark_has_aged_out() {
+    // Whoever blocks the API right after a list marked the pin stale keeps
+    // that list in hand: the mark lapses with the API's own stale window.
+    let served = Served::new(true);
+    served.set_nl_stale(true);
+    let pinned = connector(PinPolicy::Strict, &served);
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(5))
+            .await
+            .is_none()
+    );
+    *served.failing.lock().unwrap() = true;
+
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(STALE_MARK_MAX_AGE_SECS - 10))
+            .await
+            .is_none(),
+        "a young mark is believed"
+    );
+    let exit = resolved_within(&mut pick, Duration::from_secs(150))
+        .await
+        .expect("an aged mark is unknown, and unknown lets the pin be dialled");
+    assert_eq!(exit.country, "NL");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_preferring_client_stays_on_its_fallback_while_the_api_marks_every_exit_stale() {
+    // Unknown never moves a client: a list whose marks say nothing about the
+    // exits does not say the pin is served again.
+    let served = Served::new(true);
+    served.set_nl_stale(true);
+    let pinned = connector(PinPolicy::Prefer, &served);
+    assert_eq!(pinned.next_exit().await.country, "DE");
+    pinned.session_up();
+    *served.de_stale.lock().unwrap() = true;
+    let mut back = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.return_due().await }
+    });
+
+    assert!(
+        resolved_within(&mut back, Duration::from_secs(30 * 60))
+            .await
+            .is_none()
+    );
+    *served.de_stale.lock().unwrap() = false;
+    served.set_nl_stale(false);
+    assert!(
+        resolved_within(&mut back, Duration::from_secs(10 * 60))
+            .await
+            .is_some(),
+        "a list read that serves the pin brings it back"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_way_back_to_the_pin_reads_connecting_and_never_unavailable() {
+    // A return ends the fallback's session on purpose: nothing was
+    // withdrawn, and a host must not show maintenance for it.
+    let served = Served::new(false);
+    let pinned = connector(PinPolicy::Prefer, &served);
+    assert_eq!(pinned.next_exit().await.country, "DE");
+    pinned.session_up();
+    let at_rebuild = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&at_rebuild);
+    let state = pinned.watch_state();
+    let _task = tokio::spawn(return_loop(Arc::clone(&pinned), move || {
+        seen.lock().unwrap().push(*state.borrow());
+    }));
+
+    served.set_nl_active(true);
+    tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+
+    assert_eq!(*at_rebuild.lock().unwrap(), vec![PinState::Connecting]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefer_says_it_waits_once_nothing_is_left_to_run_through() {
+    // Running through another exit already set "unavailable": the wait that
+    // follows when that exit goes too must still be said, once.
+    let served = Served::new(false);
+    let pinned = connector(PinPolicy::Prefer, &served);
+    assert_eq!(pinned.next_exit().await.country, "DE");
+    *served.de_active.lock().unwrap() = false;
+    pinned.roster_due();
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(5 * 60))
+            .await
+            .is_none()
+    );
+    assert_eq!(pinned.waits_said.load(Ordering::SeqCst), 1);
 }
