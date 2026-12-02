@@ -18,6 +18,19 @@ use crate::transport::{HttpRequest, HttpResponse, HttpTransport, Method, Transpo
 pub struct ReqwestTransport {
     client: reqwest::Client,
     client_no_sni: reqwest::Client,
+    book: Option<std::sync::Arc<dyn AddressBook>>,
+}
+
+/// A resolver that also hears how its addresses fared: which one answered a
+/// request for a host, and when none of them took a connection. For a caller
+/// that keeps the addresses a TLS handshake proved, and dials an address it
+/// has no proof for only once the proven ones fail.
+pub trait AddressBook: reqwest::dns::Resolve {
+    /// A response for `host` came from `addr`: the TLS handshake there
+    /// verified the host's certificate.
+    fn reached(&self, host: &str, addr: std::net::SocketAddr);
+    /// No address the book gave for `host` took a connection.
+    fn unreachable(&self, host: &str);
 }
 
 impl ReqwestTransport {
@@ -48,6 +61,10 @@ impl ReqwestTransport {
     /// # Errors
     ///
     /// As [`try_new`](Self::try_new).
+    ///
+    /// Such a transport also follows no redirect, sends nothing but HTTPS, and
+    /// ignores any proxy the environment names: each would send the request
+    /// to an address the resolver did not choose.
     pub fn try_with_resolver<R: reqwest::dns::Resolve + 'static>(
         resolver: std::sync::Arc<R>,
     ) -> Result<Self, TransportError> {
@@ -56,6 +73,25 @@ impl ReqwestTransport {
             &rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
             Some(&shared),
         )
+    }
+
+    /// As [`try_with_resolver`](Self::try_with_resolver), with `book` as the
+    /// resolver, told after each request which address answered or that none
+    /// took the connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_new`](Self::try_new).
+    pub fn try_with_address_book<B: AddressBook + 'static>(
+        book: std::sync::Arc<B>,
+    ) -> Result<Self, TransportError> {
+        let shared: std::sync::Arc<dyn reqwest::dns::Resolve> = book.clone();
+        let mut transport = Self::with_roots_and_resolver(
+            &rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+            Some(&shared),
+        )?;
+        transport.book = Some(book);
+        Ok(transport)
     }
 
     fn with_roots(roots: &rustls::RootCertStore) -> Result<Self, TransportError> {
@@ -72,8 +108,11 @@ impl ReqwestTransport {
                 .timeout(Duration::from_secs(15))
                 .use_preconfigured_tls(client_config(roots.clone(), sni)?);
             if let Some(resolver) = resolver {
-                builder =
-                    builder.dns_resolver(std::sync::Arc::new(SharedResolver(resolver.clone())));
+                builder = builder
+                    .dns_resolver(std::sync::Arc::new(SharedResolver(resolver.clone())))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .https_only(true)
+                    .no_proxy();
             }
             builder
                 .build()
@@ -82,6 +121,7 @@ impl ReqwestTransport {
         Ok(Self {
             client: build(true)?,
             client_no_sni: build(false)?,
+            book: None,
         })
     }
 
@@ -175,7 +215,24 @@ impl HttpTransport for ReqwestTransport {
         if !request.body.is_empty() {
             builder = builder.body(request.body);
         }
-        let resp = builder.send().await.map_err(|e| to_transport_error(&e))?;
+        let book = self.book.as_ref().and_then(|book| {
+            let url = reqwest::Url::parse(&request.url).ok()?;
+            Some((book, url.host_str()?.to_owned()))
+        });
+        let resp = match builder.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                if e.is_connect()
+                    && let Some((book, host)) = &book
+                {
+                    book.unreachable(host);
+                }
+                return Err(to_transport_error(&e));
+            }
+        };
+        if let (Some((book, host)), Some(addr)) = (&book, resp.remote_addr()) {
+            book.reached(host, addr);
+        }
         let status = resp.status().as_u16();
         let date = resp
             .headers()
@@ -217,6 +274,17 @@ mod tests {
     /// A TLS server that issues session tickets and would resume on them, so a
     /// client that resumes shows up as a resumed handshake.
     async fn server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<Seen>) {
+        server_answering(
+            b"HTTP/1.1 200 OK\r\nDate: Tue, 14 Nov 2023 22:13:20 GMT\r\n\
+              Content-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+    }
+
+    /// The TLS server, answering every request with `answer`.
+    async fn server_answering(
+        answer: &'static [u8],
+    ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<Seen>) {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -247,12 +315,7 @@ mod tests {
                 });
                 let mut request = [0u8; 1024];
                 let _ = tls.read(&mut request).await;
-                let _ = tls
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nDate: Tue, 14 Nov 2023 22:13:20 GMT\r\n\
-                          Content-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+                let _ = tls.write_all(answer).await;
                 let _ = tls.shutdown().await;
             }
         });
@@ -374,6 +437,193 @@ mod tests {
             1
         );
         assert_eq!(seen.recv().await.unwrap().sni.as_deref(), Some("localhost"));
+    }
+
+    /// Answers every name with `addr` (port 0: the URL's port), and records
+    /// what it hears of each request.
+    struct Book {
+        addr: std::net::SocketAddr,
+        reached: std::sync::Mutex<Vec<(String, std::net::SocketAddr)>>,
+        unreachable: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Book {
+        fn at(addr: std::net::SocketAddr) -> Arc<Self> {
+            Arc::new(Self {
+                addr,
+                reached: std::sync::Mutex::new(Vec::new()),
+                unreachable: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl reqwest::dns::Resolve for Book {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(self.addr));
+            Box::pin(std::future::ready(Ok(addrs)))
+        }
+    }
+
+    impl AddressBook for Book {
+        fn reached(&self, host: &str, addr: std::net::SocketAddr) {
+            self.reached.lock().unwrap().push((host.to_owned(), addr));
+        }
+
+        fn unreachable(&self, host: &str) {
+            self.unreachable.lock().unwrap().push(host.to_owned());
+        }
+    }
+
+    fn test_roots() -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(CA).unwrap())
+            .unwrap();
+        roots
+    }
+
+    fn booked(book: &Arc<Book>) -> ReqwestTransport {
+        let shared: Arc<dyn reqwest::dns::Resolve> = book.clone();
+        let mut transport =
+            ReqwestTransport::with_roots_and_resolver(&test_roots(), Some(&shared)).unwrap();
+        transport.book = Some(book.clone());
+        transport
+    }
+
+    fn get(url: String) -> HttpRequest {
+        HttpRequest {
+            method: Method::Get,
+            url,
+            headers: Vec::new(),
+            body: Vec::new(),
+            use_sni: true,
+        }
+    }
+
+    /// The book learns which address answered for which host, so a caller can
+    /// keep the addresses a handshake proved.
+    #[tokio::test]
+    async fn the_book_hears_the_address_that_answered_and_for_which_host() {
+        let (port, _seen) = server().await;
+        let book = Book::at(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+
+        let response = booked(&book)
+            .execute(get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            *book.reached.lock().unwrap(),
+            vec![(
+                "localhost".to_owned(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], port))
+            )]
+        );
+        assert!(book.unreachable.lock().unwrap().is_empty());
+    }
+
+    /// When no address takes the connection the book is told, so a caller can
+    /// widen the addresses it hands out.
+    #[tokio::test]
+    async fn the_book_hears_that_no_address_took_the_connection() {
+        let book = Book::at(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
+
+        let err = booked(&book)
+            .execute(get("https://localhost:1/".to_owned()))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, TransportError::Connect(_)), "got {err:?}");
+        assert_eq!(
+            *book.unreachable.lock().unwrap(),
+            vec!["localhost".to_owned()]
+        );
+        assert!(book.reached.lock().unwrap().is_empty());
+    }
+
+    /// A redirect would send the request to an address the resolver did not
+    /// choose: it is handed back as it came.
+    #[tokio::test]
+    async fn a_redirect_is_handed_back_not_followed() {
+        let (port, _seen) = server_answering(
+            b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.test:1/next\r\n\
+              Content-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let book = Book::at(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+
+        let response = booked(&book)
+            .execute(get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, 302);
+    }
+
+    /// A plain HTTP URL is refused before any connection.
+    #[tokio::test]
+    async fn a_url_that_is_not_https_is_refused_unsent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = accepted.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let book = Book::at(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+
+        let result = booked(&book)
+            .execute(get(format!("http://localhost:{port}/")))
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(result.is_err());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Run by [`a_proxy_the_environment_names_is_not_used`] in a child process
+    /// whose environment names a proxy; does nothing elsewhere.
+    #[tokio::test]
+    #[ignore = "run by a_proxy_the_environment_names_is_not_used"]
+    async fn request_under_an_environment_proxy() {
+        if std::env::var_os("WARREN_TEST_PROXY_CHILD").is_none() {
+            return;
+        }
+        let book = Book::at(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
+        let _ = ReqwestTransport::try_with_address_book(book)
+            .unwrap()
+            .execute(get("https://api.example.test/".to_owned()))
+            .await;
+    }
+
+    /// A proxy named by the environment would carry the request to an address
+    /// the resolver did not choose: the transport never connects to it.
+    #[test]
+    fn a_proxy_the_environment_names_is_not_used() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        proxy.set_nonblocking(true).unwrap();
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "reqwest_transport::tests::request_under_an_environment_proxy",
+            ])
+            .env("WARREN_TEST_PROXY_CHILD", "1")
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .output()
+            .unwrap();
+
+        assert!(child.status.success(), "the child test failed");
+        let ran = String::from_utf8_lossy(&child.stdout);
+        assert!(ran.contains("1 passed"), "the child test did not run");
+        assert!(proxy.accept().is_err(), "the proxy took a connection");
     }
 
     #[test]
