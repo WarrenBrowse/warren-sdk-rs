@@ -1125,6 +1125,10 @@ impl KeeperTask {
         // The last address announced, for change detection only: what an
         // announcement says is the address at the time it is sent.
         let mut last_announced: Option<SocketAddrV4> = None;
+        // Our tunnel could not carry QUIC since the last announcement: the
+        // same address coming back must still be announced, or a peer that
+        // let us go never learns we are back.
+        let mut gapped = false;
         let mut tick = tokio::time::interval(TICK);
         loop {
             tokio::select! {
@@ -1179,12 +1183,20 @@ impl KeeperTask {
                 Some(_) = closing.join_next(), if !closing.is_empty() => {}
                 Some(_) = readers.join_next(), if !readers.is_empty() => {}
                 _ = tick.tick() => {
-                    // A move is announced and introduced; a tunnel gap that
-                    // gives the same address back is not a move.
-                    if let Some(own) = *self.own.borrow()
-                        && last_announced != Some(own)
+                    // A move is announced and introduced. A tunnel gap that
+                    // gives the same address back is not a move, but its end
+                    // is announced too: the peer may have let us go meanwhile,
+                    // and the regain backoffs restart so the Warren path comes
+                    // back within a tick and a dial.
+                    let own = *self.own.borrow();
+                    if own.is_none() && last_announced.is_some() {
+                        gapped = true;
+                    }
+                    if let Some(own) = own
+                        && (last_announced != Some(own) || gapped)
                     {
                         last_announced = Some(own);
+                        gapped = false;
                         let mut state = self.keeper.state();
                         for peer in state.peers.values_mut() {
                             peer.announce_pending = true;
@@ -1390,9 +1402,17 @@ impl KeeperTask {
                     peer.lost_since = None;
                     peer.regain.reset();
                 } else if we_dialed && peer.name.is_some() {
-                    let since = *peer.lost_since.get_or_insert(now);
-                    if since.elapsed() >= LOST_LIMIT && !peer.release {
-                        peer.release = true;
+                    if can_dial {
+                        let since = *peer.lost_since.get_or_insert(now);
+                        if since.elapsed() >= LOST_LIMIT && !peer.release {
+                            peer.release = true;
+                        }
+                    } else {
+                        // Our own tunnel cannot carry QUIC: the Warren path is
+                        // lost on this side, which says nothing about the
+                        // peer. Counting it would let the peer go after a
+                        // long black-hole verdict on our own exit.
+                        peer.lost_since = None;
                     }
                 }
                 // A lost Warren selection is held for a regain only for a peer
@@ -1505,6 +1525,7 @@ impl KeeperTask {
                     async move { Done::Poke(id, send_message(&control, &Message::Poke).await) },
                 );
             }
+
             Job::Probe(addr) => {
                 #[cfg(test)]
                 self.keeper

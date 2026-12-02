@@ -102,7 +102,7 @@ async fn the_keeper_forgets_a_peer_with_its_last_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_gap_that_gives_the_same_address_back_is_not_announced() {
+async fn a_gap_that_gives_the_same_address_back_is_announced_once_when_it_ends() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
@@ -122,16 +122,21 @@ async fn a_gap_that_gives_the_same_address_back_is_not_announced() {
     let before = b.ep.announcements_received();
 
     a.handle.gap(Duration::from_secs(1)).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        b.ep.announcements_received(),
-        before,
-        "no move, no announcement"
+    // The end of the gap is announced, so a peer that let the dialer go
+    // meanwhile learns it is back; once, not on every tick.
+    assert!(
+        wait_until(Duration::from_secs(10), || b.ep.announcements_received()
+            > before)
+        .await,
+        "the end of a gap is announced"
     );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after_gap = b.ep.announcements_received();
+    assert_eq!(after_gap, before + 1, "one announcement for one gap");
 
     a.handle.move_to(EXIT_3);
     let announced = wait_until(Duration::from_secs(10), || {
-        b.ep.announcements_received() > before
+        b.ep.announcements_received() > after_gap
     })
     .await;
     assert!(announced, "a real move is announced");
@@ -252,6 +257,68 @@ async fn a_budget_dip_below_quic_falls_back_to_the_relay_and_the_warren_path_ret
     a.handle.set_budget(FULL_BUDGET);
 
     let back = wait_until(Duration::from_secs(30), || is_warren_direct(&conn)).await;
+    assert!(back, "selected path stayed {:?}", selected(&conn));
+    assert!(!talker.is_finished(), "the stream never broke");
+}
+
+/// How soon a connection that fell to the relay over a tunnel gap is back on
+/// the Warren path once the tunnel carries QUIC again: a keeper tick, one
+/// control dial, and iroh's path opening, with room for a loaded test host.
+const REGAIN_BOUND: Duration = Duration::from_secs(10);
+
+/// A gap longer than the keeper's lost limit (20 s under test, 60 s in
+/// release), on one side's own tunnel: what a black-hole verdict that holds
+/// the budget at the floor for a minute looks like to the crate.
+const LONG_GAP: Duration = Duration::from_secs(25);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_gap_in_the_dialers_own_tunnel_does_not_let_the_peer_go() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    // The dialer's tunnel sits at the floor, below QUIC, for longer than the
+    // lost limit: the loss is its own, the peer never went anywhere.
+    a.handle.set_budget(1048);
+    assert!(wait_until(Duration::from_secs(15), || !is_warren_direct(&conn)).await);
+    tokio::time::sleep(LONG_GAP).await;
+    a.handle.set_budget(FULL_BUDGET);
+
+    let back = wait_until(REGAIN_BOUND, || is_warren_direct(&conn)).await;
+    assert!(back, "selected path stayed {:?}", selected(&conn));
+    assert!(!talker.is_finished(), "the stream never broke");
+}
+
+/// Open: the dialer lets the listener go after the lost limit (it cannot
+/// tell the listener's own tunnel gap from its absence), and iroh 1.5 does not
+/// select the Warren path again on a live connection once the relay is
+/// selected. Neither a re-proof nor a dial-back on the listener's return
+/// brought it back in 60 s (2026-12-02).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "open defect: a released peer does not come back onto Warren on a live connection"]
+async fn a_long_gap_in_the_listeners_tunnel_ends_on_warren_once_it_carries_quic_again() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    b.handle.set_budget(1048);
+    assert!(wait_until(Duration::from_secs(15), || !is_warren_direct(&conn)).await);
+    tokio::time::sleep(LONG_GAP).await;
+    b.handle.set_budget(FULL_BUDGET);
+
+    let back = wait_until(REGAIN_BOUND, || is_warren_direct(&conn)).await;
     assert!(back, "selected path stayed {:?}", selected(&conn));
     assert!(!talker.is_finished(), "the stream never broke");
 }
