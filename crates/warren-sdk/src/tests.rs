@@ -5637,24 +5637,64 @@ mod pinned_proxy {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn no_session_names_no_exit_in_use() {
-        let (pin, fetch, _refusals) = drained_pin_read_before_the_drain(Vec::new()).await;
+    async fn a_session_names_its_exit_and_its_end_names_none() {
+        // A session up names the exit it leaves through; once it ends the
+        // accessor names nothing until the redial is up, whatever it named.
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+        let (addr, keys, _seen) =
+            warren_test_support::spawn_observed_multihop_exit(key, [0x72; 16], true).await;
+        let mut exit = fake_verified_exit(addr, &keys);
+        exit.country = "NL".to_owned();
+        exit.city = "Amsterdam".to_owned();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            // Every read after the first takes 3 s: the window with no session.
+            let slow = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+            let roster = crate::pin::Roster {
+                relays: vec![listing(&exit, true)],
+                directory: vec![exit.clone()],
+                expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
+                generation: 1,
+                directory_generation: 1,
+            };
+            Box::pin(async move {
+                if slow {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                Ok(roster)
+            })
+        });
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
         let listeners = socks_only_listeners().await;
-
         let handle = std::sync::Arc::new(test_client())
-            .start_pinned_with(pin, crate::PinPolicy::Strict, &listeners, None, fetch)
-            .await
-            .expect("the listeners bind");
-
-        assert!(
-            reaches_pin_state(
-                &handle,
-                crate::PinState::PinnedLocationUnavailable,
-                Duration::from_secs(10)
+            .start_pinned_probed(
+                crate::ExitPin::ExitKey(keys.ed25519_pubkey),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fetch,
+                crate::supervisor::EgressProbeArm::Publish(probe_tx),
             )
             .await
+            .expect("the listeners bind");
+        let amsterdam = crate::ExitPlace {
+            country: "NL".to_owned(),
+            city: "Amsterdam".to_owned(),
+        };
+        assert!(reaches_exit_in_use(&handle, Some(&amsterdam), Duration::from_secs(10)).await);
+
+        let convict = tokio::time::timeout(Duration::from_secs(5), probe_rx.recv())
+            .await
+            .expect("the epoch armed its probe")
+            .expect("notifier");
+        convict.notify_one();
+        assert!(
+            reaches_exit_in_use(&handle, None, Duration::from_secs(2)).await,
+            "the session is gone while the redial reads the list"
         );
-        assert_eq!(handle.exit_in_use(), None);
+        assert!(reaches_exit_in_use(&handle, Some(&amsterdam), Duration::from_secs(10)).await);
+        handle.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread")]

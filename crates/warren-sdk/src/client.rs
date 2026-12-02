@@ -8,7 +8,7 @@ use warren_discovery::{
     CircuitPolicy, DEFAULT_RTT_TTL_SECS, ExitQuery, ExitSelector, PATH_QUALITY_VERSION,
     PathAwareParams, PathQualityAdvisory, Relay, RttCache, SelectorError, VerifiedEntry,
     VerifiedExit, entry_rtt_from, select_entry_path_aware, verify_multihop_directory,
-    verify_signed_relay_list,
+    verify_signed_relay_list_any,
 };
 use warren_identity::WarrenIdentity;
 use warren_net::MultihopPacketSink;
@@ -121,7 +121,7 @@ pub struct WarrenClientBuilder {
     pub(crate) identity: Option<WarrenIdentity>,
     pub(crate) api_base: String,
     pub(crate) api_alternative_hosts: Vec<String>,
-    pub(crate) server_pubkey_pin: Option<String>,
+    pub(crate) server_pubkey_pins: Vec<String>,
     pub(crate) multihop_root_pubkey_pins: Vec<String>,
     pub(crate) allow_any_server_key: bool,
     pub(crate) auto_local_ip: bool,
@@ -198,14 +198,17 @@ impl WarrenClientBuilder {
     }
 
     /// Pins the API server's Ed25519 pubkey (64-char hex) used to verify the
-    /// signed exit list.
+    /// signed exit list and the multihop directory's envelope. Call more than
+    /// once to trust several keys: a list signed by any of them verifies,
+    /// which is how a rotation runs (the next key joins the set in a release,
+    /// the stack switches, the old key leaves later).
     ///
     /// Production MUST set this. When unset, verification accepts any
     /// self-consistent signature on every fetch (no trust-on-first-use
     /// persistence), so an attacker who can serve a self-signed list is trusted.
     #[must_use]
     pub fn server_pubkey_pin(mut self, hex: impl Into<String>) -> Self {
-        self.server_pubkey_pin = Some(hex.into());
+        self.server_pubkey_pins.push(hex.into());
         self
     }
 
@@ -419,13 +422,13 @@ impl WarrenClientBuilder {
         let mut identity = self.identity.ok_or(BuildError::MissingIdentity)?;
         // A TOFU store is a deliberate pinning strategy, so it also satisfies
         // the requirement that an unpinned client be an explicit choice.
-        if self.server_pubkey_pin.is_none()
+        if self.server_pubkey_pins.is_empty()
             && !self.allow_any_server_key
             && self.server_key_store.is_none()
         {
             return Err(BuildError::UnpinnedServerKey);
         }
-        let pin = self.server_pubkey_pin.clone();
+        let pins = self.server_pubkey_pins.clone();
         // The wallet key doubles as the QUIC tunnel client identity, so keep a
         // copy before the identity moves into the API client.
         let signing = identity.signing_key();
@@ -499,7 +502,7 @@ impl WarrenClientBuilder {
                 admission: self.session_admission,
                 setup_clock: Some(setup_clock),
             },
-            server_pubkey_pin: pin,
+            server_pubkey_pins: pins,
             multihop_root_pubkey_pins: self.multihop_root_pubkey_pins,
             auto_local_ip: self.auto_local_ip,
             wants_ipv6: self.wants_ipv6,
@@ -546,7 +549,8 @@ pub struct WarrenClient<T> {
     /// The wallet key, the wallet's session tokens and the admission policy
     /// every tunnel of this client dials with.
     pub(crate) auth: crate::session_tokens::DialAuth,
-    pub(crate) server_pubkey_pin: Option<String>,
+    /// Pinned server keys, any of which may sign (empty = TOFU or any).
+    pub(crate) server_pubkey_pins: Vec<String>,
     /// Pinned offline multihop-directory root keys (empty = root TOFU).
     pub(crate) multihop_root_pubkey_pins: Vec<String>,
     /// Pin the QUIC endpoint to the default-route source IP for each exit.
@@ -589,7 +593,7 @@ impl WarrenClient<()> {
             identity: None,
             api_base: warren_api_default_base(),
             api_alternative_hosts: Vec::new(),
-            server_pubkey_pin: None,
+            server_pubkey_pins: Vec::new(),
             multihop_root_pubkey_pins: Vec::new(),
             allow_any_server_key: false,
             auto_local_ip: false,
@@ -767,17 +771,21 @@ impl<T: HttpTransport> WarrenClient<T> {
     ) -> Result<(ExitSelector, u64, u64, u64), SdkError> {
         let json = self.api.list_exits().await?;
 
-        // Effective pin: an explicit pin wins; otherwise a TOFU store's
+        // Effective pins: the explicit set wins; otherwise a TOFU store's
         // remembered key; otherwise none (first use, accept any self-consistent
         // signature and remember it below).
         let tofu_pin = self
-            .server_pubkey_pin
-            .is_none()
+            .server_pubkey_pins
+            .is_empty()
             .then(|| self.server_key_store.as_ref().and_then(|s| s.load_pin()))
             .flatten();
-        let effective_pin = self.server_pubkey_pin.as_deref().or(tofu_pin.as_deref());
+        let effective: Vec<&str> = if self.server_pubkey_pins.is_empty() {
+            tofu_pin.as_deref().into_iter().collect()
+        } else {
+            self.server_pubkey_pins.iter().map(String::as_str).collect()
+        };
 
-        let verified = verify_signed_relay_list(&json, effective_pin)?;
+        let verified = verify_signed_relay_list_any(&json, &effective)?;
 
         if verified.is_expired(now_unix_secs()) {
             return Err(SdkError::StaleRelayList);
@@ -793,7 +801,7 @@ impl<T: HttpTransport> WarrenClient<T> {
 
         // Trust-on-first-use: with no explicit pin, remember the verified server
         // key the first time so later fetches are pinned to it.
-        if self.server_pubkey_pin.is_none()
+        if self.server_pubkey_pins.is_empty()
             && let Some(store) = &self.server_key_store
             && store.load_pin().is_none()
         {
@@ -895,7 +903,7 @@ impl<T: HttpTransport> WarrenClient<T> {
 
         // The configured relay-list pin doubles as the directory server pin when
         // present; with no pin, accept the self-consistent chain (TOFU).
-        let pins: Vec<&str> = self.server_pubkey_pin.as_deref().into_iter().collect();
+        let pins: Vec<&str> = self.server_pubkey_pins.iter().map(String::as_str).collect();
         // Anchor the operational cert to the pinned offline root(s) when set, so a
         // holder of the online server key alone cannot mint accepted exits. Empty =
         // root TOFU (documented on `multihop_root_pubkey_pin`).

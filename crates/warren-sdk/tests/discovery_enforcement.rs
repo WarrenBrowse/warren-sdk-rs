@@ -230,3 +230,42 @@ async fn tofu_pins_the_first_server_key_and_rejects_a_different_one() {
         Err(SdkError::Discovery(_))
     ));
 }
+
+fn client_pinned_to(pins: Vec<SigningKey>, bodies: Vec<String>) -> WarrenClient<QueueTransport> {
+    let (identity, _m) = WarrenIdentity::generate();
+    let mut builder = WarrenClient::builder()
+        .identity(identity)
+        .api_base("https://api.example.test");
+    for key in pins {
+        builder = builder.server_pubkey_pin(hex::encode(key.verifying_key().to_bytes()));
+    }
+    builder
+        .build_with_transport(QueueTransport {
+            bodies: Mutex::new(bodies.into()),
+        })
+        .expect("build")
+}
+
+#[tokio::test]
+async fn a_list_signed_by_any_key_of_the_pin_set_verifies_as_a_rotation_runs() {
+    // The next key joins the set in a release, the stack switches to it, the
+    // old one leaves later: a client pinned to both accepts either signer.
+    let old = SigningKey::from_bytes(&[0x42; 32]);
+    let next = SigningKey::from_bytes(&[0x43; 32]);
+    let bodies = vec![
+        signed_list(&old, 1, FAR_FUTURE),
+        signed_list(&next, 2, FAR_FUTURE),
+    ];
+    let client = client_pinned_to(vec![old, next], bodies);
+    client.fetch_exits().await.expect("signed by the old key");
+    client.fetch_exits().await.expect("signed by the next key");
+}
+
+#[tokio::test]
+async fn a_list_signed_by_a_key_outside_the_pin_set_is_refused() {
+    let old = SigningKey::from_bytes(&[0x42; 32]);
+    let next = SigningKey::from_bytes(&[0x43; 32]);
+    let other = SigningKey::from_bytes(&[0x44; 32]);
+    let client = client_pinned_to(vec![old, next], vec![signed_list(&other, 1, FAR_FUTURE)]);
+    assert!(client.fetch_exits().await.is_err());
+}
