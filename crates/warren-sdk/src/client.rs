@@ -760,11 +760,11 @@ impl<T: HttpTransport> WarrenClient<T> {
     }
 
     /// [`Self::fetch_exits`], with the list's signed expiry (unix seconds),
-    /// past which its withdrawals no longer speak for the fleet, and when it
-    /// was signed.
+    /// past which its withdrawals no longer speak for the fleet, when it was
+    /// signed, and its generation.
     pub(crate) async fn fetch_exits_with_expiry(
         &self,
-    ) -> Result<(ExitSelector, u64, u64), SdkError> {
+    ) -> Result<(ExitSelector, u64, u64, u64), SdkError> {
         let json = self.api.list_exits().await?;
 
         // Effective pin: an explicit pin wins; otherwise a TOFU store's
@@ -804,6 +804,7 @@ impl<T: HttpTransport> WarrenClient<T> {
             ExitSelector::read_at(verified.relays, warren_discovery::ListRead::now()),
             verified.expires_at,
             verified.signed_at,
+            verified.generation,
         ))
     }
 
@@ -2052,13 +2053,15 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
             Arc::new(move || {
                 let client = Arc::clone(&client);
                 Box::pin(async move {
-                    let (exits, expires_at, signed_at) = client.fetch_exits_with_expiry().await?;
+                    let (exits, expires_at, signed_at, generation) =
+                        client.fetch_exits_with_expiry().await?;
                     let directory = client.fetch_multihop_directory().await?;
                     Ok(crate::pin::Roster {
                         directory,
                         relays: exits.relays().to_vec(),
                         expires_at,
                         signed_at,
+                        generation,
                     })
                 })
             })

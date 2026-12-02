@@ -241,6 +241,9 @@ pub(crate) struct Roster {
     /// again with no newer signature is the same word, and does not renew
     /// the age of its stale marks.
     pub signed_at: u64,
+    /// The list's generation, which the fetch never lets go below the
+    /// highest one seen: with `signed_at`, the order in which lists are newer.
+    pub generation: u64,
 }
 
 /// A signing time later than every one handed out before, for test lists.
@@ -598,18 +601,19 @@ impl PinnedConnector {
         inner.read_at = Some(Instant::now());
         match tokio::time::timeout(ROSTER_FETCH_WAIT, (self.fetch)()).await {
             Ok(Ok(roster)) => {
-                // Only a newer signature is a newer word. A list signed no
-                // later than the one held is kept out, so the held list is
-                // always the newest seen and its age only renews above it:
-                // whoever can answer the API could otherwise re-serve one
-                // stale-marked list, or two in turn, and keep the marks young
-                // until they expire. Being older, such a list would also
-                // carry older drains. It counts as no fresh read.
-                if inner
-                    .roster
-                    .as_ref()
-                    .is_some_and(|held| roster.signed_at <= held.signed_at)
-                {
+                // Only a newer list is a newer word, newer by generation first
+                // (a drain bumps it, and the fetch never lets it go below the
+                // highest seen), then by signing time (one-second resolution,
+                // and the API's clock can step back). A list no newer than the
+                // one held is kept out, so the held list is always the newest
+                // seen and its age only renews above it: whoever can answer
+                // the API could otherwise re-serve one stale-marked list, or
+                // two in turn, and keep the marks young until they expire.
+                // Being older, such a list would also carry older drains. It
+                // counts as no fresh read.
+                if inner.roster.as_ref().is_some_and(|held| {
+                    (roster.generation, roster.signed_at) <= (held.generation, held.signed_at)
+                }) {
                     return false;
                 }
                 inner.roster = Some(roster);

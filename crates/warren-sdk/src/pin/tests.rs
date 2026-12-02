@@ -96,6 +96,7 @@ impl Served {
                 Ok(Roster {
                     expires_at: u64::MAX,
                     signed_at: crate::pin::next_signed_at(),
+                    generation: 1,
                     directory: vec![exit(1, "NL"), exit(2, "DE")],
                     relays: vec![
                         listed(1, nl_active).with_stale(nl_stale),
@@ -296,6 +297,7 @@ async fn a_strict_pin_is_dialled_when_the_list_withdrawing_it_has_expired() {
                 relays: vec![listed(1, false)],
                 expires_at: 1,
                 signed_at: crate::pin::next_signed_at(),
+                generation: 1,
             })
         })
     });
@@ -345,6 +347,7 @@ async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
                 Ok(Roster {
                     expires_at: u64::MAX,
                     signed_at: crate::pin::next_signed_at(),
+                    generation: 1,
                     directory: vec![exit(1, "NL")],
                     relays: vec![listed(1, nl_active)],
                 })
@@ -382,6 +385,7 @@ async fn an_exit_that_cannot_resolve_names_is_skipped_without_a_host_resolver() 
             Ok(Roster {
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
+                generation: 1,
                 directory: vec![no_dns, exit(2, "NL")],
                 relays: vec![listed(1, true), listed(2, true)],
             })
@@ -476,6 +480,7 @@ async fn a_failed_exit_goes_behind_a_live_one_of_the_pin_until_its_avoid_window_
                 relays: vec![listed(1, true), listed(3, true)],
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
+                generation: 1,
             })
         })
     });
@@ -506,6 +511,7 @@ async fn prefer_leaves_a_pinned_exit_for_its_own_country_first() {
                 relays: vec![listed(1, false), listed(2, true), listed(3, true)],
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
+                generation: 1,
             })
         })
     });
@@ -601,6 +607,7 @@ async fn blocked_rereads_cannot_keep_a_prefer_client_off_its_pin_past_the_lists_
                     relays: vec![listed(1, false), listed(2, true)],
                     expires_at: 2_000,
                     signed_at: crate::pin::next_signed_at(),
+                    generation: 1,
                 })
             })
         })
@@ -639,6 +646,7 @@ async fn an_exit_convicted_of_forwarding_nothing_goes_behind_a_live_one() {
                 relays: vec![listed(1, true), listed(3, true)],
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
+                generation: 1,
             })
         })
     });
@@ -676,6 +684,7 @@ fn counted_list() -> (RosterFetch, Arc<AtomicUsize>) {
                 relays: vec![listed(1, true)],
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
+                generation: 1,
             })
         })
     });
@@ -1052,6 +1061,7 @@ fn the_same_stale_list(signed_at: u64) -> RosterFetch {
                 relays: vec![listed(1, true).with_stale(true), listed(2, true)],
                 expires_at: u64::MAX,
                 signed_at,
+                generation: 1,
             })
         })
     })
@@ -1132,6 +1142,7 @@ async fn a_known_fresh_exit_of_the_pin_is_dialled_before_one_whose_mark_is_not_b
                 ],
                 expires_at: u64::MAX,
                 signed_at: crate::pin::next_signed_at(),
+                generation: 1,
             })
         })
     });
@@ -1159,6 +1170,7 @@ async fn two_signatures_served_in_turn_do_not_renew_a_stale_mark() {
                 relays: vec![listed(1, true).with_stale(true), listed(2, true)],
                 expires_at: u64::MAX,
                 signed_at,
+                generation: 1,
             })
         })
     });
@@ -1179,4 +1191,72 @@ async fn two_signatures_served_in_turn_do_not_renew_a_stale_mark() {
         reads.load(Ordering::SeqCst) >= 4,
         "both lists were read again"
     );
+}
+
+/// A pin on NL, read first as `first` and then, on every read after, as
+/// `later`: each is (NL active, generation, signed at).
+fn nl_read_as(first: (bool, u64, u64), later: (bool, u64, u64)) -> RosterFetch {
+    let reads = Arc::new(AtomicUsize::new(0));
+    Arc::new(move || {
+        let (nl_active, generation, signed_at) = if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            first
+        } else {
+            later
+        };
+        Box::pin(async move {
+            Ok(Roster {
+                directory: vec![exit(1, "NL"), exit(2, "DE")],
+                relays: vec![listed(1, nl_active), listed(2, true)],
+                expires_at: u64::MAX,
+                signed_at,
+                generation,
+            })
+        })
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_signed_in_the_same_second_as_the_list_held_is_honoured() {
+    // The API signs again on every request, to the second: a drain lands in
+    // a higher generation, possibly within the second of the list held.
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        nl_read_as((true, 1, 1_000), (false, 2, 1_000)),
+    ));
+    assert_eq!(pinned.next_exit().await.country, "NL");
+    pinned.roster_due();
+    let mut pick = tokio::spawn({
+        let pinned = Arc::clone(&pinned);
+        async move { pinned.next_exit().await }
+    });
+
+    assert!(
+        resolved_within(&mut pick, Duration::from_secs(20))
+            .await
+            .is_none(),
+        "the drain read is honoured, not the list held"
+    );
+    assert_eq!(
+        *pinned.watch_state().borrow(),
+        PinState::PinnedLocationUnavailable
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_generation_signed_by_a_clock_stepped_back_is_accepted() {
+    // The API host's clock stepped back: its next list carries an older
+    // signing time but a higher generation, and ends the drain.
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        nl_read_as((false, 1, 2_000), (true, 2, 1_000)),
+    ));
+
+    let exit = tokio::time::timeout(Duration::from_secs(5 * 60), pinned.next_exit())
+        .await
+        .expect("the undrain in the newer generation is read");
+    assert_eq!(exit.country, "NL");
 }
