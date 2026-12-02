@@ -13,8 +13,8 @@ use iroh::{EndpointAddr, TransportAddr};
 use crate::keeper::{Message, encode};
 use crate::sim::{FULL_BUDGET, SimNet};
 use crate::tests::{
-    ECHO, EXIT_1, EXIT_2, EXIT_3, Peer, echo_once, keep_talking, peer, peer_with, relay, settled,
-    wait_until,
+    ECHO, EXIT_1, EXIT_2, EXIT_3, Peer, echo_once, keep_talking, peer, peer_with,
+    peer_with_held_relay, relay, settled, wait_until,
 };
 use crate::{PATH_ALPN, is_warren_direct};
 
@@ -107,7 +107,7 @@ async fn a_peer_cannot_claim_the_address_of_another_peer() {
     let net = SimNet::new();
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
     let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
-    let c = peer(&net, EXIT_3, FULL_BUDGET, Some(&map)).await;
+    let c = peer_with_held_relay(&net, EXIT_3, &map).await;
     a.ep.endpoint().online().await;
     b.ep.endpoint().online().await;
     // C dials A: A knows C's address only from C's own announcement, proven.
@@ -230,7 +230,7 @@ async fn the_application_decides_who_may_introduce_itself() {
 async fn a_peer_spending_its_probes_cannot_starve_another_peers_failover() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
-    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let a = peer_with_held_relay(&net, EXIT_1, &map).await;
     let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
     let c = peer(&net, EXIT_3, FULL_BUDGET, Some(&map)).await;
     b.ep.endpoint().online().await;

@@ -43,7 +43,9 @@ impl StackPeer {
         let (epochs, rx) = watch::channel(Some(tunnel.epoch.clone()));
         let socket = SupervisedUdpSocket::over_netstack_epochs(rx, PORT);
         let builder = WarrenEndpoint::builder(socket).alpns(vec![ECHO.to_vec()]);
-        let ep = crate::tests::with_test_relay(builder, relay)
+        // Held, so a pair's first connection lands on Warren whenever the
+        // exits let it, as on the fleet, however loaded the test host is.
+        let ep = crate::tests::with_held_test_relay(builder, relay)
             .await
             .bind()
             .await
