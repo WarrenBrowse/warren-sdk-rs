@@ -166,7 +166,10 @@ const MAX_RETIRED_BUDGETS: usize = MAX_PEERS;
 const DIAL_BACK_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a lost Warren path stays selected for a peer that does not come
 /// back (see [`crate::selector::keep_lost_warren`]), counted only while our
-/// own tunnel carries QUIC: time in an own gap pauses it.
+/// own tunnel carries QUIC: time in an own gap pauses it. Counted in keeper
+/// time: each tick adds at most [`LOSS_STEP_CAP`], so a keeper that stalls
+/// for S seconds adds one second for it, and a keeper scheduled every 3 s
+/// takes about 180 s to reach this limit.
 #[cfg(not(test))]
 const LOST_LIMIT: Duration = Duration::from_secs(60);
 #[cfg(test)]
@@ -181,6 +184,8 @@ const LOST_LIMIT: Duration = Duration::from_secs(20);
 /// covers a black-hole verdict whose MTU search ends on loss (60 s on
 /// warren-quinn fork.17) several times over, and keeps an exit that stays
 /// narrow (the TLS-over-TCP carrier) from blocking new connections for good.
+/// Counted in keeper time like [`LOST_LIMIT`]: a keeper scheduled every 3 s
+/// takes about 900 s to reach it.
 #[cfg(not(test))]
 const OWN_GAP_LIMIT: Duration = Duration::from_secs(300);
 #[cfg(test)]
@@ -488,10 +493,28 @@ impl Peer {
     }
 }
 
+/// An application connect in flight (see [`Keeper::connecting`]).
+pub(crate) struct Connecting {
+    keeper: Keeper,
+    id: EndpointId,
+}
+
+impl Drop for Connecting {
+    fn drop(&mut self) {
+        let mut state = self.keeper.state();
+        if let Some(n) = state.connecting.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                state.connecting.remove(&self.id);
+            }
+        }
+    }
+}
+
 /// Ingress and route changes decided under the lock, applied after it.
 #[derive(Default)]
 struct Effects {
-    /// An entry went: a waiter on it must learn so.
+    /// An entry that was let go went: a waiter on it must learn so.
     forgotten: bool,
     admit: Vec<Ipv4Addr>,
     withdraw: Vec<Ipv4Addr>,
@@ -509,6 +532,8 @@ struct State {
     /// The budgets of endpoint ids whose entry went, with when each was
     /// retired.
     retired: HashMap<EndpointId, (Budgets, Instant)>,
+    /// Application connects in flight through the endpoint, per peer.
+    connecting: HashMap<EndpointId, usize>,
 }
 
 impl Default for State {
@@ -518,6 +543,7 @@ impl Default for State {
             claims: HashMap::new(),
             probes: Bucket::new(PROBE_BURST_GLOBAL, PROBES_PER_SECOND),
             retired: HashMap::new(),
+            connecting: HashMap::new(),
         }
     }
 }
@@ -603,7 +629,10 @@ impl State {
             effects.names_remove.push(name);
         }
         peer.controls.close();
-        effects.forgotten = true;
+        // Only a peer that was let go can have a waiter that the removal
+        // concerns before its next tick: a stranger's inbound entry, never
+        // released, wakes nobody.
+        effects.forgotten |= peer.release || peer.rejoinable;
         self.retire(id, peer.budgets);
     }
 
@@ -983,7 +1012,18 @@ impl Keeper {
         *self.rejoin.borrow()
     }
 
-    /// Wakes each time a peer becomes rejoinable.
+    /// Marks an application connect to `id` in flight until the guard drops,
+    /// whether the connect completed or its future was dropped.
+    pub(crate) fn connecting(&self, id: EndpointId) -> Connecting {
+        *self.state().connecting.entry(id).or_insert(0) += 1;
+        Connecting {
+            keeper: self.clone(),
+            id,
+        }
+    }
+
+    /// Wakes each time a peer becomes rejoinable, or a peer that was let go
+    /// is forgotten.
     pub(crate) fn watch_rejoin(&self) -> watch::Receiver<u64> {
         self.rejoin.subscribe()
     }
@@ -997,6 +1037,9 @@ impl Keeper {
         let mut effects = Effects::default();
         {
             let mut state = self.state();
+            if state.connecting.contains_key(&id) {
+                return crate::PeerRestart::Connecting;
+            }
             let Some(peer) = state.peers.get_mut(&id) else {
                 return crate::PeerRestart::Unknown;
             };

@@ -687,3 +687,32 @@ async fn a_direct_peer_flipping_its_announcement_fires_no_regain_event() {
         "nothing to regain on a direct connection"
     );
 }
+
+/// A stranger opening and closing connections to this endpoint creates and
+/// removes inbound entries at its own rate; none of them was ever let go, so
+/// none wakes the waiters of other peers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_churning_connections_wakes_no_regain_waiter() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let c = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    a.ep.endpoint().online().await;
+    let before = a.ep.rejoin_events();
+
+    for _ in 0..5 {
+        let conn = c.ep.connect(a.ep.addr(), ECHO).await.expect("connect");
+        assert_eq!(echo_once(&conn, b"x").await, b"x");
+        conn.close(0u32.into(), b"bye");
+        assert!(
+            wait_until(Duration::from_secs(5), || a.ep.tracked_peers() == 0).await,
+            "the stranger's entry goes with its connection"
+        );
+    }
+
+    assert_eq!(
+        a.ep.rejoin_events(),
+        before,
+        "no wake for entries never let go"
+    );
+}

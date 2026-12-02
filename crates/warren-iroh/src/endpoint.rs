@@ -509,6 +509,7 @@ impl Drop for WarrenEndpoint {
 
 /// What [`WarrenEndpoint::warren_regainable`] resolved with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WarrenRegain {
     /// A Warren path to the peer is obtainable again: close the application's
     /// connections, [`WarrenEndpoint::restart_peer`], connect again.
@@ -521,6 +522,7 @@ pub enum WarrenRegain {
 
 /// What [`WarrenEndpoint::restart_peer`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerRestart {
     /// The peer's entry and control connections are gone; the next connection
     /// to it starts fresh.
@@ -531,6 +533,9 @@ pub enum PeerRestart {
     NotReleased,
     /// An application connection with the peer is still open: close it first.
     StillConnected,
+    /// A [`WarrenEndpoint::connect`] to the peer is in flight: its handshake
+    /// relies on the entry a restart would remove. Wait for it, or drop it.
+    Connecting,
 }
 
 impl WarrenEndpoint {
@@ -611,8 +616,9 @@ impl WarrenEndpoint {
     /// Resolves once `id` was let go onto the relay and a Warren path to it is
     /// obtainable again ([`WarrenRegain::Obtainable`]): the peer announced a
     /// Warren address after the release, or the release came from our own
-    /// tunnel's gap and that gap ended, and its connections are not back on
-    /// Warren meanwhile. Resolves with [`WarrenRegain::Forgotten`] when the
+    /// tunnel's gap and that gap ended, its connections are not back on Warren
+    /// meanwhile, and our own tunnel carries QUIC (otherwise the reconnect
+    /// would get no warm-up and land on the relay). Resolves with [`WarrenRegain::Forgotten`] when the
     /// endpoint holds no entry for the peer (never known, or forgotten with
     /// its last connection), and with [`WarrenRegain::Closed`] once the
     /// endpoint is closed, so it never waits on a peer that cannot come back
@@ -630,10 +636,16 @@ impl WarrenEndpoint {
             if self.endpoint.is_closed() {
                 return WarrenRegain::Closed;
             }
+            let can_dial = matches!(
+                self.path_status(),
+                WarrenPathStatus::Ready { .. } | WarrenPathStatus::OutboundOnly { .. }
+            );
             match self.keeper.rejoinable(id) {
                 None => return WarrenRegain::Forgotten,
-                Some(true) => return WarrenRegain::Obtainable,
-                Some(false) => {}
+                // While our own tunnel cannot carry QUIC a reconnect would get
+                // no warm-up and land on the relay: wait for the tunnel too.
+                Some(true) if can_dial => return WarrenRegain::Obtainable,
+                Some(_) => {}
             }
             // The watch wakes on every rejoin and every forgotten entry; the
             // endpoint's close has no such signal, so a tick checks it.
@@ -655,8 +667,12 @@ impl WarrenEndpoint {
     /// no entry for is [`PeerRestart::Unknown`] (its next connection starts
     /// fresh anyway), a peer that was not let go is
     /// [`PeerRestart::NotReleased`] (a peer named or being connected to keeps
-    /// its entry), and a peer with a live application connection is
-    /// [`PeerRestart::StillConnected`].
+    /// its entry), a peer with a live application connection is
+    /// [`PeerRestart::StillConnected`], and a peer with a [`Self::connect`] in
+    /// flight is [`PeerRestart::Connecting`] (a connect dropped before it
+    /// completes stops counting at once). A connection opened on
+    /// [`Self::endpoint`] directly is not seen until its handshake completes:
+    /// restart only after such connects returned.
     #[must_use]
     pub fn restart_peer(&self, id: EndpointId) -> PeerRestart {
         self.keeper.restart(id)
@@ -686,6 +702,8 @@ impl WarrenEndpoint {
         alpn: &[u8],
     ) -> Result<iroh::endpoint::Connection, iroh::endpoint::ConnectError> {
         let addr = addr.into();
+        // Counts this connect as in flight until it returns or is dropped.
+        let _connecting = self.keeper.connecting(addr.id);
         let warren: Vec<SocketAddrV4> = crate::addr::warren_addrs(&addr.addrs).collect();
         let can_dial = matches!(
             self.path_status(),

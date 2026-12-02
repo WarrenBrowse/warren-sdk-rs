@@ -520,3 +520,89 @@ async fn a_released_peer_back_on_a_new_address_stays_regainable_after_its_proof(
     );
     assert_eq!(echo_once(&fresh, b"y").await, b"y");
 }
+
+/// Released over our own gap, the peer announces while our tunnel still
+/// cannot carry QUIC: a reconnect now would get no warm-up and land on the
+/// relay, so the Warren path is not reported obtainable until our tunnel
+/// carries QUIC again; then the cycle ends direct.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_regain_is_reported_only_once_our_own_tunnel_carries_quic() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let bid = b.ep.id();
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    a.handle.set_budget(1048);
+    b.handle.set_budget(1048);
+    assert!(wait_until(Duration::from_secs(15), || !is_warren_direct(&conn)).await);
+    tokio::time::sleep(crate::keeper::OWN_GAP_LIMIT + Duration::from_secs(5)).await;
+    let before = a.ep.rejoin_events();
+    // The peer's gap ends first: it announces, we are still in ours.
+    b.handle.set_budget(FULL_BUDGET);
+    assert!(
+        wait_until(Duration::from_secs(10), || a.ep.rejoin_events() > before).await,
+        "the peer's announcement marks it rejoinable"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), a.ep.warren_regainable(bid))
+            .await
+            .is_err(),
+        "not obtainable while our own tunnel cannot carry QUIC"
+    );
+
+    a.handle.set_budget(FULL_BUDGET);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), a.ep.warren_regainable(bid)).await,
+        Ok(WarrenRegain::Obtainable)
+    );
+    conn.close(0u32.into(), b"restart");
+    assert!(
+        wait_until(Duration::from_secs(5), || a.ep.restart_peer(bid)
+            == PeerRestart::Restarted)
+        .await
+    );
+    let fresh = a.ep.connect(b.ep.addr(), ECHO).await.expect("reconnect");
+    assert!(
+        wait_until(REGAIN_BOUND, || is_warren_direct(&fresh)).await,
+        "selected: {:?}",
+        selected(&fresh)
+    );
+}
+
+/// A restart refuses a peer with a connect in flight, whose handshake relies
+/// on the entry; a connect whose future is dropped stops counting at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_waits_for_a_connect_in_flight_and_not_for_a_dropped_one() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let nobody = iroh::SecretKey::generate().public();
+    // A Warren address nothing answers on: the connect warms up on it for
+    // its full budget.
+    let target = EndpointAddr::from_parts(
+        nobody,
+        [warren_transport_addr(std::net::SocketAddrV4::new(
+            Ipv4Addr::new(95, 216, 30, 250),
+            50_000,
+        ))],
+    );
+    let mut connecting = Box::pin(a.ep.connect(target, ECHO));
+    tokio::select! {
+        _ = &mut connecting => panic!("nothing answers, the connect cannot complete yet"),
+        () = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
+    assert_eq!(a.ep.restart_peer(nobody), PeerRestart::Connecting);
+
+    drop(connecting);
+    assert_ne!(
+        a.ep.restart_peer(nobody),
+        PeerRestart::Connecting,
+        "a dropped connect no longer counts"
+    );
+}
