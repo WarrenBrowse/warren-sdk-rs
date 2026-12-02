@@ -111,7 +111,7 @@ pub use client::{
 };
 pub use error::{BuildError, SdkError};
 pub use host_route::SystemExit;
-pub use pin::{ExitPin, PinPolicy, PinState};
+pub use pin::{ExitPin, ExitPlace, PinPolicy, PinState};
 pub use portfollow::{
     AvoidSet, DEFAULT_AVOID_TTL, DEFAULT_PREFLIGHT_TIMEOUT, MigrationDecision, MigrationEvent,
     MigrationOutcome, PortFollowConfig, PortFollowOutcome, PortFollowPolicy, plan_migration,

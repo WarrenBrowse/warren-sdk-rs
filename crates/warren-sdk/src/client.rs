@@ -1997,6 +1997,7 @@ impl<T: HttpTransport> WarrenClient<T> {
             reconnect_request,
             system_exit_rx,
             pin_state_rx,
+            exit_rx: tokio::sync::watch::channel(None).1,
             pin_task: Some(pin_task),
             task,
         })
@@ -2188,6 +2189,7 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
             unpinned.abort();
         }
         handle.pin_state_rx = connector.watch_state();
+        handle.exit_rx = connector.watch_exit();
         let reconnect = Arc::clone(&handle.reconnect_request);
         let sessions = crate::pin::follow_sessions(Arc::clone(&connector), handle.watch_state());
         let returns = crate::pin::return_loop(connector, move || {

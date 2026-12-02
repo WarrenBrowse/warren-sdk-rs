@@ -5538,6 +5538,125 @@ mod pinned_proxy {
         .expect("the session to the exit that was left is closed");
     }
 
+    async fn reaches_exit_in_use(
+        handle: &SupervisedProxyHandle,
+        wanted: Option<&crate::ExitPlace>,
+        within: Duration,
+    ) -> bool {
+        let mut places = handle.watch_exit_in_use();
+        tokio::time::timeout(within, async {
+            while places.borrow_and_update().as_ref() != wanted {
+                if places.changed().await.is_err() {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preferring_pin_names_the_exit_its_session_leaves_through_outside_the_pin_and_back() {
+        // A host showing the pinned exit while the session ran through the
+        // fallback told the user the wrong country.
+        let pin_key = ed25519_dalek::SigningKey::from_bytes(&[0x6b; 32]);
+        let (pin_addr, pin_keys, _pin_seen) =
+            warren_test_support::spawn_observed_multihop_exit(pin_key, [0x6c; 16], true).await;
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[0x6d; 32]);
+        let (other_addr, other_keys, _other_seen) =
+            warren_test_support::spawn_observed_multihop_exit(other_key, [0x6e; 16], true).await;
+        let mut pin = fake_verified_exit(pin_addr, &pin_keys);
+        pin.country = "NL".to_owned();
+        pin.city = "Amsterdam".to_owned();
+        let mut other = fake_verified_exit(other_addr, &other_keys);
+        other.country = "DE".to_owned();
+        other.city = "Frankfurt".to_owned();
+        let pin_served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served = std::sync::Arc::clone(&pin_served);
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let pin_active = served.load(std::sync::atomic::Ordering::SeqCst);
+            let roster = crate::pin::Roster {
+                relays: vec![listing(&pin, pin_active), listing(&other, true)],
+                directory: vec![pin.clone(), other.clone()],
+                expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
+                generation: 1,
+                directory_generation: 1,
+            };
+            Box::pin(async move { Ok(roster) })
+        });
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_probed(
+                crate::ExitPin::ExitKey(pin_keys.ed25519_pubkey),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fetch,
+                crate::supervisor::EgressProbeArm::Publish(probe_tx),
+            )
+            .await
+            .expect("the listeners bind");
+        let fallback = crate::ExitPlace {
+            country: "DE".to_owned(),
+            city: "Frankfurt".to_owned(),
+        };
+        let pinned = crate::ExitPlace {
+            country: "NL".to_owned(),
+            city: "Amsterdam".to_owned(),
+        };
+
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::OutsidePin,
+                Duration::from_secs(10)
+            )
+            .await
+        );
+        assert!(
+            reaches_exit_in_use(&handle, Some(&fallback), Duration::from_secs(5)).await,
+            "outside the pin the session leaves through the fallback"
+        );
+
+        pin_served.store(true, std::sync::atomic::Ordering::SeqCst);
+        let convict = tokio::time::timeout(Duration::from_secs(5), probe_rx.recv())
+            .await
+            .expect("the epoch armed its probe")
+            .expect("notifier");
+        convict.notify_one();
+        assert!(reaches_pin_state(&handle, crate::PinState::OnPin, Duration::from_secs(10)).await);
+        assert!(
+            reaches_exit_in_use(&handle, Some(&pinned), Duration::from_secs(5)).await,
+            "back on the pin the session leaves through it"
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_session_names_no_exit_in_use() {
+        let (pin, fetch, _refusals) = drained_pin_read_before_the_drain(Vec::new()).await;
+        let listeners = socks_only_listeners().await;
+
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(pin, crate::PinPolicy::Strict, &listeners, None, fetch)
+            .await
+            .expect("the listeners bind");
+
+        assert!(
+            reaches_pin_state(
+                &handle,
+                crate::PinState::PinnedLocationUnavailable,
+                Duration::from_secs(10)
+            )
+            .await
+        );
+        assert_eq!(handle.exit_in_use(), None);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rebuild_the_return_asks_for_closes_the_session_it_replaces() {
         // The way back to the pin ends the epoch with the host's own rebuild

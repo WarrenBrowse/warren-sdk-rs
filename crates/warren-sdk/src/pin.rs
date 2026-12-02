@@ -198,6 +198,26 @@ pub enum PinState {
     OutsidePin,
 }
 
+/// Where a live session leaves the fleet, as the signed directory places its
+/// exit: what a host shows as "connected through". Carries no key and no
+/// address, so a host may show it as is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitPlace {
+    /// ISO 3166-1 alpha-2 country code, as the directory spells it.
+    pub country: String,
+    /// City, as the directory spells it.
+    pub city: String,
+}
+
+impl ExitPlace {
+    fn of(exit: &VerifiedExit) -> Self {
+        Self {
+            country: exit.country.clone(),
+            city: exit.city.clone(),
+        }
+    }
+}
+
 /// What a pick asks of the signed exit list about an exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Need {
@@ -310,6 +330,10 @@ pub(crate) struct PinnedConnector {
     unix_now: fn() -> u64,
     /// The exit the last pick returned, which the epoch now ending ran on.
     last_picked: std::sync::Mutex<Option<[u8; 16]>>,
+    /// Where that exit is: what a session up on it leaves through.
+    last_place: std::sync::Mutex<Option<ExitPlace>>,
+    /// Where the live session leaves through, `None` with no session.
+    exit_tx: tokio::sync::watch::Sender<Option<ExitPlace>>,
     /// Whether that exit is within the pin: what a session up on it is.
     last_on_pin: AtomicBool,
     /// Exits whose dial failed or whose session was convicted, with when:
@@ -387,6 +411,8 @@ impl PinnedConnector {
             picks_tx: tokio::sync::watch::channel(0).0,
             unix_now: now_unix_secs,
             last_picked: std::sync::Mutex::new(None),
+            last_place: std::sync::Mutex::new(None),
+            exit_tx: tokio::sync::watch::channel(None).0,
             last_on_pin: AtomicBool::new(true),
             failed: std::sync::Mutex::new(Vec::new()),
             asked_read_at: std::sync::Mutex::new(None),
@@ -520,6 +546,12 @@ impl PinnedConnector {
 
     /// A session on the exit the last pick returned is up.
     pub(crate) fn session_up(&self) {
+        let place = lock(&self.last_place).clone();
+        self.exit_tx.send_if_modified(|current| {
+            let changed = *current != place;
+            *current = place;
+            changed
+        });
         self.set_state(if self.last_on_pin.load(Ordering::SeqCst) {
             PinState::OnPin
         } else {
@@ -530,6 +562,8 @@ impl PinnedConnector {
     /// The session is gone. A state that says why there is none (set by a
     /// pick) is kept; one that says a session is up is not true any more.
     pub(crate) fn session_down(&self) {
+        self.exit_tx
+            .send_if_modified(|current| current.take().is_some());
         self.state_tx.send_if_modified(|current| {
             let down = match *current {
                 PinState::OnPin => PinState::Connecting,
@@ -545,6 +579,11 @@ impl PinnedConnector {
     /// Where the datapath stands, for the host.
     pub(crate) fn watch_state(&self) -> tokio::sync::watch::Receiver<PinState> {
         self.state_tx.subscribe()
+    }
+
+    /// Where the live session leaves through, for the host.
+    pub(crate) fn watch_exit(&self) -> tokio::sync::watch::Receiver<Option<ExitPlace>> {
+        self.exit_tx.subscribe()
     }
 
     /// A drain advisory or a drain refusal: re-read the list before the next
@@ -714,6 +753,7 @@ impl PinnedConnector {
                 inner.waiting = false;
                 self.set_state(PinState::Connecting);
                 *lock(&self.last_picked) = Some(on_pin.exit_id);
+                *lock(&self.last_place) = Some(ExitPlace::of(&on_pin));
                 self.last_on_pin.store(true, Ordering::SeqCst);
                 self.picked();
                 return on_pin;
@@ -731,6 +771,7 @@ impl PinnedConnector {
                 }
                 inner.waiting = false;
                 *lock(&self.last_picked) = Some(elsewhere.exit_id);
+                *lock(&self.last_place) = Some(ExitPlace::of(&elsewhere));
                 self.last_on_pin.store(false, Ordering::SeqCst);
                 self.picked();
                 return elsewhere;

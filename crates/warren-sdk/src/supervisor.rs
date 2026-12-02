@@ -95,6 +95,9 @@ pub struct SupervisedProxyHandle {
     /// the signed exit list may exit anywhere: `OnPin` while a session is up,
     /// `Connecting` otherwise.
     pub(crate) pin_state_rx: tokio::sync::watch::Receiver<crate::PinState>,
+    /// Where a pinned datapath's live session leaves through; `None` with no
+    /// session, and always for a datapath that is not pinned.
+    pub(crate) exit_rx: tokio::sync::watch::Receiver<Option<crate::ExitPlace>>,
     /// Asks a preferring pinned datapath back onto its pin; aborted with it.
     pub(crate) pin_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) task: tokio::task::JoinHandle<()>,
@@ -115,6 +118,23 @@ impl SupervisedProxyHandle {
     #[must_use]
     pub fn watch_pin_state(&self) -> tokio::sync::watch::Receiver<crate::PinState> {
         self.pin_state_rx.clone()
+    }
+
+    /// Where a pinned datapath's live session leaves the fleet (see
+    /// [`WarrenClient::start_proxy_supervised_pinned`](crate::WarrenClient::start_proxy_supervised_pinned)):
+    /// the pinned exit while [`crate::PinState::OnPin`], the fallback while
+    /// [`crate::PinState::OutsidePin`], `None` with no session. Always `None`
+    /// for a datapath that is not pinned, whose caller chose its exit.
+    #[must_use]
+    pub fn exit_in_use(&self) -> Option<crate::ExitPlace> {
+        self.exit_rx.borrow().clone()
+    }
+
+    /// Watches [`Self::exit_in_use`], for a host that shows where traffic
+    /// leaves.
+    #[must_use]
+    pub fn watch_exit_in_use(&self) -> tokio::sync::watch::Receiver<Option<crate::ExitPlace>> {
+        self.exit_rx.clone()
     }
 
     /// The stable SOCKS5 listener address the app points at across reconnects.
