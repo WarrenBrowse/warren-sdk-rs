@@ -105,8 +105,7 @@ impl Engine {
             alloc.internal_ip,
         );
         let stable = render_add_mapping(&args.0, proto, args.1, args.2, dnat_port, self.public_ip);
-        let inbound =
-            render_add_inbound_mapping(&args.0, proto, args.1, args.2, dnat_port, self.public_ip);
+        let inbound = render_add_inbound_mapping(&args.0, proto, args.1, args.2, dnat_port);
         let scripts = self.recorder.0.lock().unwrap()[before..].join("\n");
         let decided = if scripts.contains(&stable) {
             Some(true)
