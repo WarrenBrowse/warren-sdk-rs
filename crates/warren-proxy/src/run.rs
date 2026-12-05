@@ -54,7 +54,7 @@ pub async fn run(config: Config) -> anyhow::Result<i32> {
         warren_headless::candidate_circuits(&client, &config.exit_filters, config.circuit, LOG)
             .await?;
     LOG.info(&format!(
-        "{} candidate exit(s), circuit {:?}",
+        "{} candidate circuit(s), circuit {:?}",
         candidates.len(),
         config.circuit
     ));

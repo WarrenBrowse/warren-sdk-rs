@@ -79,7 +79,7 @@ Shared with the other headless daemons:
 |---|---|---|
 | `WARREN_MNEMONIC` / `WARREN_MNEMONIC_FILE` | required by `run` | the account recovery phrase; the file variant wins and is what containers should use. The subcommands that only write files need no account |
 | `WARREN_EXITS` | all exits | priority list of `cc` or `cc/city` (e.g. `de, se/stockholm`); failover tries them in order |
-| `WARREN_CIRCUIT` | `single` | `single` (direct to exit) or `multi` (entry relay then exit) |
+| `WARREN_CIRCUIT` | `single` | `single` (direct to exit) or `multi` (entry relay then exit, never a direct dial: each exit is offered through up to two entry relays of another country, picked in the whole fleet whatever `WARREN_EXITS` selects, and an exit no relay may front is left out) |
 | `WARREN_DNS_SERVER` | `10.66.0.1` | the resolver written into client configurations. Any other value also keeps `dns_disabled` exits in the rotation; `off` writes no `DNS` line |
 | `WARREN_CONNECT_TIMEOUT` | `90` | seconds allowed for the first `Connected`, and the budget the first egress proof is retried within |
 | `WARREN_HEALTH_LISTEN` | `127.0.0.1:9998` | liveness endpoint (the proxy's own default is 9999, so both run on one host); `off`, `none` or empty disables it, and `warren-bolthole healthcheck` then exits 0, which reports the container healthy for as long as it exists |
