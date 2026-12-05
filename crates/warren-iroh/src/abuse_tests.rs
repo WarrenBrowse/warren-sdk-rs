@@ -716,3 +716,65 @@ async fn a_stranger_churning_connections_wakes_no_regain_waiter() {
         "no wake for entries never let go"
     );
 }
+
+/// A peer we only accepted chooses where our call-ins go only on its own
+/// exit: an address it announces on another IP is never called in to, and
+/// announcing its own address over and over cannot make us call in faster
+/// than the call-in budget (a burst of 4, then one every 4 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_cannot_aim_our_call_ins_off_its_exit_nor_hurry_them() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let c = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    a.ep.endpoint().online().await;
+    let conn = c.ep.connect(a.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+    let own = c.ep.warren_addr().expect("c has an address");
+    let control = control_over_relay(&c, &a).await;
+    let elsewhere = SocketAddrV4::new(EXIT_3, own.port());
+
+    assert!(
+        wait_until(Duration::from_secs(10), || a
+            .ep
+            .proven_of(c.ep.id())
+            .is_some())
+        .await,
+        "a proves the address c's traffic comes from"
+    );
+    // c's tunnel goes, so a's side of the connection loses its Warren path,
+    // and c names an address on another exit, again and again (its keeper
+    // may still announce its own address in between).
+    c.handle.down();
+    let down = std::time::Instant::now();
+    while down.elapsed() < Duration::from_secs(15) {
+        send(&control, &Message::Announce(Some(elsewhere))).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        a.ep.call_ins_started()
+            .iter()
+            .all(|(_, target)| *target.ip() != EXIT_3),
+        "no call-in to an address off the peer's exit"
+    );
+
+    // Its own address, announced again and again: call-ins go there, at the
+    // budget's pace.
+    while down.elapsed() < Duration::from_secs(35) {
+        send(&control, &Message::Announce(Some(own))).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let call_ins = a.ep.call_ins_started();
+    assert!(!call_ins.is_empty(), "a calls in to the peer's own address");
+    assert!(
+        call_ins.iter().all(|(_, target)| *target == own),
+        "only there"
+    );
+    assert!(
+        call_ins.len() <= 4 + 35 / 4 + 1,
+        "{} call-ins in 35 s",
+        call_ins.len()
+    );
+}

@@ -96,7 +96,9 @@
 //! tables, control connections drop QUIC datagrams, the endpoint refuses
 //! QUIC datagrams unless the application asks for them
 //! ([`WarrenEndpointBuilder::datagram_receive_buffer`]), and a peer let go
-//! onto the relay stays let go until an address proves it again.
+//! onto the relay stays let go until an address proves it again (a Warren
+//! path iroh validated with the peer's keys counts). The call-in (see the
+//! keeper) came after the sixth audit and has not been audited.
 //!
 //! Every abuse and failover test runs in process, over simulated exits and an
 //! in-process relay; none has run against real exits.
@@ -135,13 +137,20 @@
 //! - the end of a tunnel gap is announced to every connected peer, which
 //!   tells each of them when this endpoint's tunnel recovered, to within one
 //!   500 ms tick;
-//! - without the application's cooperation, a peer let go onto the relay
-//!   (its Warren path lost past the lost limit, or our own tunnel unable to
-//!   carry QUIC past the own-gap limit) stays on the relay for the life of
-//!   its connections: iroh 1.5 does not reselect a direct path on a live
-//!   connection. [`WarrenEndpoint::warren_regainable`] says when the path is
-//!   obtainable again, and [`WarrenEndpoint::restart_peer`], once the
-//!   application closed its connections, lets the next one start on Warren.
+//! - a peer let go onto the relay (its Warren path lost past the lost limit,
+//!   or our own tunnel unable to carry QUIC past the own-gap limit) comes
+//!   back on Warren on the live connection only when it calls in, once both
+//!   tunnels carry QUIC: iroh 1.5 does not reselect a direct path on a live
+//!   connection by itself. A peer of an earlier version, which never calls
+//!   in, stays on the relay for the life of its connections:
+//!   [`WarrenEndpoint::warren_regainable`] says when the path is obtainable
+//!   again, and [`WarrenEndpoint::restart_peer`], once the application closed
+//!   its connections, lets the next one start on Warren;
+//! - a connection outlives a tunnel gap of up to five minutes during which
+//!   nothing reaches it on any path ([`CONNECTION_IDLE_TIMEOUT`]; the relay
+//!   rides the same tunnel, so a gap of the tunnel silences both paths), so a
+//!   peer that vanished without closing its connection is reported lost
+//!   after up to five minutes.
 
 mod addr;
 mod bucket;
@@ -162,6 +171,8 @@ mod abuse_tests;
 mod attack_tests;
 #[cfg(test)]
 mod exits;
+#[cfg(test)]
+mod gap_tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod leak_tests;
 #[cfg(test)]
@@ -178,8 +189,9 @@ pub use addr::{
     warren_addrs, warren_transport_addr,
 };
 pub use config::{
-    MAX_DATAGRAM_CEILING, MTU_PROBE_INTERVAL, PATH_IDLE_TIMEOUT, PATH_KEEP_ALIVE,
-    QUIC_MIN_DATAGRAM, RECEIVE_WINDOW, SEND_WINDOW, STREAM_RECEIVE_WINDOW, quic_transport_config,
+    CONNECTION_IDLE_TIMEOUT, MAX_DATAGRAM_CEILING, MTU_PROBE_INTERVAL, PATH_IDLE_TIMEOUT,
+    PATH_KEEP_ALIVE, QUIC_MIN_DATAGRAM, RECEIVE_WINDOW, SEND_WINDOW, STREAM_RECEIVE_WINDOW,
+    quic_transport_config,
 };
 pub use endpoint::{
     PeerRestart, WarrenEndpoint, WarrenEndpointBuilder, WarrenIrohError, WarrenPathStatus,

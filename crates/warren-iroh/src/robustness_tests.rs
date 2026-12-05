@@ -9,8 +9,8 @@ use iroh::{EndpointAddr, TransportAddr};
 
 use crate::sim::{FULL_BUDGET, SimNet};
 use crate::tests::{
-    ECHO, EXIT_1, EXIT_2, EXIT_3, echo_once, keep_talking, peer, relay, selected, settled,
-    wait_until,
+    ECHO, EXIT_1, EXIT_2, EXIT_3, echo_once, keep_talking, peer, peer_with, relay, selected,
+    settled, wait_until,
 };
 use crate::{PATH_ALPN, PeerRestart, WarrenRegain, is_warren_direct, warren_transport_addr};
 
@@ -298,6 +298,16 @@ async fn a_long_gap_in_the_dialers_own_tunnel_does_not_let_the_peer_go() {
     assert!(!talker.is_finished(), "the stream never broke");
 }
 
+/// A peer of an earlier version of this crate, which never calls in: a
+/// connection let go onto the relay comes back on Warren only through the
+/// application's cycle.
+async fn earlier_version_peer(net: &SimNet, map: &iroh::RelayMap) -> crate::tests::Peer {
+    peer_with(net, EXIT_2, FULL_BUDGET, Some(map), |b| {
+        b.test_without_call_in()
+    })
+    .await
+}
+
 /// Whether a restart left the next connection to start fresh: the restart
 /// removed the entry, or the keeper already forgot the peer with its last
 /// connection. The keeper's forget races the application's call after the
@@ -317,7 +327,7 @@ async fn a_peer_let_go_over_its_own_gap_is_regained_by_the_applications_restart(
     let (map, _relay) = relay().await;
     let net = SimNet::new();
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
-    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    let b = earlier_version_peer(&net, &map).await;
     b.ep.endpoint().online().await;
     let bid = b.ep.id();
     let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
@@ -361,6 +371,59 @@ async fn a_peer_let_go_over_its_own_gap_is_regained_by_the_applications_restart(
     );
     assert_eq!(echo_once(&fresh, b"y").await, b"y");
 }
+
+/// The same gap on the listener's tunnel, past the lost limit, against a
+/// listener that calls in: once its tunnel carries QUIC again it dials the
+/// dialer over Warren under its own identity, the dialer's iroh selects the
+/// Warren path again and opens it on the live connection. No restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_let_go_over_its_own_gap_comes_back_on_warren_by_its_call_in() {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    b.ep.endpoint().online().await;
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    b.handle.set_budget(1048);
+    assert!(wait_until(Duration::from_secs(15), || !is_warren_direct(&conn)).await);
+    tokio::time::sleep(LONG_GAP).await;
+    assert!(
+        conn.paths().iter().any(|p| p.is_selected() && p.is_relay()),
+        "let go onto the relay: {:?}",
+        selected(&conn)
+    );
+    b.handle.set_budget(FULL_BUDGET);
+
+    let back = wait_until(CALL_IN_BOUND, || is_warren_direct(&conn)).await;
+    assert!(back, "selected path stayed {:?}", selected(&conn));
+    let call_ins = b.ep.call_ins_started();
+    assert!(
+        !call_ins.is_empty()
+            && call_ins
+                .iter()
+                .all(|(id, target)| *id == a.ep.id() && *target.ip() == EXIT_1),
+        "the listener called in, to the dialer's own address only: {} call-ins",
+        call_ins.len()
+    );
+    let before = echoed.load(Ordering::Relaxed);
+    assert!(
+        wait_until(Duration::from_secs(5), || echoed.load(Ordering::Relaxed)
+            > before)
+        .await,
+        "and the live connection carries the stream on it"
+    );
+    assert!(!talker.is_finished(), "the stream never broke");
+}
+
+/// How soon a connection we only accepted is back on Warren once both
+/// tunnels carry QUIC: the call-in worst case and one second for iroh's path
+/// validation on the simulated network.
+const CALL_IN_BOUND: Duration =
+    crate::keeper::CALL_IN_WORST_CASE.saturating_add(Duration::from_secs(1));
 
 /// Our own tunnel stays unable to carry QUIC past the own-gap limit: the peer
 /// is let go onto the relay, so a new connection to it opens during the gap
@@ -500,7 +563,7 @@ async fn a_released_peer_back_on_a_new_address_stays_regainable_after_its_proof(
     let (map, _relay) = relay().await;
     let net = SimNet::new();
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
-    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    let b = earlier_version_peer(&net, &map).await;
     b.ep.endpoint().online().await;
     let bid = b.ep.id();
     let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
@@ -550,7 +613,7 @@ async fn a_regain_is_reported_only_once_our_own_tunnel_carries_quic() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
-    let b = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    let b = earlier_version_peer(&net, &map).await;
     b.ep.endpoint().online().await;
     let bid = b.ep.id();
     let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");

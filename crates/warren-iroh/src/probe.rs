@@ -11,6 +11,11 @@
 //! queue, and while it runs the transport hands it the datagrams from the
 //! probed address instead of iroh. Its own identity is fresh and discarded, so
 //! the peer learns nothing it did not already know.
+//!
+//! A call-in ([`call_in`]) is the same handshake under this endpoint's own
+//! identity: to the peer it is a new connection from us over Warren, which
+//! makes the peer's iroh select the Warren path again and open it on the
+//! connections it dialed to us (see [`crate::keeper`]).
 
 use std::net::SocketAddrV4;
 use std::sync::Arc;
@@ -20,7 +25,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{PortmapperConfig, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use tokio::sync::{mpsc, watch};
 
 use crate::addr::warren_transport_addr;
@@ -31,7 +36,12 @@ use crate::resolver::RefusingResolver;
 use crate::transport::{Probes, WarrenTransport};
 
 /// How long a probe handshake may take.
-const PROBE_BUDGET: Duration = Duration::from_secs(4);
+pub(crate) const PROBE_BUDGET: Duration = Duration::from_secs(4);
+/// How long a call-in holds its connection once the handshake completed: the
+/// peer completes its side half a round trip later and only then takes the
+/// connection in. Datagrams from the peer's address reach the call-in, not
+/// iroh, for that long.
+const CALL_IN_HOLD: Duration = Duration::from_millis(300);
 /// Datagrams from the probed address queued for the probe.
 const PROBE_QUEUE: usize = 64;
 
@@ -122,6 +132,29 @@ impl Verdict {
 /// verdict comes with the handshake: the endpoint that ran it is closed
 /// apart, so that the drain does not hold the peer's probe slot.
 pub(crate) async fn reaches(kit: &ProbeKit, peer: EndpointId, addr: SocketAddrV4) -> Verdict {
+    handshake(kit, None, peer, addr).await
+}
+
+/// A call-in: the handshake of [`reaches`] under this endpoint's identity,
+/// held a moment so the peer takes the connection in. Our identity is shown
+/// to a host only once it proved it holds `peer`'s key (the client
+/// authenticates after the server); a host that does not sees what a probe
+/// shows it.
+pub(crate) async fn call_in(
+    kit: &ProbeKit,
+    identity: SecretKey,
+    peer: EndpointId,
+    addr: SocketAddrV4,
+) -> Verdict {
+    handshake(kit, Some(identity), peer, addr).await
+}
+
+async fn handshake(
+    kit: &ProbeKit,
+    identity: Option<SecretKey>,
+    peer: EndpointId,
+    addr: SocketAddrV4,
+) -> Verdict {
     let (tx, inbound) = mpsc::channel(PROBE_QUEUE);
     {
         let mut probes = kit
@@ -141,23 +174,30 @@ pub(crate) async fn reaches(kit: &ProbeKit, peer: EndpointId, addr: SocketAddrV4
         public: kit.public.clone(),
         budget: kit.budget.clone(),
     };
-    let Ok(endpoint) = Endpoint::builder(presets::Minimal)
+    let hold = identity.is_some();
+    let mut builder = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .clear_address_lookup()
         .portmapper_config(PortmapperConfig::Disabled)
         .dns_resolver(DnsResolver::custom(RefusingResolver::default()))
         .relay_mode(RelayMode::Disabled)
-        .add_custom_transport(WarrenTransport::with_ingress(plane, IngressPolicy::Open))
-        .bind()
-        .await
-    else {
+        .add_custom_transport(WarrenTransport::with_ingress(plane, IngressPolicy::Open));
+    if let Some(identity) = identity {
+        builder = builder.secret_key(identity);
+    }
+    let Ok(endpoint) = builder.bind().await else {
         return Verdict::UNREACHED;
     };
     let target = EndpointAddr::from_parts(peer, [warren_transport_addr(addr)]);
-    let reached = matches!(
-        tokio::time::timeout(PROBE_BUDGET, endpoint.connect(target, PATH_ALPN)).await,
-        Ok(Ok(conn)) if conn.remote_id() == peer
-    );
+    let conn = match tokio::time::timeout(PROBE_BUDGET, endpoint.connect(target, PATH_ALPN)).await {
+        Ok(Ok(conn)) if conn.remote_id() == peer => Some(conn),
+        _ => None,
+    };
+    if hold && conn.is_some() {
+        tokio::time::sleep(CALL_IN_HOLD).await;
+    }
+    let reached = conn.is_some();
+    drop(conn);
     // The probed address's datagrams go back to iroh at once, which a
     // proven route needs.
     drop(registration);

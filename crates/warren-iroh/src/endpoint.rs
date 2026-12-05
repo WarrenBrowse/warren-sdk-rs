@@ -90,6 +90,9 @@ pub struct WarrenEndpointBuilder {
     /// Holds the tests' relay leg while a first connection is set up.
     #[cfg(test)]
     relay_hold: Option<watch::Sender<bool>>,
+    /// Off for the tests that play a peer of an earlier version.
+    #[cfg(test)]
+    calls_in: bool,
 }
 
 impl std::fmt::Debug for WarrenEndpointBuilder {
@@ -125,7 +128,16 @@ impl WarrenEndpointBuilder {
             controller: None,
             #[cfg(test)]
             relay_hold: None,
+            #[cfg(test)]
+            calls_in: true,
         }
+    }
+
+    /// An endpoint that never calls in, as one of an earlier version.
+    #[cfg(test)]
+    pub(crate) fn test_without_call_in(mut self) -> Self {
+        self.calls_in = false;
+        self
     }
 
     /// Another congestion controller, for the queue bench.
@@ -358,6 +370,10 @@ impl WarrenEndpointBuilder {
             kit: ProbeKit::of(&transport),
             own: warren_rx.clone(),
             can_dial: can_dial_rx,
+            #[cfg(test)]
+            calls_in: self.calls_in,
+            #[cfg(not(test))]
+            calls_in: true,
         };
         let keeper_task = tokio::spawn(task.run());
         Ok(WarrenEndpoint {
@@ -625,11 +641,15 @@ impl WarrenEndpoint {
     /// through it. Cancel-safe: it holds only a watch receiver, and the state
     /// it reads is set before the watch moves.
     ///
-    /// iroh 1.5 does not move a live connection back onto a path it gave up,
-    /// so such a peer stays on the relay for the life of its connections. An
-    /// application that wants the direct path back closes every connection it
-    /// holds with the peer, calls [`Self::restart_peer`], and connects again:
-    /// the new connection warms up on Warren alone.
+    /// iroh 1.5 does not move a live connection back onto a path it gave up
+    /// by itself. A peer of this version brings it back once both tunnels
+    /// carry QUIC: it calls in, a new connection from it over Warren that
+    /// makes iroh select the path again, and the connection is then direct,
+    /// so this resolves only if the peer has not called in yet. A peer of an
+    /// earlier version stays on the relay for the life of its connections:
+    /// an application that wants the direct path back closes every
+    /// connection it holds with the peer, calls [`Self::restart_peer`], and
+    /// connects again; the new connection warms up on Warren alone.
     pub async fn warren_regainable(&self, id: EndpointId) -> WarrenRegain {
         let mut rejoin = self.keeper.watch_rejoin();
         loop {
@@ -819,6 +839,12 @@ impl WarrenEndpoint {
         self.transport.tail_dropped()
     }
 
+    /// Whether the application holds a live connection with `id`.
+    #[cfg(test)]
+    pub(crate) fn has_app_with(&self, id: EndpointId) -> bool {
+        self.keeper.has_app(id)
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_peers(&self) -> usize {
         self.keeper.tracked()
@@ -879,6 +905,17 @@ impl WarrenEndpoint {
     #[cfg(test)]
     pub(crate) fn probing_settled(&self, id: EndpointId, claim: SocketAddrV4) -> bool {
         self.keeper.probing_settled(id, claim)
+    }
+
+    /// Every call-in started, with its peer and target.
+    #[cfg(test)]
+    pub(crate) fn call_ins_started(&self) -> Vec<(EndpointId, SocketAddrV4)> {
+        self.keeper
+            .started
+            .call_ins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[cfg(test)]

@@ -104,6 +104,63 @@ pub(crate) async fn with_held_test_relay(
         .test_hold_relay_while_connecting(hold)
 }
 
+/// A peer whose relay leg the returned controls stall (see [`RelayLeg`]).
+/// The relay connection rides the tunnel, so a gap that takes the Warren path
+/// takes the relay leg with it.
+pub(crate) async fn peer_with_stalling_relay(
+    net: &SimNet,
+    exit: Ipv4Addr,
+    map: &RelayMap,
+) -> (Peer, RelayLeg) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let leg = RELAY_LEG_DELAY;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let leg = Duration::ZERO;
+    let (stall, stalled) = tokio::sync::watch::channel(Stall::default());
+    let opened = Arc::new(AtomicU64::new(0));
+    let (socket, handle) = net.socket(exit, true, FULL_BUDGET);
+    let ep = WarrenEndpoint::builder(socket)
+        .alpns(vec![ECHO.to_vec()])
+        .test_relay_through_proxy(
+            map.clone(),
+            stalling_proxy(leg, stalled, Arc::clone(&opened)).await,
+        )
+        .bind()
+        .await
+        .expect("bind");
+    (serve(ep, handle), RelayLeg { stall, opened })
+}
+
+/// What a relay leg forwards: nothing while `all` is raised, and nothing
+/// ever again on a connection opened before the `below`-th one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Stall {
+    all: bool,
+    below: u64,
+}
+
+/// The controls of a peer's relay leg.
+pub(crate) struct RelayLeg {
+    stall: tokio::sync::watch::Sender<Stall>,
+    opened: Arc<AtomicU64>,
+}
+
+impl RelayLeg {
+    /// Nothing goes through either way, on any connection; what is sent
+    /// meanwhile waits, nothing is dropped.
+    pub(crate) fn stall(&self) {
+        self.stall.send_modify(|s| s.all = true);
+    }
+
+    /// New connections go through, the ones the stall caught stay stuck
+    /// for good: a TCP connection that backed off through a gap of its
+    /// tunnel, while a fresh one works at once.
+    pub(crate) fn wedge(&self) {
+        let below = self.opened.load(Ordering::Relaxed);
+        self.stall.send_replace(Stall { all: false, below });
+    }
+}
+
 fn serve(ep: WarrenEndpoint, handle: SimHandle) -> Peer {
     let router = Router::builder(ep.endpoint().clone())
         .accept(ECHO, Echo)
@@ -755,12 +812,34 @@ async fn delaying_proxy(delay: Duration) -> url::Url {
 /// and forwards nothing either way while `held` is raised (what it reads
 /// meanwhile waits, nothing is dropped).
 async fn relay_proxy(delay: Duration, held: tokio::sync::watch::Receiver<bool>) -> url::Url {
+    let (stall, stalled) = tokio::sync::watch::channel(Stall::default());
+    tokio::spawn(async move {
+        let mut held = held;
+        loop {
+            let all = *held.borrow_and_update();
+            stall.send_replace(Stall { all, below: 0 });
+            if held.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    stalling_proxy(delay, stalled, Arc::new(AtomicU64::new(0))).await
+}
+
+/// [`relay_proxy`] under a [`Stall`]: `opened` numbers the connections it
+/// accepts, in order.
+async fn stalling_proxy(
+    delay: Duration,
+    stall: tokio::sync::watch::Receiver<Stall>,
+    opened: Arc<AtomicU64>,
+) -> url::Url {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     async fn pump(
         mut from: tokio::net::tcp::OwnedReadHalf,
         mut to: tokio::net::tcp::OwnedWriteHalf,
         delay: Duration,
-        mut held: tokio::sync::watch::Receiver<bool>,
+        mut stall: tokio::sync::watch::Receiver<Stall>,
+        seq: u64,
     ) {
         let (tx, mut rx) =
             tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
@@ -774,8 +853,8 @@ async fn relay_proxy(delay: Duration, held: tokio::sync::watch::Receiver<bool>) 
         });
         let mut buf = vec![0u8; 64 * 1024];
         while let Ok(n) = from.read(&mut buf).await {
-            // A dropped hold is a lowered one: the watch keeps its last value.
-            let _ = held.wait_for(|held| !*held).await;
+            // A dropped stall is a lowered one: the watch keeps its last value.
+            let _ = stall.wait_for(|s| !s.all && seq >= s.below).await;
             if n == 0
                 || tx
                     .send((tokio::time::Instant::now() + delay, buf[..n].to_vec()))
@@ -793,7 +872,8 @@ async fn relay_proxy(delay: Duration, held: tokio::sync::watch::Receiver<bool>) 
     let addr = listener.local_addr().expect("proxy addr");
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
-            let held = held.clone();
+            let stall = stall.clone();
+            let seq = opened.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
                 let mut client = BufReader::new(client);
                 let mut request = String::new();
@@ -822,7 +902,10 @@ async fn relay_proxy(delay: Duration, held: tokio::sync::watch::Receiver<bool>) 
                 }
                 let (cr, cw) = client.into_split();
                 let (ur, uw) = upstream.into_split();
-                tokio::join!(pump(cr, uw, delay, held.clone()), pump(ur, cw, delay, held));
+                tokio::join!(
+                    pump(cr, uw, delay, stall.clone(), seq),
+                    pump(ur, cw, delay, stall, seq)
+                );
             });
         }
     });

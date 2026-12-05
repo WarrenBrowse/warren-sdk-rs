@@ -47,7 +47,24 @@
 //! - **Release.** If the peer announces it has no Warren address, or stays
 //!   unreachable over Warren past a limit, its name is withdrawn and the peer
 //!   is asked to dial back (at most one dial-back in flight per peer, and a
-//!   minimum interval between two), which makes iroh select the relay.
+//!   minimum interval between two), which makes iroh select the relay. The
+//!   live connection comes back on Warren when the peer calls in (below); a
+//!   connection the peer is found direct on again ends the release, unless
+//!   the peer's latest announcement says it has no Warren address.
+//! - **Call in.** Only the side that dialed a connection opens paths on it,
+//!   so a connection the peer dialed comes back on Warren only when the
+//!   peer's iroh selects Warren again, and nothing this side holds or selects
+//!   does that. While such a connection is off Warren and our tunnel carries
+//!   QUIC, this side dials the peer over Warren alone, from a throwaway
+//!   endpoint under its own identity ([`crate::probe::call_in`]): to the peer
+//!   it is a new connection from us over Warren, its iroh selects that path
+//!   and opens it on the connections it dialed. The target is the address a
+//!   handshake proved for a peer we dialed, else the forwarded address the
+//!   peer announced, only on the IP its own traffic was proven on. A burst of
+//!   4 then one every 4 s per peer, 16 then one a second across peers; the
+//!   backoff (1 to 4 s, 30 s once 40 call-ins in a row found no way back)
+//!   restarts at each announcement of the peer and at the end of our own
+//!   gap.
 //! - **Introduce.** Under [`crate::IngressPolicy::KnownPeers`] a peer drops
 //!   Warren datagrams from an IP it does not know. A first contact sends one
 //!   hello over the relay: it admits the IP it names for a while, one slot per
@@ -82,7 +99,7 @@ use tokio::time::Instant;
 use crate::addr::{is_forwarded_addr, parse_warren_addr, warren_addrs, warren_transport_addr};
 use crate::bucket::Bucket;
 use crate::ingress::Ingress;
-use crate::probe::{ProbeKit, Verdict, reaches};
+use crate::probe::{ProbeKit, Verdict, call_in, reaches};
 use crate::routes::Routes;
 use crate::selector::{PeerNames, Tier, tier_of_transport_addr};
 
@@ -164,6 +181,30 @@ const PEER_HELLOS_PER_SECOND: f64 = 0.1;
 const MAX_RETIRED_BUDGETS: usize = MAX_PEERS;
 /// Least time between two dial-backs to one peer.
 const DIAL_BACK_INTERVAL: Duration = Duration::from_secs(10);
+/// Backoff between two call-ins toward one peer: short, so that the Warren
+/// path comes back soon after the peer's tunnel does.
+const CALL_IN_FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const CALL_IN_MAX_BACKOFF: Duration = Duration::from_secs(4);
+/// Call-ins toward one peer: a burst, then one every four seconds, whatever
+/// the peer announces to restart the backoff.
+const CALL_IN_BURST: f64 = 4.0;
+const CALL_INS_PER_SECOND_PER_PEER: f64 = 0.25;
+/// Call-ins across all peers: a burst, then one a second.
+const CALL_IN_BURST_GLOBAL: f64 = 16.0;
+const CALL_INS_PER_SECOND: f64 = 1.0;
+/// Call-ins at the short backoff before the long one takes over: about as
+/// long as a connection outlives a silent gap
+/// ([`crate::CONNECTION_IDLE_TIMEOUT`]), a call-in and a backoff at a time.
+const CALL_IN_PATIENT_TRIES: u32 = 40;
+/// The longest a connection we only accepted waits off the Warren path, once
+/// both tunnels carry QUIC again, before a call-in reaches the peer: the next
+/// tick, a call-in that started just before and fails at its budget, the
+/// longest backoff, and the call-in that lands.
+#[cfg(test)]
+pub(crate) const CALL_IN_WORST_CASE: Duration = TICK
+    .saturating_add(crate::probe::PROBE_BUDGET)
+    .saturating_add(CALL_IN_MAX_BACKOFF)
+    .saturating_add(crate::probe::PROBE_BUDGET);
 /// How long a lost Warren path stays selected for a peer that does not come
 /// back (see [`crate::selector::keep_lost_warren`]), counted only while our
 /// own tunnel carries QUIC: time in an own gap pauses it. Counted in keeper
@@ -348,6 +389,8 @@ struct Retry {
     at: Option<Instant>,
     backoff: Option<Duration>,
     busy: bool,
+    /// Attempts since the last reset.
+    tries: u32,
 }
 
 impl Retry {
@@ -356,13 +399,21 @@ impl Retry {
     }
 
     fn start(&mut self, now: Instant) {
-        let backoff = self.backoff.unwrap_or(FIRST_BACKOFF);
+        self.start_within(now, FIRST_BACKOFF, MAX_BACKOFF);
+    }
+
+    /// Starts an attempt whose backoff runs from `first` and doubles up to
+    /// `max`.
+    fn start_within(&mut self, now: Instant, first: Duration, max: Duration) {
+        let backoff = self.backoff.unwrap_or(first);
         self.at = Some(now + backoff);
-        self.backoff = Some((backoff * 2).min(MAX_BACKOFF));
+        self.backoff = Some((backoff * 2).min(max));
         self.busy = true;
+        self.tries = self.tries.saturating_add(1);
     }
 
     fn reset(&mut self) {
+        self.tries = 0;
         self.at = None;
         self.backoff = None;
     }
@@ -408,6 +459,8 @@ struct Peer {
     regain: Retry,
     control: Retry,
     poke: Retry,
+    /// Our call-ins toward a peer whose connections we only accepted.
+    call_in: Retry,
     /// A dial-back is in flight, and when the last one started.
     dial_back_busy: bool,
     dial_back_at: Option<Instant>,
@@ -425,6 +478,7 @@ struct Peer {
 struct Budgets {
     probes: Bucket,
     hellos: Bucket,
+    call_ins: Bucket,
 }
 
 impl Budgets {
@@ -432,12 +486,13 @@ impl Budgets {
         Self {
             probes: Bucket::new(PROBE_BURST, PROBES_PER_SECOND_PER_PEER),
             hellos: Bucket::new(PEER_HELLO_BURST, PEER_HELLOS_PER_SECOND),
+            call_ins: Bucket::new(CALL_IN_BURST, CALL_INS_PER_SECOND_PER_PEER),
         }
     }
 
     /// Whether nothing is spent: forgetting it loses nothing.
     fn refilled(&self, now: std::time::Instant) -> bool {
-        self.probes.full(now) && self.hellos.full(now)
+        self.probes.full(now) && self.hellos.full(now) && self.call_ins.full(now)
     }
 }
 
@@ -462,6 +517,7 @@ impl Peer {
             regain: Retry::default(),
             control: Retry::default(),
             poke: Retry::default(),
+            call_in: Retry::default(),
             dial_back_busy: false,
             dial_back_at: None,
             announce_pending: true,
@@ -480,6 +536,22 @@ impl Peer {
             .filter(|c| c.side().is_client())
             .collect();
         !clients.is_empty() && clients.iter().all(is_warren_direct)
+    }
+
+    /// Where a call-in toward this peer goes: the address a handshake proved
+    /// for a peer we dialed, whose name routes there; for a peer we only
+    /// accepted, the forwarded address it announced, and only on the IP its
+    /// own traffic was proven on, so that a peer can aim our call-ins at
+    /// nothing but its own exit.
+    fn call_in_target(&self) -> Option<SocketAddrV4> {
+        let target = if self.name.is_some() {
+            self.proven?
+        } else {
+            let announced = self.announced?;
+            let seen_on = self.proven.map(|p| *p.ip());
+            (seen_on == Some(*announced.ip())).then_some(announced)?
+        };
+        is_forwarded_addr(target).then_some(target)
     }
 
     fn live_app(&mut self) -> Vec<Connection> {
@@ -529,6 +601,7 @@ struct State {
     /// an address bound to one endpoint id is never taken by another.
     claims: HashMap<SocketAddrV4, EndpointId>,
     probes: Bucket,
+    call_ins: Bucket,
     /// The budgets of endpoint ids whose entry went, with when each was
     /// retired.
     retired: HashMap<EndpointId, (Budgets, Instant)>,
@@ -542,6 +615,7 @@ impl Default for State {
             peers: HashMap::new(),
             claims: HashMap::new(),
             probes: Bucket::new(PROBE_BURST_GLOBAL, PROBES_PER_SECOND),
+            call_ins: Bucket::new(CALL_IN_BURST_GLOBAL, CALL_INS_PER_SECOND),
             retired: HashMap::new(),
             connecting: HashMap::new(),
         }
@@ -701,6 +775,8 @@ pub(crate) struct Started {
     /// Probe endpoints still closing after their verdict.
     pub(crate) probes_closing: std::sync::atomic::AtomicUsize,
     pub(crate) dial_backs: std::sync::atomic::AtomicUsize,
+    /// Every call-in, with its peer and target.
+    pub(crate) call_ins: Mutex<Vec<(EndpointId, SocketAddrV4)>>,
     pub(crate) datagrams_dropped: std::sync::atomic::AtomicUsize,
 }
 
@@ -906,6 +982,7 @@ impl Keeper {
                 .push((from, addr));
             peer.probe.reset();
             peer.regain.reset();
+            peer.call_in.reset();
             // A peer we let go names a Warren address again: a direct path is
             // obtainable, but iroh 1.5 does not reselect it on a live
             // connection. The application learns it and may restart the peer.
@@ -1261,6 +1338,9 @@ pub(crate) struct KeeperTask {
     pub(crate) kit: ProbeKit,
     pub(crate) own: watch::Receiver<Option<SocketAddrV4>>,
     pub(crate) can_dial: watch::Receiver<bool>,
+    /// Whether this endpoint calls in (off only for the tests that play a
+    /// peer of an earlier version).
+    pub(crate) calls_in: bool,
 }
 
 /// Counts a probe endpoint as closing until dropped.
@@ -1294,6 +1374,7 @@ pub(crate) enum Done {
     Announce(EndpointId, Option<SocketAddrV4>, bool),
     Poke(EndpointId, bool),
     DialBack(EndpointId),
+    CallIn(EndpointId, Verdict),
 }
 
 /// A control connection the keeper holds, and the task reading it.
@@ -1436,6 +1517,7 @@ impl KeeperTask {
                         for peer in state.peers.values_mut() {
                             peer.announce_pending = true;
                             peer.regain.reset();
+                            peer.call_in.reset();
                         }
                     }
                     self.keeper.ingress.prune();
@@ -1544,6 +1626,12 @@ impl KeeperTask {
                 }
             }
             Done::DialBack(id) => self.keeper.dial_back_done(id),
+            Done::CallIn(id, verdict) => {
+                if let Some(p) = self.keeper.state().peers.get_mut(&id) {
+                    p.call_in.busy = false;
+                }
+                closing.spawn(verdict.close());
+            }
         }
     }
 
@@ -1640,6 +1728,13 @@ impl KeeperTask {
                     peer.regain.reset();
                     peer.rejoinable = false;
                     peer.released_own_gap = false;
+                    // Back on a Warren path that iroh validated with the
+                    // peer's keys (its call-in brought it back): the release
+                    // is over, unless the peer's latest word is that it has
+                    // no Warren address.
+                    if we_dialed && peer.announced.is_some() {
+                        peer.release = false;
+                    }
                 } else if we_dialed && peer.name.is_some() {
                     // Time lost while our tunnel carries QUIC counts against
                     // the peer; time in our own gap counts against the
@@ -1660,6 +1755,39 @@ impl KeeperTask {
                     }
                 } else {
                     peer.loss.idle(now);
+                }
+                // A connection the peer dialed comes back on Warren only when
+                // the peer's iroh selects Warren again, which takes a new
+                // connection from us over Warren: a call-in. Only the side
+                // that dialed opens paths, so nothing we hold or select can
+                // bring it back.
+                let serving: Vec<&Connection> =
+                    app.iter().filter(|c| c.side().is_server()).collect();
+                if !serving.is_empty() {
+                    let clock = now.into_std();
+                    if serving.iter().any(|c| is_warren_direct(c)) {
+                        peer.call_in.reset();
+                    } else if self.calls_in
+                        && can_dial
+                        && peer.call_in.due(now)
+                        && let Some(target) = peer.call_in_target()
+                        && state.claims.get(&target).is_none_or(|owner| owner == id)
+                        && peer.budgets.call_ins.has(clock)
+                        && state.call_ins.take(clock)
+                    {
+                        peer.budgets.call_ins.take(clock);
+                        // Patient for as long as a connection outlives a
+                        // silent gap, then at the pace of every other
+                        // attempt: a peer the relay alone carries for good
+                        // costs a call-in every 30 s.
+                        let max = if peer.call_in.tries < CALL_IN_PATIENT_TRIES {
+                            CALL_IN_MAX_BACKOFF
+                        } else {
+                            MAX_BACKOFF
+                        };
+                        peer.call_in.start_within(now, CALL_IN_FIRST_BACKOFF, max);
+                        plan.push((*id, Job::CallIn(target)));
+                    }
                 }
                 // A lost Warren selection is held for a regain only for a peer
                 // that can take part in one: one that ever held a control
@@ -1793,6 +1921,20 @@ impl KeeperTask {
                     Done::Regain(id)
                 });
             }
+            Job::CallIn(addr) => {
+                #[cfg(test)]
+                self.keeper
+                    .started
+                    .call_ins
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((id, addr));
+                let kit = self.kit.clone();
+                let identity = endpoint.secret_key().clone();
+                jobs.spawn(
+                    async move { Done::CallIn(id, call_in(&kit, identity, id, addr).await) },
+                );
+            }
         }
     }
 }
@@ -1803,6 +1945,7 @@ enum Job {
     Poke(Connection),
     Probe(SocketAddrV4),
     Regain(Vec<Connection>),
+    CallIn(SocketAddrV4),
 }
 
 /// Dials a control connection to the peer by id. It goes out along the

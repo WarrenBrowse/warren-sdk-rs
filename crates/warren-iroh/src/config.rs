@@ -25,7 +25,7 @@
 
 use std::time::Duration;
 
-use iroh::endpoint::{MtuDiscoveryConfig, QuicTransportConfig, VarInt};
+use iroh::endpoint::{IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, VarInt};
 
 /// The smallest UDP payload QUIC can run on (RFC 9000 section 14): a tunnel
 /// whose datagram budget is below it cannot carry a Warren path at all. The
@@ -49,6 +49,31 @@ pub const PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 /// Per-path keep-alive, a third of [`PATH_IDLE_TIMEOUT`] so two lost probes
 /// do not kill a live path.
 pub const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
+
+/// How long a connection lives with nothing received on any of its paths:
+/// the longest tunnel gap a connection rides through.
+///
+/// The relay connection rides the same tunnel as the Warren path, so a gap
+/// of the tunnel (down, or narrower than QUIC) silences every path of a
+/// connection at once, on the side whose tunnel it is and, for want of
+/// anything to hear, on its peer. Under QUIC's default (30 s) the side that
+/// hears nothing for 30 s closes the connection and forgets its peer, while
+/// the other side, whose deadline QUIC stretches to three probe timeouts of
+/// a relay leg slowed by the gap, can keep a connection its peer no longer
+/// has: on real exits a 75 s squeeze of the dialer's tunnel ended the
+/// listener's side 72 s in, in 3 runs of 11, and the dialer held its side
+/// for minutes more with no path that could ever carry it.
+///
+/// Five minutes is the own-gap limit of the keeper: a connection outlives
+/// every gap through which the keeper holds its Warren selection. The cost
+/// is how soon a peer that vanished without closing (its host gone) is
+/// reported: up to five minutes. A peer that closes its connection, or whose
+/// endpoint still runs and answers, is reported at once.
+pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// [`CONNECTION_IDLE_TIMEOUT`] in milliseconds, as QUIC carries it.
+const CONNECTION_IDLE_TIMEOUT_MS: u32 = 300_000;
+const _: () = assert!(CONNECTION_IDLE_TIMEOUT.as_millis() == CONNECTION_IDLE_TIMEOUT_MS as u128);
 
 /// The rate one stream is sized for, in bytes per second (1 Gbit/s).
 const WINDOW_TARGET_BYTES_PER_SECOND: u32 = 125_000_000;
@@ -99,6 +124,9 @@ pub(crate) fn quic_transport_builder() -> iroh::endpoint::QuicTransportConfigBui
         .upper_bound(MAX_DATAGRAM_CEILING)
         .interval(MTU_PROBE_INTERVAL);
     QuicTransportConfig::builder()
+        .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(
+            CONNECTION_IDLE_TIMEOUT_MS,
+        ))))
         .default_path_max_idle_timeout(PATH_IDLE_TIMEOUT)
         .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
         .initial_mtu(floor)
@@ -133,6 +161,16 @@ mod tests {
         );
         assert!(rendered.contains("receive_window: 18750000"), "{rendered}");
         assert!(rendered.contains("send_window: 18750000"), "{rendered}");
+    }
+
+    #[test]
+    fn a_connection_outlives_five_minutes_of_silence() {
+        let rendered = format!("{:?}", quic_transport_config());
+
+        assert!(
+            rendered.contains("max_idle_timeout: Some(300000)"),
+            "{rendered}"
+        );
     }
 
     #[test]
