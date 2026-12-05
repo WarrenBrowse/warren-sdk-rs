@@ -65,10 +65,13 @@ the pre-release `0.0.x` line.
   that asks for another exit sets aside every circuit of that exit; with all
   of them set aside the one that has waited longest is dialed, at the
   supervisor's redial pace, so being set aside orders the candidates and
-  never delays a dial. A list of one circuit per exit keeps the order it
-  had, which the supervisor tests pin: a list of one is redialed while its
-  exit restarts, a session that ends is redialed on the exit that carried
-  it, and a list where every candidate failed keeps turning.
+  never delays a dial. A session that ends is rebuilt on the circuit that
+  carried it, whatever became of the circuits listed before it, and circuits
+  set aside at the same instant (those of an exit that drains) are dialed in
+  turn. A list of one circuit per exit keeps the order it had, which the
+  supervisor tests pin: a list of one is redialed while its exit restarts, a
+  session that ends is redialed on the exit that carried it, and a list
+  where every candidate failed keeps turning.
 
 ### Security
 

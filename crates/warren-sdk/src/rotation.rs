@@ -1,12 +1,11 @@
 //! The dial order of a failover datapath over a fixed list of candidates.
 //!
 //! The list is in priority order and several candidates may leave the network
-//! by the same exit: the same exit through two entry relays, or dialed
-//! directly then through a relay. One of them may fail for a reason of its own
-//! (a relay that does not answer this host, a system VPN that keeps its node's
-//! address for its own daemon) while another reaches the exit, so the
-//! candidates of one exit are judged one by one, and an exit that announces it
-//! is leaving takes all of them with it.
+//! by the same exit, each through another entry relay. One of them may fail
+//! for a reason of its own (a relay that does not answer this host, a system
+//! VPN that keeps its node's address for its own daemon) while another reaches
+//! the exit, so the candidates of one exit are judged one by one, and an exit
+//! that announces it is leaving takes all of them with it.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,14 +14,14 @@ use std::time::{Duration, Instant};
 /// the ones that did not answer.
 ///
 /// - A candidate that carried a session is dialed again when that session
-///   ends, so the egress stays where it is. An earlier candidate of the same
-///   exit is tried first once it is no longer set aside, which is how a
-///   session returns to the circuit the list prefers for that exit.
+///   ends, so the egress and the circuit stay where they are.
 /// - A candidate that fails to connect is set aside for the TTL, and the
 ///   first candidate of the list not set aside is dialed.
 /// - With every candidate set aside, the one that has waited longest is
-///   dialed, so the walk keeps turning over the list.
-#[derive(Debug)]
+///   dialed, so the walk keeps turning over the list. Candidates set aside at
+///   the same instant (the circuits of an exit that is left) take turns.
+///
+/// No `Debug`: the state names exits by id, which no log line carries.
 pub(crate) struct Rotation {
     /// The exit each candidate leaves the network by, in priority order.
     exits: Vec<[u8; 16]>,
@@ -58,13 +57,18 @@ impl Rotation {
         let aside = |i: usize| {
             self.set_aside[i].is_some_and(|at| now.saturating_duration_since(at) < self.ttl)
         };
+        let count = self.exits.len();
         let idx = self
             .held
-            .and_then(|held| (0..=held).find(|&i| self.exits[i] == self.exits[held] && !aside(i)))
-            .or_else(|| (0..self.exits.len()).find(|&i| !aside(i)))
+            .or_else(|| (0..count).find(|&i| !aside(i)))
             // Every candidate is set aside, so each carries an instant: the
-            // earliest one wins, and the first of the list among equals.
-            .or_else(|| (0..self.exits.len()).min_by_key(|&i| self.set_aside[i]))
+            // earliest one wins, and among equals the first after the
+            // candidate dialed last.
+            .or_else(|| {
+                (1..=count)
+                    .map(|step| (self.last + step) % count)
+                    .min_by_key(|&i| self.set_aside[i])
+            })
             .unwrap_or(0);
         self.last = idx;
         idx
@@ -75,13 +79,11 @@ impl Rotation {
         self.held = Some(idx);
     }
 
-    /// An earlier candidate of the exit that failed leaves `held` as it is:
-    /// the session returns to the candidate that carried it.
+    /// While a candidate is held it is the one dialed, so the dial that
+    /// failed was its own.
     fn failed_at(&mut self, idx: usize, now: Instant) {
         self.set_aside[idx] = Some(now);
-        if self.held == Some(idx) {
-            self.held = None;
-        }
+        self.held = None;
     }
 
     fn leave_exit_at(&mut self, now: Instant) {
@@ -102,7 +104,7 @@ impl Rotation {
 
 /// A [`Rotation`] shared between the connect closure of a supervised datapath
 /// and its drain hook.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct SharedRotation(Arc<Mutex<Rotation>>);
 
 impl SharedRotation {
@@ -174,34 +176,9 @@ mod tests {
         assert_eq!(r.set_aside, vec![None, None]);
     }
 
-    /// A list of one: whatever happened to it, the candidate is the one of
-    /// every dial. Being set aside orders the candidates, it never delays a
-    /// dial: the pace between two attempts is the supervisor's backoff.
-    #[test]
-    fn the_only_candidate_is_dialed_on_every_attempt() {
-        let t0 = Instant::now();
-        let mut r = Rotation::new(vec![A]);
-        assert_eq!(r.pick_at(t0), 0);
-        r.failed_at(0, t0);
-        assert_eq!(r.pick_at(t0), 0, "it never connected, and is dialed again");
-        r.connected(0);
-        // Its exit restarts: the session ends and the node refuses the redial.
-        r.failed_at(0, t0 + secs(60));
-        assert_eq!(r.pick_at(t0 + secs(60)), 0);
-        r.failed_at(0, t0 + secs(61));
-        assert_eq!(r.pick_at(t0 + secs(61)), 0);
-        r.connected(0);
-        r.leave_exit_at(t0 + secs(120));
-        assert_eq!(
-            r.pick_at(t0 + secs(120)),
-            0,
-            "a drain has nowhere to send it"
-        );
-    }
-
-    /// One exit, dialed directly and through a relay, restarts: every circuit
-    /// to it is refused while the node is down. The walk stays on that exit,
-    /// and the session comes back on the direct dial.
+    /// One exit, offered through two relays, restarts: every circuit to it is
+    /// refused while the node is down. The walk turns over its two circuits,
+    /// the one that has waited longest first.
     #[test]
     fn an_exit_that_restarts_is_redialed_through_its_own_circuits() {
         let t0 = Instant::now();
@@ -216,7 +193,7 @@ mod tests {
         assert_eq!(
             r.pick_at(down + secs(2)),
             0,
-            "both set aside: the direct dial has waited longest"
+            "both set aside: the first circuit has waited longest"
         );
         r.connected(0);
         assert_eq!(r.pick_at(down + secs(3600)), 0);
@@ -237,9 +214,9 @@ mod tests {
         );
     }
 
-    /// The exit refuses this process's direct dial and a relay reaches it:
+    /// One relay to an exit does not answer this host and another reaches it:
     /// the other circuits of that exit stay candidates. An avoidance keyed by
-    /// exit would take them out with the direct one, and send the walk back to
+    /// exit would take them out with the first one, and send the walk back to
     /// the exit that just announced its drain.
     #[test]
     fn the_circuits_of_one_exit_are_set_aside_one_by_one() {
@@ -253,7 +230,7 @@ mod tests {
         assert_eq!(
             r.pick_at(t0 + secs(60)),
             2,
-            "the exit left is B: A through a relay is the candidate that remains"
+            "the exit left is B: A through its other relay is the candidate that remains"
         );
     }
 
@@ -264,9 +241,9 @@ mod tests {
         assert_eq!(r.pick_at(t0), 0);
         r.connected(0);
         r.leave_exit_at(t0);
-        assert_eq!(r.pick_at(t0), 1, "B directly");
+        assert_eq!(r.pick_at(t0), 1, "B through its first relay");
         r.failed_at(1, t0);
-        assert_eq!(r.pick_at(t0), 3, "then B through a relay, A being left");
+        assert_eq!(r.pick_at(t0), 3, "then B through its second, A being left");
     }
 
     /// A refusal that asks for another exit reaches the rotation twice: the
@@ -281,46 +258,27 @@ mod tests {
         assert_eq!(r.pick_at(t0), 1);
     }
 
+    /// The first relay to an exit did not answer and the second carries the
+    /// session. When that session ends, the redial goes to the circuit that
+    /// carried it, also once the first relay is no longer set aside: a relay
+    /// that keeps answering nothing would cost every reconnection its whole
+    /// dial. The first relay is dialed again when the second fails.
     #[test]
-    fn a_session_through_a_relay_returns_to_the_direct_dial_once_it_is_no_longer_set_aside() {
+    fn a_session_stays_on_the_circuit_that_carried_it_when_an_earlier_one_is_free_again() {
         let t0 = Instant::now();
         let mut r = Rotation::new(vec![A, A]);
         assert_eq!(r.pick_at(t0), 0);
         r.failed_at(0, t0);
         assert_eq!(r.pick_at(t0), 1);
         r.connected(1);
-        assert_eq!(
-            r.pick_at(t0 + TTL - secs(1)),
-            1,
-            "inside the TTL the session is rebuilt where it ran"
-        );
+        assert_eq!(r.pick_at(t0 + TTL - secs(1)), 1, "inside the TTL");
+        r.connected(1);
+        assert_eq!(r.pick_at(t0 + TTL), 1, "and past it");
+        r.failed_at(1, t0 + TTL);
         assert_eq!(
             r.pick_at(t0 + TTL),
             0,
-            "then the direct dial is tried first"
-        );
-        r.connected(0);
-        assert_eq!(r.pick_at(t0 + TTL + secs(5)), 0);
-    }
-
-    /// The direct dial is tried again and still refused: the session goes back
-    /// to the relay that carried it, never to another exit, whose egress
-    /// address is another one.
-    #[test]
-    fn a_failed_return_to_the_direct_dial_keeps_the_exit() {
-        let t0 = Instant::now();
-        let mut r = Rotation::new(vec![A, B, A]);
-        r.failed_at(0, t0);
-        r.failed_at(1, t0);
-        assert_eq!(r.pick_at(t0), 2);
-        r.connected(2);
-        let later = t0 + TTL;
-        assert_eq!(r.pick_at(later), 0);
-        r.failed_at(0, later);
-        assert_eq!(
-            r.pick_at(later),
-            2,
-            "B is no longer set aside, and the session still returns to A's relay"
+            "the circuit that carried the session failed: the list is walked again"
         );
     }
 
@@ -353,16 +311,25 @@ mod tests {
         );
     }
 
-    /// One exit, which drains: there is nowhere else to go, and the redial
-    /// takes its first circuit, the direct one.
+    /// One exit through two relays, and the node that answers closes with the
+    /// drain code: both circuits are set aside at the same instant. The next
+    /// dial takes the other circuit, and they take turns from there, so a
+    /// refusal that came from one relay never keeps the walk on that relay.
     #[test]
-    fn leaving_the_only_exit_redials_its_first_circuit() {
+    fn circuits_set_aside_together_take_turns() {
         let t0 = Instant::now();
-        let mut r = Rotation::new(vec![A, A, A]);
+        let mut r = Rotation::new(vec![A, A]);
         assert_eq!(r.pick_at(t0), 0);
         r.connected(0);
         r.leave_exit_at(t0);
-        assert_eq!(r.pick_at(t0), 0);
+        assert_eq!(r.pick_at(t0), 1, "the circuit after the one dialed last");
+        // Refused the same way: the dial failed, then the exit is to be left.
+        r.failed_at(1, t0 + secs(1));
+        r.leave_exit_at(t0 + secs(1));
+        assert_eq!(r.pick_at(t0 + secs(1)), 0);
+        r.failed_at(0, t0 + secs(2));
+        r.leave_exit_at(t0 + secs(2));
+        assert_eq!(r.pick_at(t0 + secs(2)), 1);
     }
 
     #[tokio::test]

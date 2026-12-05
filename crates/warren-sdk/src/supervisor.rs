@@ -2823,7 +2823,9 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                         }
                     }
                     // RetrySameTarget, and any future verdict: a transient failure,
-                    // retry the same target after a backoff.
+                    // redial after a backoff. A pinned datapath dials the same
+                    // target; a failover has set this candidate aside and dials
+                    // the next one.
                     _ => {
                         if sleep_unless_woken(backoff.next_delay(), &outputs.wake).await {
                             backoff.reset();
