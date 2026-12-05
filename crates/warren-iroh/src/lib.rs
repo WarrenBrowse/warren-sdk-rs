@@ -222,7 +222,8 @@
 //! [`WarrenEndpoint::warren_returned`] resolves with
 //! [`WarrenReturn::Stalled`] and how long a stream whose bytes this side
 //! sent were in flight on the idled path may wait, about 3.4 times the
-//! silence. Each side learns of the bytes it sent: the peer's keeper reports
+//! silence (on real exits 3.5 to 5.1 times the gap: 71 to 76 s after a
+//! 20 s gap, 175 to 205 s after 40 s, 337 to 386 s after 75 s). Each side learns of the bytes it sent: the peer's keeper reports
 //! the peer's. A gap shorter than the path idle timeout, or a Warren path
 //! lost while the relay kept carrying, reports nothing. An application
 //! developer:

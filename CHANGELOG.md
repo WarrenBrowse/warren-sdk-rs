@@ -131,7 +131,13 @@ the pre-release `0.0.x` line.
   connection 0.5 s after the return, where the stream in flight waited
   30 s). A gap shorter than the path idle timeout, or a Warren path lost
   while the relay kept carrying, reports and restarts nothing. The crate
-  documentation lists what the application does with either.
+  documentation lists what the application does with either. On real exits
+  (third bench, a silent gap of the dialer's tunnel during an upload): the
+  stream in flight carried again 71 to 76 s after a 20 s gap, 175 to 205 s
+  after 40 s and 337 to 386 s after 75 s; with the policy, data flowed on the
+  new connection 1.2 to 1.7 s, 6.2 to 7.5 s and 20.1 to 21.9 s after the gap
+  (n = 5 each). The estimate held within 3 s after 20 s gaps and was 14 to
+  20 % short after 40 s gaps, which came back on the relay alone.
 
 - `MultihopError::is_drain_refusal` and `SdkError::is_drain_refusal`: whether
   a node of the circuit closed the dial with the exit's drain code, at any

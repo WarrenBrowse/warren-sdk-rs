@@ -588,10 +588,13 @@ pub enum WarrenReturn {
     /// The connection carries again, on the Warren path or the relay, after
     /// a silent gap that idled out the Warren path it ran on: a stream whose
     /// bytes this endpoint sent were in flight on that path may deliver
-    /// nothing more to the peer for up to `stall` from now, while a stream
-    /// opened now carries at once. The figure is three of the
-    /// idled path's probe timeouts, estimated from its RTT as iroh exposes
-    /// it (see the crate documentation). Only the sending side's drain holds
+    /// nothing more to the peer for about `stall` from now, while a stream
+    /// opened now carries at once. The figure is three of the idled path's
+    /// probe timeouts, estimated from the silence and, while noq still
+    /// drains the path, its RTT as iroh exposes it (see the crate
+    /// documentation). It is an estimate: on real exits the stream resumed
+    /// within 3 s of it after 20 s gaps, and up to 20 % past it after 40 s
+    /// gaps that came back on the relay. Only the sending side's drain holds
     /// those bytes, so only the sending side learns it; the peer's keeper
     /// reports the bytes the peer sent.
     Stalled {
