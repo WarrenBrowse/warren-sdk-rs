@@ -86,14 +86,16 @@ async fn through_a_gap(
     tokio::task::JoinHandle<Option<String>>,
     Kept,
 ) {
-    through_a_gap_with(which, gap, |builder| builder).await
+    through_a_gap_with(which, gap, |builder| builder, true).await
 }
 
-/// [`through_a_gap`], with both peers' builders adjusted by `customize`.
+/// [`through_a_gap`], with both peers' builders adjusted by `customize`, and
+/// returning at the gap's end unless `until_warren`.
 async fn through_a_gap_with(
     which: Gapped,
     gap: Duration,
     customize: impl Fn(WarrenEndpointBuilder) -> WarrenEndpointBuilder,
+    until_warren: bool,
 ) -> (
     iroh::endpoint::Connection,
     std::sync::Arc<AtomicU64>,
@@ -133,7 +135,7 @@ async fn through_a_gap_with(
         gap_ends(&a.handle, &a_leg);
     }
 
-    let back = wait_until(REGAIN_BOUND, || is_warren_direct(&conn)).await;
+    let back = !until_warren || wait_until(REGAIN_BOUND, || is_warren_direct(&conn)).await;
     assert!(
         back,
         "selected path stayed {:?}, closed: {:?}, the listener holds it: {}",
@@ -272,8 +274,13 @@ async fn the_application_learns_how_long_a_stream_in_flight_may_wait_after_a_gap
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gap_that_never_idles_the_path_out_reports_nothing_and_restarts_nothing() {
     let gap = crate::PATH_IDLE_TIMEOUT.saturating_sub(Duration::from_secs(3));
-    let (conn, echoed, talker, kept) =
-        through_a_gap_with(Gapped::Both, gap, |builder| builder.restart_after_gap(true)).await;
+    let (conn, echoed, talker, kept) = through_a_gap_with(
+        Gapped::Both,
+        gap,
+        |builder| builder.restart_after_gap(true),
+        true,
+    )
+    .await;
 
     tokio::time::sleep(Duration::from_secs(15).saturating_sub(RETURN_REPORTED)).await;
     let returned = first_return(&conn, &kept).await;
@@ -296,23 +303,31 @@ const RECONNECT_BOUND: Duration = crate::keeper::DIAL_BUDGET
     .saturating_add(Duration::from_millis(1500))
     .saturating_add(Duration::from_secs(3));
 
-/// With the restart policy on, a connection back on Warren with a stream
+/// With the restart policy on, a connection that carries again with a stream
 /// stalled behind the idled path's drain is closed at once, the application
-/// connects again, and the new connection carries on Warren within seconds
-/// of the return instead of minutes. The new connection is not restarted.
+/// connects again, and the new connection carries within seconds of the
+/// return instead of minutes, on Warren. The new connection is not
+/// restarted.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_the_restart_policy_a_stalled_connection_is_restarted_and_the_new_one_carries_at_once()
 {
-    let (conn, _echoed, _talker, kept) =
-        through_a_gap_with(Gapped::Both, SHORT_SILENT_GAP, |builder| {
-            builder.restart_after_gap(true)
-        })
-        .await;
+    let (conn, _echoed, _talker, kept) = through_a_gap_with(
+        Gapped::Both,
+        SHORT_SILENT_GAP,
+        |builder| builder.restart_after_gap(true),
+        false,
+    )
+    .await;
 
+    // The connection carries again within the regain bound, and is closed
+    // then.
     let back = std::time::Instant::now();
-    let returned = tokio::time::timeout(RETURN_REPORTED, kept.a.ep.warren_returned(&conn))
-        .await
-        .expect("the restart is reported");
+    let returned = tokio::time::timeout(
+        REGAIN_BOUND.saturating_add(RETURN_REPORTED),
+        kept.a.ep.warren_returned(&conn),
+    )
+    .await
+    .expect("the restart is reported");
     assert_eq!(returned, WarrenReturn::Restarted);
     assert!(
         conn.close_reason().is_some(),
@@ -333,7 +348,10 @@ async fn with_the_restart_policy_a_stalled_connection_is_restarted_and_the_new_o
     .expect("the new connection carries within the bound");
     let (fresh, echoed) = again;
     assert_eq!(echoed, b"again");
-    assert!(is_warren_direct(&fresh), "the new connection is on Warren");
+    assert!(
+        wait_until(REGAIN_BOUND, || is_warren_direct(&fresh)).await,
+        "the new connection is on Warren"
+    );
     eprintln!("data flowed again {:?} after the return", back.elapsed());
 
     let (_new_echoed, new_talker) = keep_talking(fresh.clone());
@@ -343,3 +361,52 @@ async fn with_the_restart_policy_a_stalled_connection_is_restarted_and_the_new_o
     assert!(fresh.close_reason().is_none(), "and kept");
     assert!(!new_talker.is_finished(), "its stream carries");
 }
+
+/// On real exits a connection sometimes comes back from a silent gap on the
+/// relay alone, its Warren path still gone, and the stream that had bytes in
+/// flight on the idled Warren path waits for its drain all the same: the
+/// return is reported once the relay carries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_on_the_relay_alone_is_reported_too() {
+    let (map, relay) = relay().await;
+    let net = SimNet::new();
+    let (a, a_leg) = peer_with_stalling_relay(&net, EXIT_1, &map, |builder| builder).await;
+    let (b, b_leg) = peer_with_stalling_relay(&net, EXIT_2, &map, |builder| builder).await;
+    b.ep.endpoint().online().await;
+    let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
+    assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
+    let (echoed, _talker) = keep_talking(conn.clone());
+    assert!(settled(&conn, &echoed).await);
+
+    gap_starts(&a.handle, &a_leg);
+    gap_starts(&b.handle, &b_leg);
+    tokio::time::sleep(SHORT_SILENT_GAP).await;
+    // The relay legs come back; both tunnels stay too narrow for QUIC.
+    a_leg.wedge();
+    b_leg.wedge();
+    let kept = Kept {
+        a,
+        b,
+        _rest: Box::new((relay, a_leg, b_leg)),
+    };
+
+    let returned = tokio::time::timeout(RELAY_RETURN_BOUND, async {
+        loop {
+            if let Some(found) = first_return(&conn, &kept).await {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("the return on the relay is reported");
+    assert!(
+        matches!(returned, WarrenReturn::Stalled { .. }),
+        "reported {returned:?}"
+    );
+    assert!(!is_warren_direct(&conn), "the connection is on the relay");
+}
+
+/// How long the relay takes to carry again once its leg is back: its client
+/// finds the connection the gap left stuck dead after its ping (15 s) and
+/// pong (5 s) timeouts and dials a new one.
+const RELAY_RETURN_BOUND: Duration = Duration::from_secs(30);

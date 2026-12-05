@@ -100,15 +100,15 @@ the pre-release `0.0.x` line.
 
 ### Added
 
-- `warren-iroh`: an application learns when a connection came back on the
-  Warren path after a silent gap that idled its Warren path out, and how long
-  a stream in flight may still wait: `WarrenEndpoint::warren_returned(&conn)`
+- `warren-iroh`: an application learns when a connection carries again, on
+  the Warren path or the relay, after a silent gap that idled its Warren path
+  out, and how long a stream in flight may still wait: `WarrenEndpoint::warren_returned(&conn)`
   resolves with `WarrenReturn::Stalled { stall }` on the side whose sent
   bytes wait (27/8 of the silence, or 27 times the idled path's RTT while noq
   still drains it, the larger), once per gap. For an application whose
   protocol resumes a transfer by itself,
   `WarrenEndpointBuilder::restart_after_gap(true)` (off by default) closes
-  such a connection with `RESTART_AFTER_GAP` once it is back on Warren;
+  such a connection with `RESTART_AFTER_GAP` once it carries again;
   `warren_returned` resolves with `WarrenReturn::Restarted` on both sides and
   the dialer connects again (in process, after an 8 s gap: data on the new
   connection 0.5 s after the return, where the stream in flight waited

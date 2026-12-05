@@ -149,9 +149,9 @@ impl WarrenEndpointBuilder {
         self
     }
 
-    /// Whether the endpoint closes a connection that came back on the Warren
-    /// path with a stream that may stay stalled for long (off by default),
-    /// so the application connects again instead of waiting.
+    /// Whether the endpoint closes a connection that carries again after a
+    /// silent gap with a stream that may stay stalled for long (off by
+    /// default), so the application connects again instead of waiting.
     ///
     /// After a gap that idled out a connection's Warren path, the bytes that
     /// were in flight on it are sent again only after noq's drain of that
@@ -159,11 +159,11 @@ impl WarrenEndpointBuilder {
     /// [`WarrenEndpoint::warren_returned`]). For an application whose
     /// protocol resumes a transfer by itself, a new connection is the
     /// shorter way. Turned on, the keeper closes such a connection with
-    /// [`RESTART_AFTER_GAP`] as soon as it is back on Warren, once per gap,
+    /// [`RESTART_AFTER_GAP`] as soon as it carries again, once per gap,
     /// and [`WarrenEndpoint::warren_returned`] resolves with
     /// [`WarrenReturn::Restarted`] on both sides: the side that dialed
-    /// connects again, and the new connection starts on the Warren path
-    /// that just came back. A connection whose Warren path never idled out
+    /// connects again, and the new connection starts on the Warren path when
+    /// it answers, the relay otherwise. A connection whose Warren path never idled out
     /// (a gap shorter than [`crate::PATH_IDLE_TIMEOUT`]), or whose idled
     /// path's drain ended or never ran long, is never closed.
     #[must_use]
@@ -585,11 +585,11 @@ pub const RESTART_AFTER_GAP: u32 = 0x5752_4741;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WarrenReturn {
-    /// The connection is back on the Warren path after a gap that idled out
-    /// the Warren path it ran on, and noq still drains that path on this
-    /// side: a stream whose bytes this endpoint sent were in flight on it
-    /// may deliver nothing more to the peer for up to `stall` from now,
-    /// while a stream opened now carries at once. The figure is three of the
+    /// The connection carries again, on the Warren path or the relay, after
+    /// a silent gap that idled out the Warren path it ran on: a stream whose
+    /// bytes this endpoint sent were in flight on that path may deliver
+    /// nothing more to the peer for up to `stall` from now, while a stream
+    /// opened now carries at once. The figure is three of the
     /// idled path's probe timeouts, estimated from its RTT as iroh exposes
     /// it (see the crate documentation). Only the sending side's drain holds
     /// those bytes, so only the sending side learns it; the peer's keeper
@@ -756,10 +756,9 @@ impl WarrenEndpoint {
         }
     }
 
-    /// Resolves once `conn` came back on the Warren path after a gap that
-    /// idled out the Warren path it ran on, while noq still drains that path
-    /// on this side, holding bytes this endpoint sent
-    /// ([`WarrenReturn::Stalled`]), or once the connection was restarted
+    /// Resolves once `conn` carries again, on the Warren path or the relay,
+    /// after a silent gap that idled out the Warren path it ran on, whose
+    /// drain may hold bytes this endpoint sent ([`WarrenReturn::Stalled`]), or once the connection was restarted
     /// after such a gap ([`WarrenReturn::Restarted`], see
     /// [`WarrenEndpointBuilder::restart_after_gap`]), or closed otherwise
     /// ([`WarrenReturn::Closed`]). Each return is reported once: a waiter
@@ -769,9 +768,7 @@ impl WarrenEndpoint {
     /// receiver, and the state it takes is set before the watch moves.
     ///
     /// The keeper reads the connection's paths every 500 ms, so the return
-    /// is reported within about a second of the connection being back on
-    /// Warren, once the acknowledgement that crossed the gap has reached
-    /// noq. A connection opened on [`Self::endpoint`] directly is tracked
+    /// is reported within about a second of the connection hearing again. A connection opened on [`Self::endpoint`] directly is tracked
     /// once its handshake completed.
     pub async fn warren_returned(&self, conn: &iroh::endpoint::Connection) -> WarrenReturn {
         let mut rejoin = self.keeper.watch_rejoin();

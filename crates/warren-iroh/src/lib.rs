@@ -216,7 +216,9 @@
 //! # A stream stalled after a silent gap
 //!
 //! When a gap silenced every path for longer than the path idle timeout
-//! (6 s), the keeper reports the connection's return on Warren:
+//! (6 s), the keeper reports the connection's return, on Warren or on the
+//! relay (on real exits a connection sometimes comes back on the relay
+//! alone, and its stream waits all the same):
 //! [`WarrenEndpoint::warren_returned`] resolves with
 //! [`WarrenReturn::Stalled`] and how long a stream whose bytes this side
 //! sent were in flight on the idled path may wait, about 3.4 times the
@@ -234,11 +236,11 @@
 //! - or, when its protocol resumes a transfer by itself, turns on
 //!   [`WarrenEndpointBuilder::restart_after_gap`] on both peers: the keeper
 //!   then closes such a connection with [`RESTART_AFTER_GAP`] as soon as it
-//!   is back on Warren, once per gap, [`WarrenEndpoint::warren_returned`]
+//!   carries again, once per gap, [`WarrenEndpoint::warren_returned`]
 //!   resolves with [`WarrenReturn::Restarted`] on both sides, and the side
 //!   that dialed connects again: the new connection starts on the Warren path
-//!   that just came back, and data flows on it about half a second after
-//!   the return in process, at most 8.5 s when the relay connection the gap
+//!   when it answers, and data flows on it about half a second after the
+//!   return in process, at most 8.5 s when the relay connection the gap
 //!   wedged holds up the first contact's introduction for its 4 s dial
 //!   budget. The policy is off by default, a connection that
 //!   carried nothing at the gap's start is restarted too, and the

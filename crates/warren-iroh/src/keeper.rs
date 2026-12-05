@@ -366,16 +366,18 @@ impl AppConn {
     /// One tick's look at `conn`. Its selected Warren path leaving the path
     /// list (iroh lists open paths only) while the connection heard nothing
     /// on any path for [`SILENCE`] is a Warren path idled out in a silent
-    /// gap: the bytes in flight on it wait for noq's drain of it, or for
-    /// another path to carry them, and the relay rides the same tunnel. Once
-    /// the connection is on a Warren path again, `Some(stall)`, once per
-    /// gap ([`stall_bound`]). A Warren path lost while the relay still
-    /// carried, or a gap shorter than the path idle timeout, reports
-    /// nothing.
+    /// gap: the bytes in flight on it wait for noq's drain of it, whichever
+    /// path carries the connection afterwards (the relay rides the same
+    /// tunnel, and on real exits the connection sometimes comes back on it
+    /// alone). Once the connection hears again on a selected path, Warren or
+    /// the relay, `Some(stall)`, once per gap ([`stall_bound`]). A Warren path
+    /// lost while the relay still carried, or a gap shorter than the path
+    /// idle timeout, reports nothing.
     fn observe(&mut self, conn: &Connection, now: Instant) -> Option<Duration> {
         let received = conn.stats().udp_rx.datagrams;
         let quiet = now.saturating_duration_since(self.heard);
-        if received != self.received {
+        let heard = received != self.received;
+        if heard {
             self.received = received;
             self.heard = now;
         }
@@ -394,7 +396,9 @@ impl AppConn {
         if selected.is_some() {
             self.warren = selected;
         }
-        selected?;
+        if !heard || !conn.paths().iter().any(|path| path.is_selected()) {
+            return None;
+        }
         let lost = self.lost.take()?;
         Some(stall_bound(
             now.saturating_duration_since(lost.heard),
