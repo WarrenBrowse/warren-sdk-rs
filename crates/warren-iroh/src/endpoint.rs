@@ -91,6 +91,7 @@ pub struct WarrenEndpointBuilder {
     #[cfg(test)]
     relay_hold: Option<watch::Sender<bool>>,
     calls_in: bool,
+    restarts_after_gap: bool,
 }
 
 impl std::fmt::Debug for WarrenEndpointBuilder {
@@ -127,6 +128,7 @@ impl WarrenEndpointBuilder {
             #[cfg(test)]
             relay_hold: None,
             calls_in: true,
+            restarts_after_gap: false,
         }
     }
 
@@ -144,6 +146,29 @@ impl WarrenEndpointBuilder {
     #[must_use]
     pub fn call_in(mut self, on: bool) -> Self {
         self.calls_in = on;
+        self
+    }
+
+    /// Whether the endpoint closes a connection that came back on the Warren
+    /// path with a stream that may stay stalled for long (off by default),
+    /// so the application connects again instead of waiting.
+    ///
+    /// After a gap that idled out a connection's Warren path, the bytes that
+    /// were in flight on it are sent again only after noq's drain of that
+    /// path, about 3.4 times the gap (see the crate documentation and
+    /// [`WarrenEndpoint::warren_returned`]). For an application whose
+    /// protocol resumes a transfer by itself, a new connection is the
+    /// shorter way. Turned on, the keeper closes such a connection with
+    /// [`RESTART_AFTER_GAP`] as soon as it is back on Warren, once per gap,
+    /// and [`WarrenEndpoint::warren_returned`] resolves with
+    /// [`WarrenReturn::Restarted`] on both sides: the side that dialed
+    /// connects again, and the new connection starts on the Warren path
+    /// that just came back. A connection whose Warren path never idled out
+    /// (a gap shorter than [`crate::PATH_IDLE_TIMEOUT`]), or whose idled
+    /// path's drain ended or never ran long, is never closed.
+    #[must_use]
+    pub fn restart_after_gap(mut self, on: bool) -> Self {
+        self.restarts_after_gap = on;
         self
     }
 
@@ -382,6 +407,7 @@ impl WarrenEndpointBuilder {
             own: warren_rx.clone(),
             can_dial: can_dial_rx,
             calls_in: self.calls_in,
+            restarts_after_gap: self.restarts_after_gap,
         };
         let keeper_task = tokio::spawn(task.run());
         Ok(WarrenEndpoint {
@@ -550,6 +576,35 @@ pub enum WarrenRegain {
     Closed,
 }
 
+/// The QUIC application error code a connection is closed with when it is
+/// restarted after a gap ([`WarrenEndpointBuilder::restart_after_gap`]). An
+/// application that closes its own connections uses other codes.
+pub const RESTART_AFTER_GAP: u32 = 0x5752_4741;
+
+/// What [`WarrenEndpoint::warren_returned`] resolved with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WarrenReturn {
+    /// The connection is back on the Warren path after a gap that idled out
+    /// the Warren path it ran on, and noq still drains that path on this
+    /// side: a stream whose bytes this endpoint sent were in flight on it
+    /// may deliver nothing more to the peer for up to `stall` from now,
+    /// while a stream opened now carries at once. The figure is three of the
+    /// idled path's probe timeouts, estimated from its RTT as iroh exposes
+    /// it (see the crate documentation). Only the sending side's drain holds
+    /// those bytes, so only the sending side learns it; the peer's keeper
+    /// reports the bytes the peer sent.
+    Stalled {
+        /// How long a stream with bytes in flight on the idled path may wait.
+        stall: Duration,
+    },
+    /// The connection was closed with [`RESTART_AFTER_GAP`], by this
+    /// endpoint or by the peer: the side that dialed connects again.
+    Restarted,
+    /// The connection or the endpoint closed otherwise.
+    Closed,
+}
+
 /// What [`WarrenEndpoint::restart_peer`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -566,6 +621,15 @@ pub enum PeerRestart {
     /// A [`WarrenEndpoint::connect`] to the peer is in flight: its handshake
     /// relies on the entry a restart would remove. Wait for it, or drop it.
     Connecting,
+}
+
+/// Whether the peer closed the connection to restart it after a gap.
+fn restarted_by_peer(reason: &iroh::endpoint::ConnectionError) -> bool {
+    matches!(
+        reason,
+        iroh::endpoint::ConnectionError::ApplicationClosed(close)
+            if close.error_code == iroh::endpoint::VarInt::from_u32(RESTART_AFTER_GAP)
+    )
 }
 
 impl WarrenEndpoint {
@@ -686,6 +750,48 @@ impl WarrenEndpoint {
             tokio::select! {
                 changed = rejoin.changed() => if changed.is_err() {
                     return WarrenRegain::Closed;
+                },
+                () = tokio::time::sleep(crate::keeper::TICK) => {}
+            }
+        }
+    }
+
+    /// Resolves once `conn` came back on the Warren path after a gap that
+    /// idled out the Warren path it ran on, while noq still drains that path
+    /// on this side, holding bytes this endpoint sent
+    /// ([`WarrenReturn::Stalled`]), or once the connection was restarted
+    /// after such a gap ([`WarrenReturn::Restarted`], see
+    /// [`WarrenEndpointBuilder::restart_after_gap`]), or closed otherwise
+    /// ([`WarrenReturn::Closed`]). Each return is reported once: a waiter
+    /// takes it, and the next call waits for the next gap. A connection whose
+    /// Warren path never idled out during a gap never resolves with
+    /// [`WarrenReturn::Stalled`]. Cancel-safe: it holds only a watch
+    /// receiver, and the state it takes is set before the watch moves.
+    ///
+    /// The keeper reads the connection's paths every 500 ms, so the return
+    /// is reported within about a second of the connection being back on
+    /// Warren, once the acknowledgement that crossed the gap has reached
+    /// noq. A connection opened on [`Self::endpoint`] directly is tracked
+    /// once its handshake completed.
+    pub async fn warren_returned(&self, conn: &iroh::endpoint::Connection) -> WarrenReturn {
+        let mut rejoin = self.keeper.watch_rejoin();
+        loop {
+            if let Some(found) = self.keeper.take_return(conn) {
+                return found;
+            }
+            if let Some(reason) = conn.close_reason() {
+                return if restarted_by_peer(&reason) {
+                    WarrenReturn::Restarted
+                } else {
+                    WarrenReturn::Closed
+                };
+            }
+            if self.endpoint.is_closed() {
+                return WarrenReturn::Closed;
+            }
+            tokio::select! {
+                changed = rejoin.changed() => if changed.is_err() {
+                    return WarrenReturn::Closed;
                 },
                 () = tokio::time::sleep(crate::keeper::TICK) => {}
             }
@@ -983,6 +1089,12 @@ impl WarrenEndpoint {
     #[cfg(test)]
     pub(crate) fn warren_paths_of(&self, id: EndpointId) -> Vec<SocketAddrV4> {
         self.keeper.warren_paths_of(id)
+    }
+
+    /// The live application connections with `id`, as the keeper holds them.
+    #[cfg(test)]
+    pub(crate) fn app_connections_with(&self, id: EndpointId) -> Vec<iroh::endpoint::Connection> {
+        self.keeper.app_connections_with(id)
     }
 
     #[cfg(test)]

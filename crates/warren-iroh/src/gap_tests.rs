@@ -9,18 +9,19 @@
 //! check that the connection outlives the gap and is back on the Warren path
 //! within the regain bound once the tunnels carry QUIC, with a new stream
 //! carrying at once. A stream that had bytes in flight on the Warren path when
-//! the gap began carries again only after noq's drain of the idled path (the
-//! last test).
+//! the gap began carries again only after noq's drain of the idled path, which
+//! the keeper reports to the side whose bytes wait, and which the restart
+//! policy cuts short.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::is_warren_direct;
 use crate::sim::{FULL_BUDGET, SimHandle, SimNet};
 use crate::tests::{
-    ECHO, EXIT_1, EXIT_2, RelayLeg, keep_talking, knows_address, peer_with_stalling_relay, relay,
-    selected, settled, wait_until,
+    ECHO, EXIT_1, EXIT_2, Peer, RelayLeg, echo_once, keep_talking, knows_address,
+    peer_with_stalling_relay, relay, selected, settled, wait_until,
 };
+use crate::{WarrenEndpointBuilder, WarrenReturn, is_warren_direct};
 
 /// Longer than QUIC's default idle timeout (30 s) with nothing received on
 /// any path, and than iroh's 30 s idle close of the relay path; well past
@@ -64,6 +65,14 @@ enum Gapped {
     Both,
 }
 
+/// What a gap test holds on to: the dialer `a`, the listener `b`, and the
+/// relay and relay legs they ride.
+struct Kept {
+    a: Peer,
+    b: Peer,
+    _rest: Box<dyn std::any::Any + Send>,
+}
+
 /// Two peers talking over Warren, then the tunnels `which` names silent for
 /// `gap` with their relay legs stalled, then back. Returns once the connection
 /// is on the Warren path again, with the stream that was carrying data
@@ -75,12 +84,26 @@ async fn through_a_gap(
     iroh::endpoint::Connection,
     std::sync::Arc<AtomicU64>,
     tokio::task::JoinHandle<Option<String>>,
-    impl std::any::Any,
+    Kept,
+) {
+    through_a_gap_with(which, gap, |builder| builder).await
+}
+
+/// [`through_a_gap`], with both peers' builders adjusted by `customize`.
+async fn through_a_gap_with(
+    which: Gapped,
+    gap: Duration,
+    customize: impl Fn(WarrenEndpointBuilder) -> WarrenEndpointBuilder,
+) -> (
+    iroh::endpoint::Connection,
+    std::sync::Arc<AtomicU64>,
+    tokio::task::JoinHandle<Option<String>>,
+    Kept,
 ) {
     let (map, relay) = relay().await;
     let net = SimNet::new();
-    let (a, a_leg) = peer_with_stalling_relay(&net, EXIT_1, &map).await;
-    let (b, b_leg) = peer_with_stalling_relay(&net, EXIT_2, &map).await;
+    let (a, a_leg) = peer_with_stalling_relay(&net, EXIT_1, &map, &customize).await;
+    let (b, b_leg) = peer_with_stalling_relay(&net, EXIT_2, &map, &customize).await;
     b.ep.endpoint().online().await;
     let conn = a.ep.connect(b.ep.addr(), ECHO).await.expect("connect");
     assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
@@ -118,7 +141,8 @@ async fn through_a_gap(
         conn.close_reason(),
         b.ep.has_app_with(a.ep.id())
     );
-    (conn, echoed, talker, (relay, a, b, a_leg, b_leg))
+    let rest: Box<dyn std::any::Any + Send> = Box::new((relay, a_leg, b_leg));
+    (conn, echoed, talker, Kept { a, b, _rest: rest })
 }
 
 /// How long a stream opened after the regain may take to echo once.
@@ -184,4 +208,138 @@ async fn a_stream_with_bytes_in_flight_resumes_within_the_drain_after_a_gap_of_b
         drain_bound(SHORT_SILENT_GAP)
     );
     assert!(!talker.is_finished(), "the stream never broke");
+}
+
+/// How long after the connection is back on Warren the keeper reports its
+/// return: two ticks, and a second for the acknowledgement that crossed the
+/// gap to reach noq on a loaded host.
+const RETURN_REPORTED: Duration = Duration::from_secs(2);
+
+/// Either side's report of the connection's return, whichever comes first:
+/// each side learns of the bytes it sent, which only its own drain holds.
+async fn first_return(conn: &iroh::endpoint::Connection, kept: &Kept) -> Option<WarrenReturn> {
+    let accepted = kept.b.ep.app_connections_with(kept.a.ep.id());
+    let listener = async {
+        match accepted.first() {
+            Some(theirs) => kept.b.ep.warren_returned(theirs).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::time::timeout(RETURN_REPORTED, async {
+        tokio::select! {
+            found = kept.a.ep.warren_returned(conn) => found,
+            found = listener => found,
+        }
+    })
+    .await
+    .ok()
+}
+
+/// A gap that idles out the Warren path with stream bytes in flight on it:
+/// once the connection is back on Warren, the side whose bytes wait learns
+/// how long they may, and that figure bounds the wait. With the restart
+/// policy off nothing else changes: the connection stays open and the stream
+/// carries again on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_application_learns_how_long_a_stream_in_flight_may_wait_after_a_gap_idled_its_path_out()
+ {
+    let (conn, echoed, talker, kept) = through_a_gap(Gapped::Both, SHORT_SILENT_GAP).await;
+
+    let back = std::time::Instant::now();
+    let returned = first_return(&conn, &kept)
+        .await
+        .expect("the return is reported");
+    let WarrenReturn::Stalled { stall } = returned else {
+        panic!("reported {returned:?}");
+    };
+    eprintln!("a stream in flight may wait {stall:?}");
+    assert!(
+        stall >= SHORT_SILENT_GAP && stall <= drain_bound(SHORT_SILENT_GAP),
+        "a stall of {stall:?} after a gap of {SHORT_SILENT_GAP:?}"
+    );
+    let took = flowing(&echoed, stall + Duration::from_secs(5)).await;
+    eprintln!(
+        "the stream in flight carried again {:?} after the return, {took:?} after the report",
+        back.elapsed()
+    );
+    assert!(took.is_some(), "the stream in flight waited past {stall:?}");
+    assert!(conn.close_reason().is_none(), "the connection was kept");
+    assert!(!talker.is_finished(), "the stream never broke");
+}
+
+/// A gap shorter than the path idle timeout never idles the Warren path out:
+/// nothing is reported, and with the restart policy on nothing is restarted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_that_never_idles_the_path_out_reports_nothing_and_restarts_nothing() {
+    let gap = crate::PATH_IDLE_TIMEOUT.saturating_sub(Duration::from_secs(3));
+    let (conn, echoed, talker, kept) =
+        through_a_gap_with(Gapped::Both, gap, |builder| builder.restart_after_gap(true)).await;
+
+    tokio::time::sleep(Duration::from_secs(15).saturating_sub(RETURN_REPORTED)).await;
+    let returned = first_return(&conn, &kept).await;
+    assert!(returned.is_none(), "reported {returned:?}");
+    assert!(conn.close_reason().is_none(), "the connection was kept");
+    assert!(
+        flowing(&echoed, Duration::from_secs(5)).await.is_some(),
+        "the stream carries"
+    );
+    assert!(!talker.is_finished(), "the stream never broke");
+}
+
+/// How long the dialing application takes, once it learns of the restart,
+/// to have a new connection on Warren carrying a stream: the first-contact
+/// introduction over the relay, which waits out its dial budget (4 s) while
+/// the relay connection the gap wedged is still stuck, the warm-up's control
+/// connection (at most 1.5 s), then the handshake and one echo (3 s on a
+/// loaded host).
+const RECONNECT_BOUND: Duration = crate::keeper::DIAL_BUDGET
+    .saturating_add(Duration::from_millis(1500))
+    .saturating_add(Duration::from_secs(3));
+
+/// With the restart policy on, a connection back on Warren with a stream
+/// stalled behind the idled path's drain is closed at once, the application
+/// connects again, and the new connection carries on Warren within seconds
+/// of the return instead of minutes. The new connection is not restarted.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_restart_policy_a_stalled_connection_is_restarted_and_the_new_one_carries_at_once()
+{
+    let (conn, _echoed, _talker, kept) =
+        through_a_gap_with(Gapped::Both, SHORT_SILENT_GAP, |builder| {
+            builder.restart_after_gap(true)
+        })
+        .await;
+
+    let back = std::time::Instant::now();
+    let returned = tokio::time::timeout(RETURN_REPORTED, kept.a.ep.warren_returned(&conn))
+        .await
+        .expect("the restart is reported");
+    assert_eq!(returned, WarrenReturn::Restarted);
+    assert!(
+        conn.close_reason().is_some(),
+        "the stalled connection closed"
+    );
+
+    let again = tokio::time::timeout(RECONNECT_BOUND, async {
+        let fresh = kept
+            .a
+            .ep
+            .connect(kept.b.ep.addr(), ECHO)
+            .await
+            .expect("connect again");
+        let echoed = echo_once(&fresh, b"again").await;
+        (fresh, echoed)
+    })
+    .await
+    .expect("the new connection carries within the bound");
+    let (fresh, echoed) = again;
+    assert_eq!(echoed, b"again");
+    assert!(is_warren_direct(&fresh), "the new connection is on Warren");
+    eprintln!("data flowed again {:?} after the return", back.elapsed());
+
+    let (_new_echoed, new_talker) = keep_talking(fresh.clone());
+    let again =
+        tokio::time::timeout(Duration::from_secs(10), kept.a.ep.warren_returned(&fresh)).await;
+    assert!(again.is_err(), "the new connection was reported {again:?}");
+    assert!(fresh.close_reason().is_none(), "and kept");
+    assert!(!new_talker.is_finished(), "its stream carries");
 }

@@ -190,8 +190,7 @@
 //!   squeeze, where small packets still pass, did not show it: data moved
 //!   again over the relay 30 to 33 s before the tunnel's budget returned).
 //!   The fix belongs to noq (declaring a locally abandoned path's packets
-//!   lost at once); an application that resumes transfers itself can close
-//!   and reopen the stream;
+//!   lost at once). What the application does about it is below;
 //! - a call-in runs at the call-in pace only toward an address a handshake
 //!   proved: a peer we only accepted whose tunnel fails within the seconds
 //!   between its announcement and the proof of its address is called in to
@@ -213,6 +212,40 @@
 //!   peer able to spoof its source and our forwarded port can make an address
 //!   look seen from it, which only withholds probes and call-ins from that
 //!   address.
+//!
+//! # A stream stalled after a silent gap
+//!
+//! When a gap silenced every path for longer than the path idle timeout
+//! (6 s), the keeper reports the connection's return on Warren:
+//! [`WarrenEndpoint::warren_returned`] resolves with
+//! [`WarrenReturn::Stalled`] and how long a stream whose bytes this side
+//! sent were in flight on the idled path may wait, about 3.4 times the
+//! silence. Each side learns of the bytes it sent: the peer's keeper reports
+//! the peer's. A gap shorter than the path idle timeout, or a Warren path
+//! lost while the relay kept carrying, reports nothing. An application
+//! developer:
+//!
+//! - waits on [`WarrenEndpoint::warren_returned`] for each connection that
+//!   carries long transfers, and on [`WarrenReturn::Stalled`] either shows
+//!   the user that a transfer may pause for that long, or resets the streams
+//!   in flight and opens new ones on the same connection (a stream opened
+//!   after the return carries at once), when its protocol can resume from
+//!   the last offset the peer confirmed;
+//! - or, when its protocol resumes a transfer by itself, turns on
+//!   [`WarrenEndpointBuilder::restart_after_gap`] on both peers: the keeper
+//!   then closes such a connection with [`RESTART_AFTER_GAP`] as soon as it
+//!   is back on Warren, once per gap, [`WarrenEndpoint::warren_returned`]
+//!   resolves with [`WarrenReturn::Restarted`] on both sides, and the side
+//!   that dialed connects again: the new connection starts on the Warren path
+//!   that just came back, and data flows on it about half a second after
+//!   the return in process, at most 8.5 s when the relay connection the gap
+//!   wedged holds up the first contact's introduction for its 4 s dial
+//!   budget. The policy is off by default, a connection that
+//!   carried nothing at the gap's start is restarted too, and the
+//!   application must not use [`RESTART_AFTER_GAP`] as a close code of its
+//!   own;
+//! - treats [`WarrenReturn::Restarted`] on a connection it accepted as the
+//!   peer's notice that a new connection follows.
 
 mod addr;
 mod bucket;
@@ -258,8 +291,8 @@ pub use config::{
     quic_transport_config,
 };
 pub use endpoint::{
-    PeerRestart, WarrenEndpoint, WarrenEndpointBuilder, WarrenIrohError, WarrenPathStatus,
-    WarrenRegain,
+    PeerRestart, RESTART_AFTER_GAP, WarrenEndpoint, WarrenEndpointBuilder, WarrenIrohError,
+    WarrenPathStatus, WarrenRegain, WarrenReturn,
 };
 pub use ingress::IngressPolicy;
 pub use keeper::{PATH_ALPN, PathProtocol, is_warren_addr, is_warren_direct};

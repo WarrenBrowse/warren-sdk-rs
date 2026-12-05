@@ -100,6 +100,22 @@ the pre-release `0.0.x` line.
 
 ### Added
 
+- `warren-iroh`: an application learns when a connection came back on the
+  Warren path after a silent gap that idled its Warren path out, and how long
+  a stream in flight may still wait: `WarrenEndpoint::warren_returned(&conn)`
+  resolves with `WarrenReturn::Stalled { stall }` on the side whose sent
+  bytes wait (27/8 of the silence, or 27 times the idled path's RTT while noq
+  still drains it, the larger), once per gap. For an application whose
+  protocol resumes a transfer by itself,
+  `WarrenEndpointBuilder::restart_after_gap(true)` (off by default) closes
+  such a connection with `RESTART_AFTER_GAP` once it is back on Warren;
+  `warren_returned` resolves with `WarrenReturn::Restarted` on both sides and
+  the dialer connects again (in process, after an 8 s gap: data on the new
+  connection 0.5 s after the return, where the stream in flight waited
+  30 s). A gap shorter than the path idle timeout, or a Warren path lost
+  while the relay kept carrying, reports and restarts nothing. The crate
+  documentation lists what the application does with either.
+
 - `MultihopError::is_drain_refusal` and `SdkError::is_drain_refusal`: whether
   a node of the circuit closed the dial with the exit's drain code, at any
   step. A pinned proxy whose dial an exit refuses this way reads the signed

@@ -100,14 +100,15 @@
 //! every lookup is a hash lookup, nothing awaits under the keeper's lock, and
 //! a peer's state, its control connections included, goes with its entry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, WeakConnectionHandle,
+    AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, PathId,
+    WeakConnectionHandle,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
@@ -117,6 +118,7 @@ use tokio::time::Instant;
 
 use crate::addr::{is_forwarded_addr, parse_warren_addr, warren_addrs, warren_transport_addr};
 use crate::bucket::Bucket;
+use crate::endpoint::RESTART_AFTER_GAP;
 use crate::ingress::Ingress;
 use crate::probe::{ProbeKit, Verdict, call_in, reaches};
 use crate::routes::Routes;
@@ -271,6 +273,135 @@ pub(crate) const CALL_IN_WORST_CASE: Duration = TICK
 /// [`LOSS_STEP_CAP`], so a keeper that stalls for S seconds adds one second
 /// for it.
 pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(8);
+
+/// How long a connection must have heard nothing on any path when its Warren
+/// path idles out for the loss to count as a silent gap: one and a half
+/// keep-alive intervals, which every open path sends, the relay one included,
+/// while it carries anything.
+const SILENCE: Duration = match crate::PATH_KEEP_ALIVE.checked_mul(3) {
+    Some(three) => match three.checked_div(2) {
+        Some(silence) => silence,
+        None => Duration::ZERO,
+    },
+    None => Duration::ZERO,
+};
+/// The smoothed RTT from which an idled Warren path still drained by noq
+/// counts as one an acknowledgement across the gap reached: one RTT sample of
+/// at least the path idle timeout moves the smoothed RTT by an eighth of it.
+/// A path in use never reads that high on a tunnel that carries QUIC.
+const STALL_RTT_FLOOR: Duration = match crate::PATH_IDLE_TIMEOUT.checked_div(8) {
+    Some(floor) => floor,
+    None => Duration::ZERO,
+};
+/// Connections restarted after a gap whose application has not learnt it
+/// yet, across all peers.
+const MAX_RESTARTED: usize = MAX_PEERS;
+
+/// How long a stream whose bytes were in flight on a Warren path that idled
+/// out in a silent gap may wait for them once the connection is back on
+/// Warren: noq resends them only when that path's drain ends, three of its
+/// probe timeouts (`srtt + 4 rttvar` each) after the peer's abandonment of it
+/// arrived, and an acknowledgement that crossed the gap is one RTT sample `S`
+/// of about the time since the connection last heard anything. One sample
+/// leaves `srtt = 7/8 srtt0 + S/8` and `rttvar = 3/4 rttvar0 + |srtt0 - S|/4`,
+/// so with the RTT before the gap small beside `S` the drain is
+/// `3 x (S/8 + S) = 27/8 S`, about 3.4 times the silence (136.8 s after a
+/// 40 s gap, measured in process). `silence` is that time. `srtt` is the
+/// idled path's smoothed RTT when noq still drains it, which iroh exposes
+/// (its RTT variance it does not): `S = 8 srtt`, the same drain, `27 srtt`.
+/// The larger of the two figures.
+pub(crate) fn stall_bound(silence: Duration, srtt: Option<Duration>) -> Duration {
+    let from_silence = silence.saturating_mul(27) / 8;
+    let from_rtt = srtt
+        .filter(|srtt| *srtt >= STALL_RTT_FLOOR)
+        .map_or(Duration::ZERO, |srtt| srtt.saturating_mul(27));
+    from_silence.max(from_rtt)
+}
+
+/// The id of `conn`'s selected path when it is a Warren one.
+fn selected_warren(conn: &Connection) -> Option<PathId> {
+    conn.paths()
+        .iter()
+        .find(|path| {
+            path.is_selected() && tier_of_transport_addr(path.remote_addr()) == Tier::Warren
+        })
+        .map(|path| path.id())
+}
+
+/// A Warren path a connection lost in a silent gap.
+#[derive(Clone, Copy)]
+struct Lost {
+    path: PathId,
+    /// When the connection last heard anything before the gap.
+    heard: Instant,
+}
+
+/// One application connection, and what its Warren paths did.
+struct AppConn {
+    handle: WeakConnectionHandle,
+    /// The Warren path last seen selected on it.
+    warren: Option<PathId>,
+    /// Datagrams it has received, and when that count last moved.
+    received: u64,
+    heard: Instant,
+    /// The first Warren path it lost in the current silent gap.
+    lost: Option<Lost>,
+    /// A return the application has not taken yet: how long a stream with
+    /// bytes in flight on the idled path may wait.
+    stalled: Option<Duration>,
+}
+
+impl AppConn {
+    fn new(handle: WeakConnectionHandle, now: Instant) -> Self {
+        Self {
+            handle,
+            warren: None,
+            received: 0,
+            heard: now,
+            lost: None,
+            stalled: None,
+        }
+    }
+
+    /// One tick's look at `conn`. Its selected Warren path leaving the path
+    /// list (iroh lists open paths only) while the connection heard nothing
+    /// on any path for [`SILENCE`] is a Warren path idled out in a silent
+    /// gap: the bytes in flight on it wait for noq's drain of it, or for
+    /// another path to carry them, and the relay rides the same tunnel. Once
+    /// the connection is on a Warren path again, `Some(stall)`, once per
+    /// gap ([`stall_bound`]). A Warren path lost while the relay still
+    /// carried, or a gap shorter than the path idle timeout, reports
+    /// nothing.
+    fn observe(&mut self, conn: &Connection, now: Instant) -> Option<Duration> {
+        let received = conn.stats().udp_rx.datagrams;
+        let quiet = now.saturating_duration_since(self.heard);
+        if received != self.received {
+            self.received = received;
+            self.heard = now;
+        }
+        if let Some(path) = self.warren
+            && !conn.paths().iter().any(|listed| listed.id() == path)
+        {
+            self.warren = None;
+            if quiet >= SILENCE && self.lost.is_none() {
+                self.lost = Some(Lost {
+                    path,
+                    heard: now.checked_sub(quiet).unwrap_or(now),
+                });
+            }
+        }
+        let selected = selected_warren(conn);
+        if selected.is_some() {
+            self.warren = selected;
+        }
+        selected?;
+        let lost = self.lost.take()?;
+        Some(stall_bound(
+            now.saturating_duration_since(lost.heard),
+            conn.rtt(lost.path),
+        ))
+    }
+}
 
 /// Decides which endpoint ids may introduce themselves.
 pub(crate) type IntroductionPolicy = Arc<dyn Fn(EndpointId) -> bool + Send + Sync>;
@@ -463,7 +594,7 @@ struct Peer {
     /// The application dialed this peer (rather than only accepting it).
     dialed: bool,
     /// Application connections (never the control ones).
-    app: Vec<WeakConnectionHandle>,
+    app: Vec<AppConn>,
     /// The Warren address iroh knows the peer under: the one the application
     /// gave. Routed to `proven` by the transport.
     name: Option<SocketAddrV4>,
@@ -611,12 +742,12 @@ impl Peer {
 
     fn live_app(&mut self) -> Vec<Connection> {
         // A closed connection can still be upgraded while a handle lingers.
-        self.app
-            .retain(|c| c.upgrade().is_some_and(|c| c.close_reason().is_none()));
-        self.app
-            .iter()
-            .filter_map(WeakConnectionHandle::upgrade)
-            .collect()
+        self.app.retain(|c| {
+            c.handle
+                .upgrade()
+                .is_some_and(|c| c.close_reason().is_none())
+        });
+        self.app.iter().filter_map(|c| c.handle.upgrade()).collect()
     }
 }
 
@@ -687,6 +818,9 @@ struct State {
     retired: HashMap<EndpointId, (Budgets, Instant)>,
     /// Application connects in flight through the endpoint, per peer.
     connecting: HashMap<EndpointId, usize>,
+    /// Connections this endpoint closed to restart them after a gap, until
+    /// the application learns it or drops them.
+    restarted: VecDeque<WeakConnectionHandle>,
 }
 
 impl Default for State {
@@ -699,6 +833,7 @@ impl Default for State {
             aimed: Shared::new(AIMED_BURST_GLOBAL, AIMED_PER_SECOND),
             retired: HashMap::new(),
             connecting: HashMap::new(),
+            restarted: VecDeque::new(),
         }
     }
 }
@@ -1000,7 +1135,7 @@ impl Keeper {
             let mut state = self.state();
             match state.entry(id, conn.side().is_client(), &mut effects) {
                 Some(peer) => {
-                    peer.app.push(handle);
+                    peer.app.push(AppConn::new(handle, Instant::now()));
                     peer.announce_pending = true;
                     peer.last_useful = Instant::now();
                     true
@@ -1220,8 +1355,40 @@ impl Keeper {
         }
     }
 
-    /// Wakes each time a peer becomes rejoinable, or a peer that was let go
-    /// is forgotten.
+    /// The live application connections with `id` (for the tests).
+    #[cfg(test)]
+    pub(crate) fn app_connections_with(&self, id: EndpointId) -> Vec<Connection> {
+        self.state()
+            .peers
+            .get_mut(&id)
+            .map(Peer::live_app)
+            .unwrap_or_default()
+    }
+
+    /// Takes what the application has yet to learn of `conn`'s return after
+    /// a gap: its restart, or how long a stream in flight may wait.
+    pub(crate) fn take_return(&self, conn: &Connection) -> Option<crate::WarrenReturn> {
+        let id = conn.stable_id();
+        let same =
+            |handle: &WeakConnectionHandle| handle.upgrade().is_some_and(|c| c.stable_id() == id);
+        let mut state = self.state();
+        if let Some(at) = state.restarted.iter().position(same) {
+            state.restarted.remove(at);
+            return Some(crate::WarrenReturn::Restarted);
+        }
+        let peer = state.peers.get_mut(&conn.remote_id())?;
+        let stall = peer
+            .app
+            .iter_mut()
+            .find(|c| same(&c.handle))?
+            .stalled
+            .take()?;
+        Some(crate::WarrenReturn::Stalled { stall })
+    }
+
+    /// Wakes each time a peer becomes rejoinable, a peer that was let go is
+    /// forgotten, or a connection came back on Warren after a gap that
+    /// idled its path out ([`Self::take_return`]).
     pub(crate) fn watch_rejoin(&self) -> watch::Receiver<u64> {
         self.rejoin.subscribe()
     }
@@ -1481,6 +1648,9 @@ pub(crate) struct KeeperTask {
     /// Whether this endpoint calls in (off only for the tests that play a
     /// peer of an earlier version).
     pub(crate) calls_in: bool,
+    /// Whether a connection that came back on Warren with a long drain to
+    /// wait is closed for the application to connect again.
+    pub(crate) restarts_after_gap: bool,
 }
 
 /// Counts a probe endpoint as closing until dropped.
@@ -1809,6 +1979,7 @@ impl KeeperTask {
         }
         let mut idle = Vec::new();
         let mut rejoined = false;
+        let mut restart: Vec<Connection> = Vec::new();
         let mut plan: Vec<(EndpointId, Job)> = Vec::new();
         let mut asks: Vec<Ask> = Vec::new();
         let mut effects = Effects::default();
@@ -1839,6 +2010,20 @@ impl KeeperTask {
                         idle.push(*id);
                     }
                     continue;
+                }
+                for tracked in &mut peer.app {
+                    let Some(conn) = tracked.handle.upgrade() else {
+                        continue;
+                    };
+                    let Some(stall) = tracked.observe(&conn, now) else {
+                        continue;
+                    };
+                    rejoined = true;
+                    if self.restarts_after_gap {
+                        restart.push(conn);
+                    } else {
+                        tracked.stalled = Some(stall);
+                    }
                 }
                 let control = peer.controls.live().cloned();
                 let control = control.as_ref();
@@ -2019,6 +2204,18 @@ impl KeeperTask {
                 }
             }
             plan.extend(grant(state, asks, now));
+            state.restarted.retain(|c| c.upgrade().is_some());
+            for conn in &restart {
+                if state.restarted.len() == MAX_RESTARTED {
+                    state.restarted.pop_front();
+                }
+                state.restarted.push_back(conn.weak_handle());
+            }
+        }
+        // Closed after the lock, and recorded before the watch moves, so a
+        // waiter that wakes finds the restart.
+        for conn in restart {
+            conn.close(RESTART_AFTER_GAP.into(), b"restart after gap");
         }
         if rejoined {
             self.keeper.rejoin.send_modify(|n| *n = n.wrapping_add(1));

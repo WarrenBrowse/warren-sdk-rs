@@ -107,10 +107,12 @@ pub(crate) async fn with_held_test_relay(
 /// A peer whose relay leg the returned controls stall (see [`RelayLeg`]).
 /// The relay connection rides the tunnel, so a gap that takes the Warren path
 /// takes the relay leg with it.
+/// Its builder `customize` adjusts before it binds.
 pub(crate) async fn peer_with_stalling_relay(
     net: &SimNet,
     exit: Ipv4Addr,
     map: &RelayMap,
+    customize: impl FnOnce(crate::WarrenEndpointBuilder) -> crate::WarrenEndpointBuilder,
 ) -> (Peer, RelayLeg) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let leg = RELAY_LEG_DELAY;
@@ -119,15 +121,13 @@ pub(crate) async fn peer_with_stalling_relay(
     let (stall, stalled) = tokio::sync::watch::channel(Stall::default());
     let opened = Arc::new(AtomicU64::new(0));
     let (socket, handle) = net.socket(exit, true, FULL_BUDGET);
-    let ep = WarrenEndpoint::builder(socket)
+    let builder = WarrenEndpoint::builder(socket)
         .alpns(vec![ECHO.to_vec()])
         .test_relay_through_proxy(
             map.clone(),
             stalling_proxy(leg, stalled, Arc::clone(&opened)).await,
-        )
-        .bind()
-        .await
-        .expect("bind");
+        );
+    let ep = customize(builder).bind().await.expect("bind");
     (serve(ep, handle), RelayLeg { stall, opened })
 }
 
