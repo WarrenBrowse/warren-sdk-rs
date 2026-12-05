@@ -5539,8 +5539,8 @@ dependencies = [
 
 [[package]]
 name = "warren-quinn"
-version = "0.11.12-fork.17"
-source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.17#b12aca9c6aed9e59906c601aeab5306cd4f40f37"
+version = "0.11.12-fork.18"
+source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.18#eeb20b0244f0ced09f017984998c865ed7401e72"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -5558,8 +5558,8 @@ dependencies = [
 
 [[package]]
 name = "warren-quinn-proto"
-version = "0.11.19-fork.17"
-source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.17#b12aca9c6aed9e59906c601aeab5306cd4f40f37"
+version = "0.11.19-fork.18"
+source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.18#eeb20b0244f0ced09f017984998c865ed7401e72"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -5581,8 +5581,8 @@ dependencies = [
 
 [[package]]
 name = "warren-quinn-udp"
-version = "0.6.1-fork.17"
-source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.17#b12aca9c6aed9e59906c601aeab5306cd4f40f37"
+version = "0.6.1-fork.18"
+source = "git+https://github.com/WarrenBrowse/warren-quinn.git?tag=v0.11.19-fork.18#eeb20b0244f0ced09f017984998c865ed7401e72"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -5590,7 +5590,7 @@ dependencies = [
  "parking_lot",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
