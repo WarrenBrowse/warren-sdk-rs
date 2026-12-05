@@ -369,8 +369,8 @@ impl AppConn {
     /// gap: the bytes in flight on it wait for noq's drain of it, whichever
     /// path carries the connection afterwards (the relay rides the same
     /// tunnel, and on real exits the connection sometimes comes back on it
-    /// alone). Once the connection hears again on a selected path, Warren or
-    /// the relay, `Some(stall)`, once per gap ([`stall_bound`]). A Warren path
+    /// alone). Once the connection hears again, on Warren or the relay,
+    /// `Some(stall)`, once per gap ([`stall_bound`]). A Warren path
     /// lost while the relay still carried, or a gap shorter than the path
     /// idle timeout, reports nothing.
     fn observe(&mut self, conn: &Connection, now: Instant) -> Option<Duration> {
@@ -396,7 +396,10 @@ impl AppConn {
         if selected.is_some() {
             self.warren = selected;
         }
-        if !heard || !conn.paths().iter().any(|path| path.is_selected()) {
+        // Hearing again is the return: on real exits and in the tests the
+        // relay can carry a connection whose selection iroh cleared with the
+        // idled Warren path and never set again.
+        if !heard {
             return None;
         }
         let lost = self.lost.take()?;

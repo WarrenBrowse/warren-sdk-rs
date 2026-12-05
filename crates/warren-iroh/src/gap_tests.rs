@@ -390,15 +390,9 @@ async fn a_return_on_the_relay_alone_is_reported_too() {
         _rest: Box::new((relay, a_leg, b_leg)),
     };
 
-    let returned = tokio::time::timeout(RELAY_RETURN_BOUND, async {
-        loop {
-            if let Some(found) = first_return(&conn, &kept).await {
-                return found;
-            }
-        }
-    })
-    .await
-    .expect("the return on the relay is reported");
+    let returned = tokio::time::timeout(RELAY_RETURN_BOUND, kept.a.ep.warren_returned(&conn))
+        .await
+        .expect("the return on the relay is reported");
     assert!(
         matches!(returned, WarrenReturn::Stalled { .. }),
         "reported {returned:?}"
@@ -406,7 +400,10 @@ async fn a_return_on_the_relay_alone_is_reported_too() {
     assert!(!is_warren_direct(&conn), "the connection is on the relay");
 }
 
-/// How long the relay takes to carry again once its leg is back: its client
-/// finds the connection the gap left stuck dead after its ping (15 s) and
-/// pong (5 s) timeouts and dials a new one.
-const RELAY_RETURN_BOUND: Duration = Duration::from_secs(30);
+/// How long the relay takes to carry again once its leg is back, from iroh
+/// 1.5's relay client (`socket/transports/relay/actor.rs`): it finds the
+/// connection the gap left stuck dead one ping interval and one send timeout
+/// after its last ping (15 s each), may have a dial into the stalled leg
+/// waiting out its connect timeout (10 s), and redials after a backoff of at
+/// most 16 s.
+const RELAY_RETURN_BOUND: Duration = Duration::from_secs(15 + 15 + 10 + 16);
