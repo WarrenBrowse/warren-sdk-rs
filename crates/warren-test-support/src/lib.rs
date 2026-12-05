@@ -969,13 +969,20 @@ pub async fn spawn_draining_multihop_exit(
             };
             spawned.accepts.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
-                if let Ok((_send, mut recv)) = conn.accept_bi().await {
+                // The send half outlives the close, as on a real exit: quinn
+                // finishes a send stream dropped before `close`, and a client
+                // that reads that empty reply ahead of the close decodes it
+                // instead of seeing the drain code.
+                let mut send_half = None;
+                if let Ok((send, mut recv)) = conn.accept_bi().await {
+                    send_half = Some(send);
                     let _ = recv.read_to_end(65536).await;
                 }
                 conn.close(
                     quinn::VarInt::from_u32(warrenguard_multihop::WARREN_MH_DRAINING),
                     &[],
                 );
+                drop(send_half);
             });
         }
     });
