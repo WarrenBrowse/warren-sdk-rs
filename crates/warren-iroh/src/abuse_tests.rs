@@ -730,7 +730,8 @@ async fn a_peer_cannot_aim_our_call_ins_off_its_exit_nor_hurry_them() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
     let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
-    let c = peer(&net, EXIT_2, FULL_BUDGET, Some(&map)).await;
+    // c's first connection must start on Warren (see `with_held_test_relay`).
+    let c = peer_with_held_relay(&net, EXIT_2, &map).await;
     a.ep.endpoint().online().await;
     let conn = c.ep.connect(a.ep.addr(), ECHO).await.expect("connect");
     assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);

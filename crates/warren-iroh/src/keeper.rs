@@ -821,6 +821,12 @@ struct State {
     /// Connections this endpoint closed to restart them after a gap, until
     /// the application learns it or drops them.
     restarted: VecDeque<WeakConnectionHandle>,
+    /// The latest announcement of each peer whose application connection had
+    /// not registered yet when it arrived, and when it did: applied when the
+    /// connection registers, within [`PENDING_HOLD`], like the control
+    /// connection that carried it. The sender counts it delivered once it is
+    /// acknowledged and does not send it again until something changes.
+    early: HashMap<EndpointId, (Option<SocketAddrV4>, Instant)>,
 }
 
 impl Default for State {
@@ -834,6 +840,7 @@ impl Default for State {
             retired: HashMap::new(),
             connecting: HashMap::new(),
             restarted: VecDeque::new(),
+            early: HashMap::new(),
         }
     }
 }
@@ -1145,6 +1152,12 @@ impl Keeper {
         };
         self.apply(effects);
         if registered {
+            let early = self.state().early.remove(&id);
+            if let Some((addr, at)) = early
+                && at.elapsed() < PENDING_HOLD
+            {
+                self.apply_announce(id, addr);
+            }
             let commands = self.commands.clone();
             tokio::spawn(async move {
                 let _ = watched.closed().await;
@@ -1177,17 +1190,39 @@ impl Keeper {
     fn on_announce(&self, from: EndpointId, addr: Option<SocketAddrV4>) {
         self.received
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.apply_announce(from, addr);
+    }
+
+    /// Applies a peer's announcement, or keeps it until the peer's
+    /// application connection registers.
+    fn apply_announce(&self, from: EndpointId, addr: Option<SocketAddrV4>) {
         let mut effects = Effects::default();
         {
             let mut state = self.state();
             let taken = addr.is_some_and(|a| state.claims.get(&a).is_some_and(|o| *o != from));
-            let Some(peer) = state.peers.get_mut(&from) else {
-                return;
-            };
-            if peer.live_app().is_empty() || addr.is_some_and(|a| !is_forwarded_addr(a)) || taken {
+            if addr.is_some_and(|a| !is_forwarded_addr(a)) || taken {
                 return;
             }
             let now = Instant::now();
+            let registered = state
+                .peers
+                .get_mut(&from)
+                .is_some_and(|peer| !peer.live_app().is_empty());
+            if !registered {
+                // Its application connection is still on its way: kept for
+                // it, in a table as small as the one its control connection
+                // waits in.
+                state
+                    .early
+                    .retain(|_, (_, at)| now.saturating_duration_since(*at) < PENDING_HOLD);
+                if state.early.contains_key(&from) || state.early.len() < MAX_PENDING {
+                    state.early.insert(from, (addr, now));
+                }
+                return;
+            }
+            let Some(peer) = state.peers.get_mut(&from) else {
+                return;
+            };
             peer.last_useful = now;
             peer.announced = addr;
             if addr.is_some() {

@@ -19,7 +19,7 @@ use crate::keeper::{CALL_IN_NO_ADDRESS_LIMIT, Message};
 use crate::sim::{FULL_BUDGET, SimHandle, SimNet};
 use crate::tests::{
     ECHO, EXIT_1, EXIT_2, EXIT_3, Echo, Peer, echo_once, keep_talking, knows_address, peer,
-    peer_with, peer_with_held_relay, relay, settled, wait_until,
+    peer_with, peer_with_held_relay, relay, selected, settled, wait_until,
 };
 use crate::{IngressPolicy, PATH_ALPN, WarrenTransport, is_warren_direct, warren_transport_addr};
 
@@ -203,11 +203,61 @@ async fn an_id_the_introduction_policy_refuses_gets_no_call_in() {
     );
 }
 
+/// An announcement a peer's keeper sends on its control connection before our
+/// side registered the peer's application connection (it sends it as soon as
+/// its warm-up control connection is up, and the application connection
+/// follows) is applied once that connection registers: the peer counts it
+/// delivered once it is acknowledged, and sends it again only when something
+/// changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_announcement_that_arrives_before_the_application_connection_is_applied_once_it_registers()
+ {
+    let (map, _relay) = relay().await;
+    let net = SimNet::new();
+    let a = peer_with(&net, EXIT_1, FULL_BUDGET, Some(&map), |builder| {
+        builder.ingress(IngressPolicy::Open)
+    })
+    .await;
+    a.ep.endpoint().online().await;
+    let c = bare(&net, EXIT_2, &map).await;
+    c.ep.online().await;
+    // Over Warren, as a keeper's warm-up dials it, so the application
+    // connection that follows starts on Warren too.
+    let warren_only = EndpointAddr::from_parts(
+        a.ep.id(),
+        [warren_transport_addr(a.ep.warren_addr().expect("dialable"))],
+    );
+    let control =
+        c.ep.connect(warren_only, PATH_ALPN)
+            .await
+            .expect("c's control connection");
+    crate::abuse_tests::send(&control, &Message::Announce(Some(c.addr))).await;
+    assert!(
+        a.ep.announcements_applied().is_empty(),
+        "nothing applied before the application connection"
+    );
+
+    let (_conn, _seen) = talking_over_warren(&c, &a).await;
+    let cid = c.ep.id();
+    assert!(
+        wait_until(Duration::from_secs(5), || a
+            .ep
+            .announcements_applied()
+            .contains(&(cid, Some(c.addr))))
+        .await,
+        "the announcement that came first was applied: {:?}",
+        a.ep.announcements_applied()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_endpoint_whose_application_turned_the_call_in_off_never_calls_in() {
     let (map, _relay) = relay().await;
     let net = SimNet::new();
-    let a = peer(&net, EXIT_1, FULL_BUDGET, Some(&map)).await;
+    // The dialer's first connection must start on Warren: one that starts on
+    // the relay never gets a Warren path from iroh 1.5, and on a loaded host
+    // the relay leg can win the race (see `with_held_test_relay`).
+    let a = peer_with_held_relay(&net, EXIT_1, &map).await;
     let b = peer_with(&net, EXIT_2, FULL_BUDGET, Some(&map), |builder| {
         builder.call_in(false)
     })
@@ -234,6 +284,11 @@ async fn an_endpoint_whose_application_turned_the_call_in_off_never_calls_in() {
         b.ep.call_ins_started().is_empty(),
         "{} call-ins from an endpoint built without them",
         b.ep.call_ins_started().len()
+    );
+    assert!(
+        !is_warren_direct(&conn),
+        "nothing else brought the connection back: {:?}",
+        selected(&conn)
     );
 }
 

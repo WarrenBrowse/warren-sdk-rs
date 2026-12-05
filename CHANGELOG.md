@@ -549,6 +549,27 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- `warren-iroh`: an announcement a peer's keeper sent on its control
+  connection before this side had registered the peer's application
+  connection was dropped, while the sender counted it delivered (it was
+  acknowledged) and never sent it again. The keeper sends it as soon as its
+  warm-up control connection is up and the application connection registers
+  about a round trip later, so on a loaded host an accepted peer's address was
+  sometimes never learnt: neither proven nor called in to until the peer's
+  address changed. The latest such announcement is now kept, for the 5 s an
+  early control connection waits and in a table of the same 16 entries, and
+  applied when the application connection registers. It was the flaky
+  `a_peer_cannot_aim_our_call_ins_off_its_exit_nor_hurry_them` (no
+  announcement applied in 40 s, 1 of 40 runs at 16 tests on 2 CPUs). The
+  other flaky test, `an_endpoint_whose_application_turned_the_call_in_off_never_calls_in`,
+  failed in its setup in 3 of 192 loaded runs: once logged at the wait for
+  the first connection to start on Warren, twice before the first diagnostic
+  line, which the wait for the listener to learn the dialer's address (the
+  race above) also precedes. Its dialer now holds the relay leg as the other
+  dialers that must start on Warren do, and its assertion that nothing else
+  brings the connection back, which held in every run that reached it, is
+  restored.
+
 - `warren-iroh`: a connection outlives a gap of the tunnel that silences
   every path (the relay rides the same tunnel) for up to five minutes
   (`CONNECTION_IDLE_TIMEOUT`, held only when both peers run it), where QUIC's
