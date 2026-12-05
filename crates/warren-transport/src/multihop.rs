@@ -652,6 +652,9 @@ pub struct MultihopClientTunnel {
     /// The session this leg joins, presented verbatim instead of walking a
     /// stack. Set via [`Self::joining`].
     join: Option<Join>,
+    /// The address an independent token dial names. Set via
+    /// [`Self::resuming`].
+    resume: Option<Ipv4Addr>,
     /// When a session admitted on a token sends its lease refresh requests.
     /// Set via [`Self::with_lease_refresh_schedule`].
     lease_schedule: LeaseRefreshSchedule,
@@ -703,6 +706,7 @@ impl MultihopClientTunnel {
             session_tokens: None,
             admission: SessionAdmission::default(),
             join: None,
+            resume: None,
             lease_schedule: LeaseRefreshSchedule::PRODUCTION,
             exits_predating_token_detail: std::sync::Mutex::default(),
             exits_predating_dated_setup: std::sync::Mutex::default(),
@@ -796,6 +800,24 @@ impl MultihopClientTunnel {
             admission: session.admission().clone(),
             address: session.assigned_ipv4(),
         });
+        self
+    }
+
+    /// Names `address` in the setup of an independent token dial instead of
+    /// asking for an address no live session of the serial holds: the address
+    /// the client's previous session on this exit was placed on.
+    ///
+    /// An exit admits a setup on a live serial only when it names an address
+    /// that serial's session holds, and places it there, with every forwarded
+    /// port bound to that address: a client back on its predecessor's serial
+    /// (a restart on a kept token rotation, a redial after a silence the exit
+    /// has not timed out yet) gets its address and its public ports at once.
+    /// A setup on another serial naming that address is placed afresh. The
+    /// wallet-signed request never names it: that key is the same for every
+    /// session of the account, two of which must never share an address.
+    #[must_use]
+    pub fn resuming(mut self, address: Ipv4Addr) -> Self {
+        self.resume = Some(address);
         self
     }
 
@@ -1000,8 +1022,10 @@ impl MultihopClientTunnel {
             };
         }
         // An independent session: never co-housed on an address another live
-        // session of this serial or wallet holds on the exit.
+        // session of this serial or wallet holds on the exit, unless a token
+        // dial resumes the address its own predecessor held.
         let placement = Some(Ipv4Addr::UNSPECIFIED);
+        let token_placement = Some(self.resume.unwrap_or(Ipv4Addr::UNSPECIFIED));
         let stack = self
             .session_tokens
             .as_ref()
@@ -1016,7 +1040,7 @@ impl MultihopClientTunnel {
             else {
                 continue;
             };
-            match self.connect_on_token(&target, token, placement).await {
+            match self.connect_on_token(&target, token, token_placement).await {
                 Ok(session) => return Ok(session.admitted_on(Admission::on_token(*token, hold))),
                 // A refusal spends nothing: release the token and lead the
                 // next dial with the next one.
@@ -1319,7 +1343,7 @@ impl MultihopClientTunnel {
         // wire is unchanged until exits publish PQ descriptors.
         #[cfg(feature = "pq-hpke")]
         let inner = MultiHopClient::from_established_connection_pq(
-            endpoint,
+            endpoint.clone(),
             conn.clone(),
             ExitId::from_bytes(exit_id),
             &exit_x25519,
@@ -1330,7 +1354,7 @@ impl MultihopClientTunnel {
         .map_err(map_engine_err)?;
         #[cfg(not(feature = "pq-hpke"))]
         let inner = MultiHopClient::from_established_connection(
-            endpoint,
+            endpoint.clone(),
             conn.clone(),
             ExitId::from_bytes(exit_id),
             &exit_x25519,
@@ -1402,6 +1426,7 @@ impl MultihopClientTunnel {
             metrics: Arc::new(MultihopMetrics::tracking(&inner)),
             inner,
             conn,
+            endpoint,
             carrier,
             assignment,
             drain_tx: tokio::sync::watch::channel(None).0,
@@ -1667,6 +1692,9 @@ pub struct MultihopSession {
     // handle), for `Self::connection`'s `&self -> &Connection` borrow contract:
     // the engine only exposes to-be-cloned or higher-level accessors.
     conn: quinn::Connection,
+    /// The endpoint `conn` was dialed on, this session's alone: its idle
+    /// point is the moment the session's close has left.
+    endpoint: quinn::Endpoint,
     /// Which leg of the UDP/TCP dial race produced `conn`. Fixed for the session:
     /// a carrier change means a fresh dial, so it is recorded once here rather
     /// than re-derived (quinn cannot tell the two apart, the carrier presents a
@@ -1990,6 +2018,21 @@ impl MultihopSession {
         self.inner.force_close_for_reconnect();
     }
 
+    /// Ends the session at the exit now: closes the connection and waits, at
+    /// most `budget`, until its close has left. Returns whether it left in
+    /// time. An exit learns that a client vanished without a close only at
+    /// the idle timeout, and frees what the session held (its inner address,
+    /// its forwarded ports) only after the orphan reaper's grace on top.
+    pub async fn close_gracefully(&self, budget: std::time::Duration) -> bool {
+        self.conn.close(
+            quinn::VarInt::from_u32(CLIENT_CLOSED_CODE),
+            b"client-closed",
+        );
+        tokio::time::timeout(budget, self.endpoint.wait_idle())
+            .await
+            .is_ok()
+    }
+
     /// Sends one path-MTU-sized DAITA padding datagram: the migration
     /// watchdog's in-tunnel liveness probe (any answer bumps the session's
     /// received-datagram counter).
@@ -2140,6 +2183,10 @@ impl warrenguard_pump::idle_cover::CoverSink for MultihopSession {
     }
 }
 
+/// The application code of a session its client ended on purpose: the
+/// generic "no error" code, which an exit reads as an ordinary close.
+const CLIENT_CLOSED_CODE: u32 = 0;
+
 impl Drop for MultihopSession {
     fn drop(&mut self) {
         // A detached metrics handle outlives the engine: leave it the
@@ -2160,7 +2207,7 @@ impl MultihopSession {
         exit_x25519: [u8; 32],
     ) -> Self {
         let inner = MultiHopClient::from_established_connection(
-            endpoint,
+            endpoint.clone(),
             conn.clone(),
             ExitId::from_bytes(exit_id),
             &exit_x25519,
@@ -2172,6 +2219,7 @@ impl MultihopSession {
             metrics: Arc::new(MultihopMetrics::tracking(&inner)),
             inner,
             conn,
+            endpoint,
             // The test constructor dials plain UDP QUIC, never the carrier.
             carrier: Carrier::Udp,
             assignment: IpAssignment::placeholder_for_test(),

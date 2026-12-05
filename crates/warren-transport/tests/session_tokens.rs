@@ -404,6 +404,36 @@ async fn an_independent_dial_asks_for_an_address_no_other_session_holds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_resuming_token_dial_names_the_address_its_predecessor_held_and_the_wallet_never_does() {
+    // A client back after its session died without a close (a killed process,
+    // a tunnel silent past its patience) names the address its predecessor
+    // held: on the predecessor's own serial the exit places it there, with the
+    // forwarded ports bound to it. The wallet request is one key for every
+    // session of the account, so it never names one.
+    let (addr, keys, exit) = exit().await;
+    let held = std::net::Ipv4Addr::new(10, 66, 4, 7);
+
+    dial(
+        &tunnel()
+            .with_session_tokens(Arc::new(StaticTokens::new(vec![token(1)])))
+            .resuming(held),
+        addr,
+        &keys,
+    )
+    .await
+    .expect("admitted on a token");
+    dial(&tunnel().resuming(held), addr, &keys)
+        .await
+        .expect("admitted on the wallet");
+
+    assert_eq!(
+        exit.placements(),
+        [Some(held.octets()), Some([0, 0, 0, 0])],
+        "the token dial names its predecessor's address, the wallet dial an independent start"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_joining_leg_asks_for_its_session_address() {
     let (addr, keys, exit) = exit().await;
     let first = dial(
