@@ -192,10 +192,19 @@ jobs:
           token: ${{ secrets.ENGINE_TOKEN }}
       # The version rust-toolchain.toml pins: that file overrides whatever
       # toolchain this step makes the default, so the target has to be added
-      # to the pinned one.
+      # to the pinned one. Never this action on the Mac: it runs `rustup
+      # default`, and the runners of that Mac share one ~/.rustup, so it would
+      # move every other job's toolchain; the script installs the file's
+      # toolchain and exports it to every later step instead
+      # (scripts/ci/rust_toolchain.sh).
       - uses: dtolnay/rust-toolchain@1.91.0
+        if: runner.os != 'macOS'
         with:
           targets: ${{ matrix.target }}
+      - name: Rust toolchain (rust-toolchain.toml, never the shared default)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/ci/rust_toolchain.sh . --targets ${{ matrix.target }}
       - name: Install musl toolchain
         if: contains(matrix.target, 'musl')
         shell: bash

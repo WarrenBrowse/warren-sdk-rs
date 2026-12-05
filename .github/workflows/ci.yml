@@ -107,9 +107,18 @@ jobs:
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
+      # Never dtolnay/rust-toolchain on the Mac: it runs `rustup default`, and
+      # the runners of that Mac share one ~/.rustup, so it would move every
+      # other job's toolchain. The script installs the rust-toolchain.toml
+      # toolchain and exports it to every later step instead
+      # (scripts/ci/rust_toolchain.sh).
       - uses: dtolnay/rust-toolchain@1.91.0
+        if: runner.os != 'macOS'
         with:
           components: clippy
+      - name: Rust toolchain (rust-toolchain.toml, never the shared default)
+        if: runner.os == 'macOS'
+        run: bash scripts/ci/rust_toolchain.sh . --components clippy
       # --locked refuses to mutate Cargo.lock (CI reproducibility: the frozen
       # golden vectors must resolve against the exact transitive crates).
       # --all-features also lints the privileged per-OS datapath behind the
@@ -148,7 +157,16 @@ jobs:
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
+      # Never dtolnay/rust-toolchain on the Mac: it runs `rustup default`, and
+      # the runners of that Mac share one ~/.rustup, so it would move every
+      # other job's toolchain. The script installs the rust-toolchain.toml
+      # toolchain and exports it to every later step instead
+      # (scripts/ci/rust_toolchain.sh).
       - uses: dtolnay/rust-toolchain@1.91.0
+        if: runner.os != 'macOS'
+      - name: Rust toolchain (rust-toolchain.toml, never the shared default)
+        if: runner.os == 'macOS'
+        run: bash scripts/ci/rust_toolchain.sh .
       # Hosted leg only: the header says why never on the macOS runners.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
