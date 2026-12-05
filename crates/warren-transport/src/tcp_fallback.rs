@@ -58,7 +58,7 @@ pub(crate) async fn dial_quic_webpki_with_fallback(
     server_name: &str,
     exit_addr: SocketAddr,
     bind_local_ip: Option<SocketAddr>,
-    transport_config: Arc<quinn::TransportConfig>,
+    transport_config: Option<Arc<quinn::TransportConfig>>,
     socket_bypass: Option<warrenguard_socket_bypass::SocketBypass>,
     policy: &FallbackPolicy,
     cover: Option<CoverTls<'_>>,
@@ -119,7 +119,7 @@ pub(crate) async fn dial_quic_webpki_carrier_first(
     server_name: &str,
     exit_addr: SocketAddr,
     bind_local_ip: Option<SocketAddr>,
-    transport_config: Arc<quinn::TransportConfig>,
+    transport_config: Option<Arc<quinn::TransportConfig>>,
     socket_bypass: Option<warrenguard_socket_bypass::SocketBypass>,
     policy: &FallbackPolicy,
     cover: Option<CoverTls<'_>>,
@@ -182,7 +182,7 @@ async fn dial_tcp_carrier_webpki(
     server_name: &str,
     peer: SocketAddr,
     cover: CoverTls<'_>,
-    transport_config: Arc<quinn::TransportConfig>,
+    transport_config: Option<Arc<quinn::TransportConfig>>,
 ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
     let tcp = TcpStream::connect(cover.addr).await?;
     let stream = connect_cover_tls(cover.domain, tcp, cover.client_config)
@@ -257,7 +257,7 @@ mod tests {
                     &cover_domain,
                     exit_addr,
                     None,
-                    crate::client::carrier_transport_config(None, false),
+                    None,
                     None,
                     &policy,
                     Some(cover),

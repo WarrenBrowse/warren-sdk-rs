@@ -1007,15 +1007,6 @@ impl MultihopClientTunnel {
         self
     }
 
-    /// The QUIC transport profile this dial runs: the caller's override as it
-    /// is, else the engine client profile for how the carrier socket is routed
-    /// and whether the cover driver replaces the keep-alive.
-    fn transport_profile(&self) -> std::sync::Arc<quinn::TransportConfig> {
-        self.transport_config.clone().unwrap_or_else(|| {
-            crate::client::carrier_transport_config(self.socket_bypass, self.idle_cover)
-        })
-    }
-
     /// The socket bypass pinned by [`Self::with_socket_bypass`], if any.
     #[must_use]
     pub fn socket_bypass(&self) -> Option<SocketBypass> {
@@ -1321,7 +1312,12 @@ impl MultihopClientTunnel {
             exit_id,
             exit_addr,
         } = *target;
-        let transport_config = self.transport_profile();
+        // An explicit override wins; else, when idle cover is on, use the
+        // keep-alive-disabled config so the cover driver replaces the beacon.
+        let transport_config = self.transport_config.clone().or_else(|| {
+            self.idle_cover
+                .then(|| crate::client::warren_transport_config_with_idle_cover(true))
+        });
 
         // In X.509 cover-domain mode, dial the cover domain as the SNI and
         // validate the relay's real X.509 chain via WebPKI (Mozilla roots),
@@ -2457,7 +2453,7 @@ mod real_exit_tests {
                 exit_rpk,
                 addr,
                 effective_bind(None, false, addr),
-                crate::client::carrier_transport_config(None, false),
+                None,
                 None,
             )
             .await
@@ -3082,44 +3078,6 @@ mod policy_tests {
                     if u64::from(ac.error_code) == u64::from(warrenguard_multihop::WARREN_MH_DRAINING)
             ),
             "the close must survive the mapping, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn a_dial_runs_the_callers_transport_override_as_it_is() {
-        let key = SigningKey::from_bytes(&[7u8; 32]);
-        let custom = crate::client::carrier_transport_config(None, false);
-        let tunnel = MultihopClientTunnel::new(key)
-            .with_idle_cover(true)
-            .with_transport_config(std::sync::Arc::clone(&custom));
-        assert!(
-            std::sync::Arc::ptr_eq(&custom, &tunnel.transport_profile()),
-            "an explicit transport config is used verbatim, idle cover included"
-        );
-    }
-
-    #[test]
-    fn a_dial_with_no_override_takes_the_profile_of_its_carrier() {
-        let floor = |tunnel: &MultihopClientTunnel| {
-            format!("{:?}", tunnel.transport_profile()).contains("initial_mtu: 1200")
-        };
-        let unpinned = MultihopClientTunnel::new(SigningKey::from_bytes(&[7u8; 32]));
-        assert!(
-            floor(&unpinned),
-            "the userland dial follows the host routing table, so it starts at the QUIC floor"
-        );
-        let pinned = MultihopClientTunnel::new(SigningKey::from_bytes(&[7u8; 32]))
-            .with_socket_bypass(SocketBypass::Fwmark(0x7761_7272));
-        assert_eq!(
-            format!("{:?}", pinned.transport_profile()),
-            format!(
-                "{:?}",
-                crate::client::carrier_transport_config(
-                    Some(SocketBypass::Fwmark(0x7761_7272)),
-                    false
-                )
-            ),
-            "a pinned dial keeps the pinned profile"
         );
     }
 

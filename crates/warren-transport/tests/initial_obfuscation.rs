@@ -6,7 +6,7 @@
 //! The obfuscation lives at the QUIC Initial layer, before any authentication,
 //! so this needs no exit, no wallet/secret and no privilege: a plain UDP "tap"
 //! that never speaks QUIC captures the client's first flight via the public
-//! `MultihopClientTunnel::connect` path (which applies `carrier_transport_config`
+//! `MultihopClientTunnel::connect` path (which applies `warren_transport_config`
 //! by default, shared by every Warren datapath). The padded Initial sits at the
 //! RFC 9000 floor (1200) so the datapath survives nested/reduced-MTU paths; at the
 //! floor the size alone no longer distinguishes the obfuscated Initial from a plain
@@ -37,7 +37,7 @@ async fn sdk_default_client_initial_is_padded_and_split() {
     let tap_addr: SocketAddr = tap.local_addr().expect("tap addr");
 
     // Public default path: no `with_transport_config`, so the connect applies
-    // the unpinned carrier profile (the obfuscated default). The x25519 / exit_id
+    // `warren_transport_config()` (the obfuscated default). The x25519 / exit_id
     // are dummies: the tap never speaks QUIC, so only the first flight is emitted.
     let tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
         .with_min_suite(warren_transport::KemSuite::Dhkem);
