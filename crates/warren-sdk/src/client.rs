@@ -380,17 +380,31 @@ impl WarrenClientBuilder {
 
     /// How the client's tunnels are admitted at the exit.
     ///
-    /// A client whose identity was built from a mnemonic or a seed presents the
-    /// wallet's anonymous session tokens (warren-core doc 64), so the exit
-    /// admits the session without learning the wallet. The default,
-    /// [`SessionAdmission::TokensOrWallet`], falls back to the wallet-signed
-    /// request when no token is admitted (none minted yet, or every one held
-    /// by another session of the wallet), which keeps a wallet shared by more
-    /// people than it has tokens in service.
-    /// [`SessionAdmission::TokensOnly`] never sends a request naming the
-    /// wallet: such a dial fails with
-    /// [`MultihopError::NoSessionToken`](warren_transport::MultihopError::NoSessionToken)
-    /// instead, and a supervised datapath retries it.
+    /// A client whose identity was built from a mnemonic or a seed (or that was
+    /// handed [`Self::session_blinding_key`]) presents the wallet's anonymous
+    /// session tokens (warren-core doc 64), so the exit admits the session
+    /// without learning the wallet.
+    ///
+    /// The default, [`SessionAdmission::TokensOnly`], never sends a request
+    /// naming the wallet. A dial with no token contacts no exit at all: it
+    /// fails with [`ClientError::NotSubscribed`](warren_api::ClientError::NotSubscribed)
+    /// when the issuer found the account without a subscription (fatal, see
+    /// [`WarrenClient::not_subscribed`]), with
+    /// [`ClientError::DeviceLimitReached`](warren_api::ClientError::DeviceLimitReached)
+    /// or [`ClientError::ClockSkew`](warren_api::ClientError::ClockSkew) when
+    /// the issuer refused for those, and otherwise with
+    /// [`MultihopError::NoSessionToken`](warren_transport::MultihopError::NoSessionToken),
+    /// which a supervised datapath retries. A client with no token source at
+    /// all (an identity without a seed and no blinding key) never sets up a
+    /// session under it.
+    ///
+    /// [`SessionAdmission::TokensOrWallet`] is an explicit opt-in: when no
+    /// token is admitted it sends the v6 wallet-signed `IpRequest`, which names
+    /// the wallet to the exit (on one hop the exit also sees this device's
+    /// address), and the exit then tells the API which exit that wallet is on.
+    /// The exits refuse that request since 2026-10-14 except for accounts the
+    /// API still admits in the wallet shape (an admin device limit), so it is
+    /// for operator tooling, never for a user's client.
     #[must_use]
     pub fn session_admission(mut self, admission: SessionAdmission) -> Self {
         self.session_admission = admission;
@@ -658,7 +672,9 @@ impl WarrenClient<()> {
             generation_store: Arc::new(InMemoryGenerationStore::default()),
             multihop_generation_store: Arc::new(InMemoryGenerationStore::default()),
             server_key_store: None,
-            session_admission: SessionAdmission::default(),
+            // Never the engine's default: it falls back to the request that
+            // names the wallet.
+            session_admission: SessionAdmission::TokensOnly,
             stand_aside: false,
             token_rotation: None,
             session_placement: None,
@@ -737,6 +753,30 @@ impl<T: HttpTransport> WarrenClient<T> {
             .tokens
             .as_ref()
             .is_some_and(crate::session_tokens::SessionTokens::device_limit_reached)
+    }
+
+    /// Whether the wallet's last session-token refresh found the account
+    /// without an active subscription: the issuer refused the current epoch's
+    /// tokens `not_subscribed`. A dial with no token then fails at once with
+    /// [`ClientError::NotSubscribed`](warren_api::ClientError::NotSubscribed),
+    /// which a supervisor stops on as
+    /// [`FatalCause::NotAuthorized`](warren_transport::FatalCause::NotAuthorized),
+    /// and no exit is contacted. The app says "this account has no active
+    /// subscription". Not sticky: a later refresh that mints (the user
+    /// subscribed) or that cannot reach the issuer clears it.
+    #[must_use]
+    pub fn not_subscribed(&self) -> bool {
+        self.auth
+            .tokens
+            .as_ref()
+            .is_some_and(crate::session_tokens::SessionTokens::not_subscribed)
+    }
+
+    /// How this client's tunnels are admitted at the exit
+    /// ([`WarrenClientBuilder::session_admission`]).
+    #[must_use]
+    pub fn session_admission(&self) -> &SessionAdmission {
+        &self.auth.admission
     }
 
     /// The account's devices, this install's marked `this_device`, and the
@@ -1156,7 +1196,8 @@ impl<T: HttpTransport> WarrenClient<T> {
                 exit.exit_id,
                 exit.endpoint,
             )
-            .await?;
+            .await
+            .map_err(|e| self.auth.explain(e.into()))?;
         // No-log: whether the exit learned the wallet, never which token.
         tracing::debug!(
             anonymous = session.admission().is_anonymous(),

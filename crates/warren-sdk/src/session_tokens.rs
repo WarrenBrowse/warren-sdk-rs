@@ -73,6 +73,11 @@ trait TokenBatch: Send + Sync {
     fn device_revocation_verified(&self) -> bool {
         false
     }
+    /// Whether the last refresh found the account without a subscription
+    /// (the issuer refused the current epoch `not_subscribed`).
+    fn not_subscribed(&self) -> bool {
+        false
+    }
     /// Registers the batch's device under `name` from the next refresh on.
     fn set_device_name(&self, _name: &str) {}
     /// The batch's device name as the registry last answered it.
@@ -107,6 +112,10 @@ impl<T: HttpTransport + 'static> TokenBatch for TokenManager<T> {
         TokenManager::device_revocation_verified(self)
     }
 
+    fn not_subscribed(&self) -> bool {
+        TokenManager::not_subscribed(self)
+    }
+
     fn set_device_name(&self, name: &str) {
         TokenManager::set_device_name(self, name);
     }
@@ -125,6 +134,9 @@ struct Inner {
     device: Option<Arc<crate::device::Device>>,
     /// Whether the last refresh found the account's device cap reached.
     device_limit: std::sync::atomic::AtomicBool,
+    /// Whether the last refresh found the account without a subscription,
+    /// latched once the refresh is over.
+    not_subscribed: std::sync::atomic::AtomicBool,
     /// The issuer's last word on this device's clock: `Some` when the last
     /// refresh was refused because the request stamp fell outside the
     /// issuer's window (the server's clock minus this device's, when known).
@@ -145,6 +157,7 @@ impl Inner {
             clock,
             device,
             device_limit: std::sync::atomic::AtomicBool::new(false),
+            not_subscribed: std::sync::atomic::AtomicBool::new(false),
             clock_refused: Mutex::new(None),
             answered: tokio::sync::watch::channel(false).0,
             refresh: Mutex::new(None),
@@ -182,6 +195,10 @@ impl Inner {
                             warren_api::ClientError::DeviceLimitReached
                         ))
                     ),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                inner.not_subscribed.store(
+                    inner.batch.not_subscribed(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 if let (Some(device), Some(name)) = (&inner.device, inner.batch.device_name()) {
@@ -341,6 +358,17 @@ impl SessionTokens {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether the last refresh found the account without a subscription:
+    /// the issuer refused the current epoch's tokens `not_subscribed`, so a
+    /// tokens-only dial has nothing to present. Not sticky: a later refresh
+    /// that mints, or that says nothing about the subscription (the API
+    /// unreachable, a 5xx), clears it.
+    pub(crate) fn not_subscribed(&self) -> bool {
+        self.inner
+            .not_subscribed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Registers the wallet's device under `name` from the next refresh on.
     pub(crate) fn set_device_name(&self, name: &str) {
         self.inner.batch.set_device_name(name);
@@ -351,8 +379,10 @@ impl SessionTokens {
     /// can fix a clock, and an app that only sees "no token" retries for
     /// ever. A revoked device's dial is named the revocation instead, which
     /// no retry heals, and an unregistered one past the account's device cap
-    /// the cap, which the device list heals. Every other error, and a stack the wallet's other
-    /// devices hold, passes through unchanged.
+    /// the cap, which the device list heals, and an account the issuer found
+    /// without a subscription [`ClientError::NotSubscribed`](warren_api::ClientError::NotSubscribed),
+    /// which no redial heals until the user subscribes. Every other error, and
+    /// a stack the wallet's other devices hold, passes through unchanged.
     pub(crate) fn explain(&self, error: crate::SdkError) -> crate::SdkError {
         use warren_transport::{MultihopError, NoSessionTokenCause};
         let tokenless = matches!(
@@ -371,6 +401,9 @@ impl SessionTokens {
         }
         if self.device_limit_reached() {
             return crate::SdkError::Api(warren_api::ClientError::DeviceLimitReached);
+        }
+        if self.not_subscribed() {
+            return crate::SdkError::Api(warren_api::ClientError::NotSubscribed);
         }
         match *self
             .inner
@@ -428,13 +461,14 @@ pub(crate) struct DialAuth {
 }
 
 impl DialAuth {
-    /// Admission on the wallet-signed request alone.
+    /// Admission on the wallet-signed request alone, the in-process fake
+    /// exits' only path.
     #[cfg(test)]
     pub(crate) fn wallet(signing: warren_identity::ed25519_dalek::SigningKey) -> Self {
         Self {
             signing,
             tokens: None,
-            admission: SessionAdmission::default(),
+            admission: SessionAdmission::TokensOrWallet,
             setup_clock: None,
             placement: Arc::default(),
             // The in-process fake exits publish no ML-KEM key.
@@ -685,6 +719,98 @@ mod tests {
             ),
             "the app opens the device list on this: got {err:?}"
         );
+    }
+
+    /// A batch whose issuer refuses the current epoch `not_subscribed` while
+    /// `unsubscribed` holds, and mints nothing either way.
+    struct UnsubscribedBatch {
+        unsubscribed: std::sync::atomic::AtomicBool,
+        refreshes: AtomicUsize,
+    }
+
+    impl UnsubscribedBatch {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                unsubscribed: std::sync::atomic::AtomicBool::new(true),
+                refreshes: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl TokenBatch for UnsubscribedBatch {
+        fn stack(&self, _now: u64) -> Vec<[u8; SESSION_TOKEN_LEN]> {
+            Vec::new()
+        }
+
+        fn claim(&self, _token: &[u8; SESSION_TOKEN_LEN]) -> Option<SerialLease> {
+            None
+        }
+
+        fn holds_current(&self, _now: u64) -> bool {
+            false
+        }
+
+        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            // The mint answers 200: a per-epoch refusal is not an error.
+            Box::pin(async { Ok(()) })
+        }
+
+        fn not_subscribed(&self) -> bool {
+            self.unsubscribed.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_left_without_a_token_by_a_missing_subscription_is_refused_for_good() {
+        let batch = UnsubscribedBatch::new();
+        let tokens =
+            SessionTokens::unregistered(Arc::clone(&batch) as Arc<dyn TokenBatch>, Arc::new(|| 0));
+        let _ = tokens.source().await;
+
+        let err = tokens.explain(no_token(warren_transport::NoSessionTokenCause::Empty));
+
+        assert!(tokens.not_subscribed());
+        assert!(
+            matches!(
+                err,
+                crate::SdkError::Api(warren_api::ClientError::NotSubscribed)
+            ),
+            "the app says the account has no active subscription: got {err:?}"
+        );
+        assert_eq!(
+            err.retryability(),
+            warren_transport::Retryability::Fatal(warren_transport::FatalCause::NotAuthorized),
+            "no redial helps until the user subscribes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_subscription_clears_once_a_later_refresh_finds_one() {
+        let batch = UnsubscribedBatch::new();
+        let tokens =
+            SessionTokens::unregistered(Arc::clone(&batch) as Arc<dyn TokenBatch>, Arc::new(|| 0));
+        let _ = tokens.source().await;
+        assert!(tokens.not_subscribed());
+
+        // The user subscribes; the next refresh (an empty epoch retries
+        // within RETRY_PERIOD) finds it.
+        batch.unsubscribed.store(false, Ordering::SeqCst);
+        while batch.refreshes.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        assert!(!tokens.not_subscribed());
+        let err = tokens.explain(no_token(warren_transport::NoSessionTokenCause::Empty));
+        assert!(
+            matches!(
+                err,
+                crate::SdkError::Multihop(warren_transport::MultihopError::NoSessionToken(_))
+            ),
+            "a subscribed account is not stuck on the old refusal: got {err:?}"
+        );
+        assert!(!err.retryability().is_fatal());
     }
 
     #[tokio::test]

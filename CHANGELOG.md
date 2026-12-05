@@ -9,6 +9,44 @@ the pre-release `0.0.x` line.
 
 ### Security
 
+- Behaviour change: a client without a session token no longer contacts an
+  exit at all. `WarrenClientBuilder`'s default admission is now
+  `SessionAdmission::TokensOnly`; it was `TokensOrWallet` since 2026-09-25
+  (`f3a16d6`), which sent the v6 wallet-signed `IpRequest` whenever no token
+  was admitted (no subscription, the device cap, a wrong clock, an issuer that
+  could not be reached at mint time, an exhausted batch). That request names
+  the wallet to the exit, which on one hop also sees the client's address, and
+  the exits have refused it since the backends retired the wallet path on
+  2026-10-14, so the fallback leaked the account and could no longer succeed.
+  `TokensOrWallet` stays as an explicit opt-in for operator tooling, documented
+  as such. Every consumer that never set an admission changes with it: the
+  `warren-proxy` and `warren-bolthole` binaries (their clients are built in a
+  tested `client_builder`), the FFI (`warren-sdk-ffi` exposes no admission
+  choice), and any host building `WarrenClient` itself.
+- An account the issuer finds without a subscription is now told so instead of
+  retrying in silence. The issuer answers the mint with HTTP 200 and a
+  per-epoch `not_subscribed`; `TokenManager::not_subscribed()` reads it for the
+  current epoch, and the client latches it beside the device cap
+  (`WarrenClient::not_subscribed()`). A dial with no token then fails at once
+  with the new `ClientError::NotSubscribed`, classified
+  `Retryability::Fatal(FatalCause::NotAuthorized)`, so a supervised datapath
+  stops and `SupervisedProxyHandle::first_session` returns
+  `FirstSessionError::Refused(FatalCause::NotAuthorized)` instead of
+  `NotWithin` after its bound. It is not sticky: a refresh that mints (the user
+  subscribed) or that cannot reach the issuer (unreachable, a 5xx) clears it,
+  and such a transient failure stays a retry. A later epoch refused for a
+  subscription that ends before it does not count. The FFI carries it as
+  `FfiError::NotSubscribed`, `FfiFatalCause::NotAuthorized` and
+  `WarrenFfiClient::not_subscribed()`. `WarrenClient::connect_multihop` (and
+  the TUN and bonded dials) now name the device cap, the clock and the missing
+  subscription the same way the supervised dials did. No error or log carries
+  the wallet, a pubkey or a token.
+- `warren-proxy` and `warren-bolthole` stop at once on a terminal refusal
+  before their first session (no subscription, the device cap), with the
+  operator line and exit code 2 of a terminal control-plane refusal, instead
+  of timing out after `connect_timeout` with exit code 1
+  (`warren_headless::forward::first_connect`).
+
 - Every multihop session is sealed with the post-quantum X-Wing seal by
   default. `WarrenClientBuilder::min_suite(KemSuite)` (and
   `MultihopClientTunnel::with_min_suite`, `FfiClientOptions::min_suite`) sets

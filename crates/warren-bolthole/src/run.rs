@@ -11,7 +11,7 @@ use tokio::sync::watch;
 // Two protocol enums meet here: the NAT's own, and the NAT-PMP client's. They
 // name the same two transports and belong to different layers.
 use warren_bolthole_core::{GatewayConf, MapProto as NatProto, ResponderOptions};
-use warren_headless::forward::{ForwardConfig, ForwardProto, ShellHooks};
+use warren_headless::forward::{FirstConnect, ForwardConfig, ForwardProto, ShellHooks};
 use warren_headless::health::HealthView;
 use warren_headless::log::Log;
 use warren_sdk::identity::WarrenIdentity;
@@ -126,30 +126,15 @@ pub async fn run(env: GatewayEnv) -> anyhow::Result<i32> {
         env.server_pubkey_hex.as_deref(),
         None,
     )?;
-    let mut builder = WarrenClient::builder()
-        .identity(identity)
-        .trust_anchors(&anchors)
-        // A restarted gateway leads with its predecessor's serial, so the
-        // exit hands it back its inner address.
-        .token_rotation(warren_sdk::kept_token_rotation(
-            &env.state_dir.join("token_rotation"),
-        ))
-        // And names that address, so the exit places it there with the
-        // gateway's forwarded ports.
-        .session_placement(env.state_dir.join("session_placement"))
-        // Listed in the account's devices under one identity across restarts.
-        .device(
-            env.state_dir.join("device"),
-            warren_sdk::api::DevicePlatform::Linux,
-            env!("CARGO_PKG_VERSION"),
-        );
-    if env.ipv6 {
-        builder = builder.request_ipv6();
-    }
-    if let Some(base) = &env.api_base {
-        builder = builder.api_base(base.clone());
-    }
-    let client = builder.build().context("client construction failed")?;
+    let client = client_builder(
+        identity,
+        &anchors,
+        &env.state_dir,
+        env.ipv6,
+        env.api_base.as_deref(),
+    )
+    .build()
+    .context("client construction failed")?;
 
     let candidates =
         warren_headless::candidate_circuits(&client, &env.exit_filters, env.circuit, LOG).await?;
@@ -221,9 +206,34 @@ pub async fn run(env: GatewayEnv) -> anyhow::Result<i32> {
     let probe = egress_probe(&device, handle.watch_addressing(), FIRST_EGRESS_RECHECK);
     let mut first_probe = egress_probe(&device, handle.watch_addressing(), FIRST_EGRESS_VERIFY);
 
-    wait_until_connected(&handle, env.connect_timeout)
-        .await
-        .context("the tunnel never reached Connected")?;
+    match warren_headless::forward::first_connect(
+        handle.watch_state(),
+        || handle.last_fatal(),
+        env.connect_timeout,
+    )
+    .await
+    {
+        FirstConnect::Connected => {}
+        // No subscription, the device cap: say so now, with the exit code of
+        // a terminal refusal, rather than time out on it. The gate was never
+        // opened, so no peer was carried.
+        FirstConnect::Stopped(stop) => {
+            let code = warren_headless::forward::conclude(
+                LOG,
+                &ShellHooks(LOG),
+                stop,
+                env.forward.as_ref(),
+                None,
+            )
+            .await;
+            handle.shutdown();
+            return Ok(code);
+        }
+        FirstConnect::TimedOut => anyhow::bail!(
+            "the tunnel never reached Connected: timed out after {:?}",
+            env.connect_timeout
+        ),
+    }
     if !open_first_gate(
         &device,
         env.client_mtu,
@@ -585,23 +595,40 @@ fn shut(device: &GatewayDevice, egress_verified: &AtomicBool) {
     egress_verified.store(false, Ordering::Relaxed);
 }
 
-async fn wait_until_connected(
-    handle: &SupervisedPacketHandle,
-    timeout: Duration,
-) -> anyhow::Result<()> {
-    let mut state_rx = handle.watch_state();
-    tokio::time::timeout(timeout, async {
-        loop {
-            if *state_rx.borrow_and_update() == ConnectionState::Connected {
-                return Ok(());
-            }
-            if state_rx.changed().await.is_err() {
-                anyhow::bail!("the supervisor ended before reaching Connected");
-            }
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out after {timeout:?}"))?
+/// The gateway's client. Its sessions are admitted on the wallet's anonymous
+/// tokens only (the SDK default): a start without a token contacts no exit,
+/// and one whose account has no subscription stops on that refusal.
+fn client_builder(
+    identity: WarrenIdentity,
+    anchors: &warren_sdk::product::TrustAnchors,
+    state_dir: &std::path::Path,
+    ipv6: bool,
+    api_base: Option<&str>,
+) -> warren_sdk::WarrenClientBuilder {
+    let mut builder = WarrenClient::builder()
+        .identity(identity)
+        .trust_anchors(anchors)
+        // A restarted gateway leads with its predecessor's serial, so the
+        // exit hands it back its inner address.
+        .token_rotation(warren_sdk::kept_token_rotation(
+            &state_dir.join("token_rotation"),
+        ))
+        // And names that address, so the exit places it there with the
+        // gateway's forwarded ports.
+        .session_placement(state_dir.join("session_placement"))
+        // Listed in the account's devices under one identity across restarts.
+        .device(
+            state_dir.join("device"),
+            warren_sdk::api::DevicePlatform::Linux,
+            env!("CARGO_PKG_VERSION"),
+        );
+    if ipv6 {
+        builder = builder.request_ipv6();
+    }
+    if let Some(base) = api_base {
+        builder = builder.api_base(base.to_owned());
+    }
+    builder
 }
 
 /// Installs the pinned forward and starts the watcher that keeps the hooks and
@@ -713,6 +740,36 @@ async fn reload_now(env: &GatewayEnv, device: &GatewayDevice) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gateway_never_names_the_wallet_to_an_exit() {
+        // A later explicit setter on the gateway's builder must not bring the
+        // wallet-signed fallback back unnoticed.
+        let anchors = warren_sdk::product::TrustAnchors::resolve(
+            warren_sdk::product::Channel::Beta,
+            None,
+            None,
+        )
+        .expect("beta is provisioned");
+        let state =
+            std::env::temp_dir().join(format!("warren-bolthole-admission-{}", std::process::id()));
+        std::fs::create_dir_all(&state).expect("state dir");
+        let client = client_builder(
+            WarrenIdentity::from_seed(&[0x52; 32]),
+            &anchors,
+            &state,
+            false,
+            Some("https://api.example.test"),
+        )
+        .build()
+        .expect("build");
+        let _ = std::fs::remove_dir_all(&state);
+
+        assert_eq!(
+            client.session_admission(),
+            &warren_sdk::SessionAdmission::TokensOnly
+        );
+    }
 
     use crate::device::GatewayOptions;
     use warren_bolthole_core::{GatewayKey, PeerPlan};

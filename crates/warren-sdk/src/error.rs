@@ -157,6 +157,13 @@ impl SdkError {
         match self {
             SdkError::Multihop(e) => e.retryability(),
             SdkError::Tunnel(e) => e.retryability(),
+            // A tokens-only dial left without a token because the issuer
+            // found no subscription: no exit was contacted, and no redial
+            // helps until the user subscribes. The supervisor stops, and
+            // `first_session` reports it at once.
+            SdkError::Api(warren_api::ClientError::NotSubscribed) => {
+                warren_transport::Retryability::Fatal(warren_transport::FatalCause::NotAuthorized)
+            }
             _ => warren_transport::Retryability::RetrySameTarget,
         }
     }

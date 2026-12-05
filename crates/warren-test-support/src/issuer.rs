@@ -52,6 +52,14 @@ pub struct FakeEntitlementIssuer {
     device_limit_reached: AtomicBool,
     /// Set to answer revocations as a server that keeps no statement does.
     keeps_no_statement: AtomicBool,
+    /// Set to refuse every epoch `not_subscribed`, as warren-api answers an
+    /// account with no subscription: HTTP 200, a per-epoch reject.
+    not_subscribed: AtomicBool,
+    /// When set, every issue call is answered with this status and body
+    /// instead of a batch (a 5xx, or a signature the API refuses).
+    issue_answer: Mutex<Option<(u16, &'static str)>>,
+    /// Set to fail every request at the transport, as an unreachable API.
+    unreachable: AtomicBool,
 }
 
 impl FakeEntitlementIssuer {
@@ -82,6 +90,9 @@ impl FakeEntitlementIssuer {
             registered_names: Mutex::new(Vec::new()),
             device_limit_reached: AtomicBool::new(false),
             keeps_no_statement: AtomicBool::new(false),
+            not_subscribed: AtomicBool::new(false),
+            issue_answer: Mutex::new(None),
+            unreachable: AtomicBool::new(false),
         }
     }
 
@@ -251,6 +262,35 @@ impl FakeEntitlementIssuer {
         }
     }
 
+    /// Refuses every epoch of every later issue call `not_subscribed` (HTTP
+    /// 200, a per-epoch reject), as warren-api answers an account with no
+    /// subscription, until [`Self::subscribe`].
+    pub fn unsubscribe(&self) {
+        self.not_subscribed.store(true, Ordering::SeqCst);
+    }
+
+    /// Mints again after [`Self::unsubscribe`]: the account subscribed.
+    pub fn subscribe(&self) {
+        self.not_subscribed.store(false, Ordering::SeqCst);
+    }
+
+    /// Answers every later issue call with `status` and `body`, as warren-api
+    /// does when it cannot serve (a 5xx) or refuses the request's signature
+    /// (401 `{"error":"clock_skew"}`).
+    ///
+    /// # Panics
+    ///
+    /// When a test panicked while holding the answer.
+    pub fn answer_issues_with(&self, status: u16, body: &'static str) {
+        *self.issue_answer.lock().expect("issue answer") = Some((status, body));
+    }
+
+    /// Fails every later request at the transport, as an API that cannot be
+    /// reached (`false` heals).
+    pub fn set_unreachable(&self, unreachable: bool) {
+        self.unreachable.store(unreachable, Ordering::SeqCst);
+    }
+
     /// Answers every later issue call as warren-api answers a banned wallet.
     pub fn ban(&self) {
         self.banned.store(true, Ordering::SeqCst);
@@ -322,6 +362,16 @@ impl FakeEntitlementIssuer {
             .epochs
             .iter()
             .map(|e| {
+                if self.not_subscribed.load(Ordering::SeqCst) {
+                    return TokenEpochResponse {
+                        epoch: e.epoch,
+                        issued: false,
+                        blind_signatures: Vec::new(),
+                        token_key_id: None,
+                        reject_reason: Some("not_subscribed".to_owned()),
+                        attribution_tags: Vec::new(),
+                    };
+                }
                 let sk = self.keys.get(&e.epoch).expect("key for requested epoch");
                 TokenEpochResponse {
                     epoch: e.epoch,
@@ -365,6 +415,9 @@ fn view_of(registration: &DeviceRegistration, this_device: bool) -> DeviceView {
 
 impl HttpTransport for FakeEntitlementIssuer {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Err(TransportError::Connect("unreachable".to_owned()));
+        }
         if request.url.contains("/v1/devices") {
             return Ok(self.devices_route(&request));
         }
@@ -385,6 +438,9 @@ impl HttpTransport for FakeEntitlementIssuer {
         );
         if self.banned.load(Ordering::SeqCst) {
             return Ok(HttpResponse::new(403, BANNED_BODY.as_bytes().to_vec()));
+        }
+        if let Some((status, body)) = *self.issue_answer.lock().expect("issue answer") {
+            return Ok(HttpResponse::new(status, body.as_bytes().to_vec()));
         }
         Ok(self.issue(&request.body))
     }

@@ -24,6 +24,8 @@ async fn start_proxy_routes_socks5_through_a_sealed_tunnel() {
     let (identity, _m) = WarrenIdentity::generate();
     // The netstack fake exit publishes no ML-KEM key.
     let client = WarrenClient::builder()
+        // The fake exit admits the wallet-signed request only.
+        .session_admission(warren_sdk::SessionAdmission::TokensOrWallet)
         .min_suite(warren_sdk::KemSuite::Dhkem)
         .identity(identity)
         .api_base("https://api.example.test")

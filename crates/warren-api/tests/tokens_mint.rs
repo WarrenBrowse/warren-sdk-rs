@@ -39,6 +39,8 @@ struct FakeIssuer {
     /// (default `not_subscribed`; set to `already_issued` to exercise the
     /// definitive once-per-account-epoch settle).
     refuse_reason: String,
+    /// When set, `refuse` no longer applies: the account subscribed.
+    refusals_healed: AtomicBool,
     /// When set, the first `/v1/tokens/issue` call answers 503 (a
     /// transport-class failure) then heals, so a refresh can prove it retries.
     fail_issue_once: AtomicBool,
@@ -104,6 +106,7 @@ impl FakeIssuer {
             keys,
             refuse: Vec::new(),
             refuse_reason: "not_subscribed".to_owned(),
+            refusals_healed: AtomicBool::new(false),
             fail_issue_once: AtomicBool::new(false),
             issue_refusal: Mutex::new(None),
             issue_calls: AtomicUsize::new(0),
@@ -283,7 +286,7 @@ impl HttpTransport for FakeIssuer {
                 });
                 continue;
             }
-            if self.refuse.contains(&e.epoch) {
+            if self.refuse.contains(&e.epoch) && !self.refusals_healed.load(Ordering::SeqCst) {
                 epochs.push(TokenEpochResponse {
                     epoch: e.epoch,
                     issued: false,
@@ -630,6 +633,80 @@ async fn an_epoch_refused_for_a_reason_that_can_heal_is_not_issued_to_another_ba
     manager.refresh(now).await.expect("refused refresh");
 
     assert!(!manager.issued_to_another_batch(100));
+}
+
+#[tokio::test]
+async fn a_current_epoch_refused_not_subscribed_reads_as_no_subscription_until_a_mint_succeeds() {
+    use std::sync::Arc;
+    use warren_api::TokenManager;
+
+    // The issuer answers the mint with 200 and a per-epoch `not_subscribed`
+    // for every epoch: an account with no subscription.
+    let mut fake = FakeIssuer::new(&[100, 101]);
+    fake.refuse.extend([100, 101]);
+    let api = Arc::new(client(fake));
+    let manager = TokenManager::new(Arc::clone(&api), session_key());
+    let now = 100 * EPOCH_SECS + 5;
+    assert!(
+        !manager.not_subscribed(),
+        "nothing is known before a refresh"
+    );
+
+    manager
+        .refresh(now)
+        .await
+        .expect("a refused epoch is not an error");
+    assert!(manager.not_subscribed());
+
+    // The user subscribes: the next refresh mints, and the account is no
+    // longer read as unsubscribed.
+    api.transport()
+        .refusals_healed
+        .store(true, Ordering::SeqCst);
+    manager.refresh(now).await.expect("the healed refresh");
+    assert_eq!(manager.available(100), QUOTA as usize);
+    assert!(!manager.not_subscribed());
+}
+
+#[tokio::test]
+async fn a_later_epoch_past_the_subscription_end_is_not_a_missing_subscription() {
+    use std::sync::Arc;
+    use warren_api::TokenManager;
+
+    // The subscription covers the current epoch and ends before the next:
+    // the issuer refuses only the later one.
+    let mut fake = FakeIssuer::new(&[100, 101]);
+    fake.refuse.push(101);
+    let manager = TokenManager::new(Arc::new(client(fake)), session_key());
+
+    manager
+        .refresh(100 * EPOCH_SECS + 5)
+        .await
+        .expect("refresh");
+
+    assert_eq!(manager.available(100), QUOTA as usize);
+    assert!(!manager.not_subscribed());
+}
+
+#[tokio::test]
+async fn a_transient_mint_failure_is_never_read_as_no_subscription() {
+    use std::sync::Arc;
+    use warren_api::TokenManager;
+
+    let mut fake = FakeIssuer::new(&[100]);
+    fake.refuse.push(100);
+    let api = Arc::new(client(fake));
+    let manager = TokenManager::new(Arc::clone(&api), session_key());
+    let now = 100 * EPOCH_SECS + 5;
+    manager.refresh(now).await.expect("refused refresh");
+    assert!(manager.not_subscribed());
+
+    // The issuer answers 503 on the next pass: it says nothing about the
+    // subscription, so the last word is not kept past it.
+    *api.transport().issue_refusal.lock().unwrap() = Some((503, ""));
+    let _ = manager.refresh(now).await;
+
+    assert!(!manager.not_subscribed());
 }
 
 /// A well-formed serialized token for persistence-path tests: the codec never

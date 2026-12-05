@@ -120,6 +120,14 @@ pub enum ClientError {
     /// account is revoked. The app opens the device list.
     #[error("the account already has as many devices as it may")]
     DeviceLimitReached,
+    /// The issuer refused the current epoch's session tokens because the
+    /// account has no active subscription (a per-epoch `not_subscribed` in
+    /// an HTTP 200 mint answer), so a tokens-only dial has nothing to
+    /// present. The app tells the user the account has no active
+    /// subscription; a mint that succeeds later (the user subscribed) heals
+    /// it.
+    #[error("the account has no active subscription")]
+    NotSubscribed,
 }
 
 /// Signed HTTP client for the Warren account API.

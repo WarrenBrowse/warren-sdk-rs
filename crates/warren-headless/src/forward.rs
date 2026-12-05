@@ -230,7 +230,7 @@ pub async fn retire_forward_state<H: HookSink>(
 }
 
 /// Why the daemon stopped running.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     /// A signal asked it to stop.
     Signal,
@@ -285,6 +285,48 @@ pub async fn wait_for_stop(
         () = failed => Stop::Fatal(last_fatal()),
         () = crate::signals::wait_for_signal() => Stop::Signal,
     }
+}
+
+/// How a daemon's wait for its first session ended (see [`first_connect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstConnect {
+    /// A session is up.
+    Connected,
+    /// The supervisor stopped on a terminal verdict before any session came
+    /// up (no subscription, the device cap, a clock two exits refused): the
+    /// daemon concludes with it at once rather than after its whole timeout.
+    Stopped(Stop),
+    /// Nothing came up within the bound and nothing refused for good.
+    TimedOut,
+}
+
+/// Waits, at most `timeout`, for the supervisor behind `state_rx` to reach
+/// `Connected`, and stops waiting the moment it fails for good instead, with
+/// the cause `last_fatal` reads then.
+pub async fn first_connect(
+    mut state_rx: tokio::sync::watch::Receiver<ConnectionState>,
+    last_fatal: impl Fn() -> Option<FatalCause>,
+    timeout: std::time::Duration,
+) -> FirstConnect {
+    let settled = async {
+        loop {
+            match *state_rx.borrow_and_update() {
+                ConnectionState::Connected => return FirstConnect::Connected,
+                ConnectionState::Failed => {
+                    return FirstConnect::Stopped(Stop::Fatal(last_fatal()));
+                }
+                _ => {}
+            }
+            if state_rx.changed().await.is_err() {
+                // The supervisor is gone without a session: whatever it left
+                // says why.
+                return FirstConnect::Stopped(Stop::Fatal(last_fatal()));
+            }
+        }
+    };
+    tokio::time::timeout(timeout, settled)
+        .await
+        .unwrap_or(FirstConnect::TimedOut)
 }
 
 /// Announces why the daemon is stopping, retires the forward's published
@@ -425,6 +467,55 @@ pub fn fatal_line(cause: Option<FatalCause>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_connect_ends_at_once_on_a_terminal_refusal() {
+        let (tx, rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+        let waited = tokio::spawn(first_connect(
+            rx,
+            || Some(FatalCause::NotAuthorized),
+            std::time::Duration::from_secs(600),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tx.send_replace(ConnectionState::Failed);
+
+        let started = tokio::time::Instant::now();
+        let outcome = waited.await.expect("the wait ends");
+
+        assert_eq!(
+            outcome,
+            FirstConnect::Stopped(Stop::Fatal(Some(FatalCause::NotAuthorized)))
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_connect_waits_through_retries_for_a_session() {
+        let (tx, rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+        let waited = tokio::spawn(first_connect(
+            rx,
+            || None,
+            std::time::Duration::from_secs(60),
+        ));
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tx.send_replace(ConnectionState::Reconnecting);
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tx.send_replace(ConnectionState::Connected);
+
+        assert_eq!(
+            waited.await.expect("the wait ends"),
+            FirstConnect::Connected
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_connect_that_never_settles_times_out() {
+        let (_tx, rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+
+        let outcome = first_connect(rx, || None, std::time::Duration::from_secs(30)).await;
+
+        assert_eq!(outcome, FirstConnect::TimedOut);
+    }
     use std::collections::HashMap;
 
     #[test]

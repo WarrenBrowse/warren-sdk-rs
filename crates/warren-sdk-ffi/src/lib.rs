@@ -119,6 +119,12 @@ pub enum FfiError {
     /// revoked: open the device list.
     #[error("the account already has as many devices as it may")]
     DeviceLimitReached,
+    /// The account has no active subscription: the issuer refused this
+    /// epoch's session tokens, so no session was set up and no exit was
+    /// contacted. Show "this account has no active subscription". A later
+    /// call, once the user subscribed, mints again.
+    #[error("the account has no active subscription")]
+    NotSubscribed,
     /// A device identifier argument is not 16 bytes of base64url without
     /// padding.
     #[error("invalid device id")]
@@ -1107,6 +1113,16 @@ impl WarrenFfiClient {
         self.inner.device_limit_reached()
     }
 
+    /// Whether the last credential refresh found the account without an
+    /// active subscription: a connect then fails with
+    /// [`FfiError::NotSubscribed`] (a supervised proxy stops with
+    /// [`FfiFatalCause::NotAuthorized`]) and no exit is contacted. Clears once
+    /// a refresh mints again.
+    #[must_use]
+    pub fn not_subscribed(&self) -> bool {
+        self.inner.not_subscribed()
+    }
+
     /// The account's devices, this install's marked `this_device`.
     ///
     /// # Errors
@@ -1829,6 +1845,7 @@ fn map_client_error(e: ClientError) -> FfiError {
         ClientError::ClockSkew { offset_secs } => FfiError::ClockSkew { offset_secs },
         ClientError::DeviceRevoked { .. } => FfiError::DeviceRevoked,
         ClientError::DeviceLimitReached => FfiError::DeviceLimitReached,
+        ClientError::NotSubscribed => FfiError::NotSubscribed,
         other => FfiError::Client {
             message: other.to_string(),
         },
@@ -2331,6 +2348,42 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_subscription_crosses_the_ffi_typed() {
+        let err = map_sdk_error(SdkError::Api(ClientError::NotSubscribed));
+
+        assert!(matches!(err, FfiError::NotSubscribed), "{err:?}");
+    }
+
+    #[test]
+    fn an_ffi_client_never_falls_back_to_the_wallet_by_default() {
+        // No setup naming the wallet without a token: the FFI exposes no
+        // admission choice, so every binding gets the SDK's tokens-only
+        // default, whatever options it passes.
+        let dir = tempfile::tempdir().unwrap();
+        let clients = [
+            device_client(dir.path(), "linux").expect("valid build"),
+            WarrenFfiClient::with_options(
+                generate_identity().mnemonic,
+                "https://api.example.test".to_owned(),
+                "ab".repeat(32),
+                FfiClientOptions::default(),
+            )
+            .expect("valid build"),
+        ];
+
+        for client in clients {
+            assert_eq!(
+                client.inner.session_admission(),
+                &warren_sdk::SessionAdmission::TokensOnly
+            );
+            assert!(
+                !client.not_subscribed(),
+                "nothing is known before a refresh"
+            );
+        }
+    }
+
+    #[test]
     fn a_new_client_has_not_met_the_device_cap() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -2743,6 +2796,8 @@ mod tests {
             exit_mlkem768_pubkey: None,
         };
         let client = WarrenClient::builder()
+            // The fake exit admits the wallet-signed request only.
+            .session_admission(warren_sdk::SessionAdmission::TokensOrWallet)
             .min_suite(warren_sdk::KemSuite::Dhkem)
             .identity(WarrenIdentity::generate().0)
             .api_base("https://api.example.test")
@@ -3024,11 +3079,27 @@ mod tests {
             ..FfiClientOptions::default()
         });
 
-        client
+        // The FFI client is tokens-only and this one has no token, so the
+        // dial ends on the missing token, past the floor: the default floor
+        // would have refused this exit first, before any packet.
+        let err = client
             .inner
             .connect_multihop(&fake_verified_exit(addr, &keys))
             .await
-            .expect("a classical floor seals with the classical suite the exit offers");
+            .map(|_| ())
+            .expect_err("no token, no session");
+
+        assert!(
+            !err.is_below_seal_floor(),
+            "a classical floor accepts the classical suite the exit offers: got {err:?}"
+        );
+        assert!(
+            matches!(
+                err,
+                SdkError::Multihop(warren_sdk::transport::MultihopError::NoSessionToken(_))
+            ),
+            "got {err:?}"
+        );
     }
 
     #[cfg(feature = "pq-hpke")]

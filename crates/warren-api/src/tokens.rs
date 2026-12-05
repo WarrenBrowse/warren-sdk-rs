@@ -600,6 +600,10 @@ fn answers_every_epoch_alike(err: &TokenClientError) -> bool {
 /// settles it client-side.
 const REJECT_ALREADY_ISSUED: &str = "already_issued";
 
+/// The issuer's reject code for an epoch no active subscription covers
+/// (`warren-api/src/handlers/token.rs::reject_reason`).
+const REJECT_NOT_SUBSCRIBED: &str = "not_subscribed";
+
 struct ManagerState {
     store: TokenStore,
     /// The published epoch length, learned from the issuer directory or from a
@@ -628,6 +632,9 @@ struct ManagerState {
     /// Whether the wallet key signed the revocation of this device: the only
     /// case in which the app may erase the device's identity.
     revocation_verified: bool,
+    /// Whether the last refresh saw the issuer refuse the current epoch
+    /// `not_subscribed` ([`TokenManager::not_subscribed`]).
+    not_subscribed: bool,
 }
 
 /// Keeps a [`TokenStore`] topped up and vends the per-session token stack the
@@ -637,9 +644,10 @@ struct ManagerState {
 /// Anti-correlation: drive [`Self::refresh`] on unlock and on a coarse
 /// timer, never at connect time, so issuance timing does not mirror session
 /// timing. [`Self::take_current_stack`] never mints (no issuer call at connect);
-/// it only pops. On exhaustion it returns an empty stack, and the tunnel falls
-/// back to the v6 wallet-signed path (availability over a temporary anonymity
-/// downgrade; the per-epoch quota bounds concurrent sessions anyway).
+/// it only pops. On exhaustion it returns an empty stack: a tokens-only tunnel
+/// (the SDK's default) then sets up no session, and only a tunnel opted into
+/// the wallet fallback sends the v6 wallet-signed request, which names the
+/// account to the exit.
 pub struct TokenManager<T> {
     client: Arc<WarrenApiClient<T>>,
     blinding: BlindingKey,
@@ -728,6 +736,7 @@ impl<T: HttpTransport> TokenManager<T> {
                 device_revoked: false,
                 revocation: None,
                 revocation_verified: false,
+                not_subscribed: false,
             })),
             mint_horizon: None,
             live: Arc::default(),
@@ -785,6 +794,20 @@ impl<T: HttpTransport> TokenManager<T> {
         self.device
             .as_ref()
             .map(|d| d.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+
+    /// Whether the last [`Self::refresh`] found the account without a
+    /// subscription: the issuer refused the current epoch `not_subscribed`.
+    /// Not sticky: a refresh that mints the current epoch, or that says
+    /// nothing about it (the API unreachable, a 5xx), reads `false` again.
+    /// A later epoch refused that way (a subscription that ends before it)
+    /// does not count.
+    #[must_use]
+    pub fn not_subscribed(&self) -> bool {
+        self.state
+            .lock()
+            .expect("token manager mutex poisoned")
+            .not_subscribed
     }
 
     /// Whether the device this manager asks as was revoked from another
@@ -981,6 +1004,13 @@ impl<T: HttpTransport> TokenManager<T> {
     /// that epoch and the later ones unsettled, so the next tick asks again.
     /// Any other per-epoch mint refusal or transport error is swallowed.
     pub async fn refresh(&self, now_unix_secs: u64) -> Result<(), TokenClientError> {
+        // The issuer's word on the subscription is this pass's alone: a pass
+        // that cannot reach it, or that finds the current epoch already
+        // minted, says nothing about it.
+        self.state
+            .lock()
+            .expect("token manager mutex poisoned")
+            .not_subscribed = false;
         if self.device_revoked() {
             return Err(self.revoked_error());
         }
@@ -1053,6 +1083,18 @@ impl<T: HttpTransport> TokenManager<T> {
                     return Err(e);
                 }
                 Err(e) if answers_every_epoch_alike(&e) => return Err(e),
+                Err(TokenClientError::EpochRefused { epoch, reason })
+                    if epoch == current && reason.as_deref() == Some(REJECT_NOT_SUBSCRIBED) =>
+                {
+                    // No subscription covers the epoch a session would spend
+                    // its token in: a tokens-only dial has nothing to present
+                    // until the user subscribes. Left unsettled, so the next
+                    // refresh mints once they have.
+                    self.state
+                        .lock()
+                        .expect("token manager mutex poisoned")
+                        .not_subscribed = true;
+                }
                 Err(_) => {
                     // Anything else (transport error, 5xx, a refusal that can
                     // heal like not_subscribed, a malformed response) proves

@@ -2327,7 +2327,8 @@ fn fake_verified_exit(
 }
 
 /// A client that reaches the in-process fake exits, which publish no ML-KEM
-/// key: its seal floor is the classical suite.
+/// key (its seal floor is the classical suite) and admit the wallet-signed
+/// request only (it opts into the wallet fallback).
 fn test_client() -> DefaultClient {
     let (id, _m) = WarrenIdentity::generate();
     WarrenClient::builder()
@@ -2335,6 +2336,8 @@ fn test_client() -> DefaultClient {
         .api_base("https://api.example.test")
         .allow_any_server_key()
         .min_suite(warren_transport::KemSuite::Dhkem)
+        // The in-process fake exits admit the wallet-signed request only.
+        .session_admission(warren_transport::SessionAdmission::TokensOrWallet)
         .build()
         .expect("build")
 }
@@ -2386,6 +2389,8 @@ async fn an_explicit_dhkem_floor_connects_to_a_classical_only_exit() {
     let exit = fake_verified_exit(addr, &keys);
     let (id, _m) = WarrenIdentity::generate();
     let client = WarrenClient::builder()
+        // The fake exit admits the wallet-signed request only.
+        .session_admission(warren_transport::SessionAdmission::TokensOrWallet)
         .identity(id)
         .api_base("https://api.example.test")
         .allow_any_server_key()
@@ -2496,6 +2501,8 @@ async fn connect_multihop_with_daita_pads_the_uplink() {
 
     let (id, _m) = WarrenIdentity::generate();
     let client = WarrenClient::builder()
+        // The fake exit admits the wallet-signed request only.
+        .session_admission(warren_transport::SessionAdmission::TokensOrWallet)
         .min_suite(warren_transport::KemSuite::Dhkem)
         .identity(id)
         .api_base("https://api.example.test")
@@ -2538,6 +2545,8 @@ async fn connect_multihop_with_an_unknown_daita_machine_is_rejected() {
 
     let (id, _m) = WarrenIdentity::generate();
     let client = WarrenClient::builder()
+        // The fake exit admits the wallet-signed request only.
+        .session_admission(warren_transport::SessionAdmission::TokensOrWallet)
         .min_suite(warren_transport::KemSuite::Dhkem)
         .identity(id)
         .api_base("https://api.example.test")
@@ -4281,6 +4290,21 @@ mod session_token_dials {
         (fake_verified_exit(addr, &keys), seen)
     }
 
+    /// A client of the wallet `seed` on the builder's default admission: no
+    /// setter at all, as a consumer that never chose one.
+    fn default_client(
+        seed: u8,
+        issuer: FakeEntitlementIssuer,
+    ) -> WarrenClient<FakeEntitlementIssuer> {
+        WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
+            .identity(WarrenIdentity::from_seed(&[seed; 32]))
+            .api_base("https://api.example.test")
+            .allow_any_server_key()
+            .build_with_transport(issuer)
+            .expect("build")
+    }
+
     /// The single token each request presented, in order.
     fn leads(exit: &TokenExit) -> Vec<SessionToken> {
         exit.seen()
@@ -4298,7 +4322,7 @@ mod session_token_dials {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_presents_one_of_its_wallet_tokens_and_never_the_wallet() {
         let (exit, seen) = exit().await;
-        let client = client(0x71, minting(), SessionAdmission::default());
+        let client = client(0x71, minting(), SessionAdmission::TokensOrWallet);
 
         let sink = client.connect_multihop(&exit).await.expect("admitted");
 
@@ -4312,7 +4336,7 @@ mod session_token_dials {
         // them, and the fourth has none left to lead with.
         let (exit, seen) = exit().await;
         let clients: Vec<_> = (0..4)
-            .map(|_| client(0x72, minting(), SessionAdmission::default()))
+            .map(|_| client(0x72, minting(), SessionAdmission::TokensOrWallet))
             .collect();
 
         let mut sessions = Vec::new();
@@ -4338,7 +4362,7 @@ mod session_token_dials {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_token_the_exit_refuses_is_walked_past() {
         let (exit, seen) = exit().await;
-        let client = client(0x73, minting(), SessionAdmission::default());
+        let client = client(0x73, minting(), SessionAdmission::TokensOrWallet);
         let first = client.connect_multihop(&exit).await.expect("first");
         let held_elsewhere = leads(&seen)[0];
         drop(first);
@@ -4355,7 +4379,7 @@ mod session_token_dials {
     #[tokio::test(flavor = "multi_thread")]
     async fn every_leg_of_a_bond_presents_the_same_token() {
         let (exit, seen) = exit().await;
-        let client = client(0x74, minting(), SessionAdmission::default());
+        let client = client(0x74, minting(), SessionAdmission::TokensOrWallet);
 
         let _bond = client
             .connect_multihop_bonded(&exit, 2)
@@ -4370,7 +4394,7 @@ mod session_token_dials {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_supervised_dial_presents_a_token() {
         let (exit, seen) = exit().await;
-        let client = client(0x75, minting(), SessionAdmission::default());
+        let client = client(0x75, minting(), SessionAdmission::TokensOrWallet);
 
         let tunnel = crate::supervisor::establish_multihop(
             client.auth.clone(),
@@ -4401,7 +4425,7 @@ mod session_token_dials {
     async fn a_session_ended_for_an_expired_lease_is_redialled_on_a_token_and_is_not_fatal() {
         let (exit, seen) = exit().await;
         seen.answer_lease_requests([Some(0)]);
-        let client = client(0x7d, minting(), SessionAdmission::default());
+        let client = client(0x7d, minting(), SessionAdmission::TokensOrWallet);
         let cfg = warren_net::ProxyConfig {
             socks5: "127.0.0.1:0".parse().unwrap(),
             ..Default::default()
@@ -4433,16 +4457,104 @@ mod session_token_dials {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_client_whose_issuer_mints_nothing_dials_on_the_wallet() {
+    async fn a_client_opted_into_the_wallet_fallback_dials_on_it_when_its_issuer_mints_nothing() {
         let (exit, seen) = exit().await;
         let issuer = minting();
         issuer.ban();
-        let client = client(0x76, issuer, SessionAdmission::default());
+        let client = client(0x76, issuer, SessionAdmission::TokensOrWallet);
 
         let sink = client.connect_multihop(&exit).await.expect("admitted");
 
         assert_eq!(seen.seen(), [SeenSetup::Wallet { names_pubkey: true }]);
         assert!(!sink.session().admission().is_anonymous());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_client_of_an_unsubscribed_account_contacts_no_exit_and_says_why() {
+        let (exit, seen) = exit().await;
+        let issuer = minting();
+        issuer.unsubscribe();
+        let client = default_client(0x7e, issuer);
+
+        let result = client.connect_multihop(&exit).await;
+
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+        let err = result.map(|_| ()).expect_err("no token, no session");
+        assert!(
+            matches!(err, SdkError::Api(warren_api::ClientError::NotSubscribed)),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.retryability(),
+            warren_transport::Retryability::Fatal(warren_transport::FatalCause::NotAuthorized)
+        );
+        assert!(client.not_subscribed());
+        assert!(
+            !err.to_string()
+                .contains(&WarrenIdentity::from_seed(&[0x7e; 32]).address())
+        );
+    }
+
+    /// A dial whose mint failed for a reason that says nothing about the
+    /// subscription: no exit is contacted, and the verdict stays a retry.
+    async fn a_transient_mint_failure_stays_a_retry(seed: u8, issuer: FakeEntitlementIssuer) {
+        let (exit, seen) = exit().await;
+        let client = default_client(seed, issuer);
+
+        let err = client
+            .connect_multihop(&exit)
+            .await
+            .map(|_| ())
+            .expect_err("no token, no session");
+
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+        assert!(
+            matches!(
+                err,
+                SdkError::Multihop(MultihopError::NoSessionToken(NoSessionTokenCause::Empty))
+            ),
+            "got {err:?}"
+        );
+        assert!(!err.retryability().is_fatal());
+        assert!(!client.not_subscribed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_issuer_answering_5xx_is_never_read_as_no_subscription() {
+        let issuer = minting();
+        issuer.answer_issues_with(503, "");
+        a_transient_mint_failure_stays_a_retry(0x5a, issuer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreachable_api_is_never_read_as_no_subscription() {
+        let issuer = minting();
+        issuer.set_unreachable(true);
+        a_transient_mint_failure_stays_a_retry(0x5b, issuer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_client_whose_clock_the_issuer_refuses_contacts_no_exit_and_says_so() {
+        let (exit, seen) = exit().await;
+        let issuer = minting();
+        issuer.answer_issues_with(401, r#"{"error":"clock_skew"}"#);
+        let client = default_client(0x5c, issuer);
+
+        let err = client
+            .connect_multihop(&exit)
+            .await
+            .map(|_| ())
+            .expect_err("no token, no session");
+
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+        assert!(
+            matches!(
+                err,
+                SdkError::Api(warren_api::ClientError::ClockSkew { .. })
+            ),
+            "got {err:?}"
+        );
+        assert!(!client.not_subscribed());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4471,7 +4583,7 @@ mod session_token_dials {
     async fn a_client_built_in_a_runtime_asks_the_issuer_before_any_dial() {
         // Issuance timing must not mirror a connect: the batch is opened when
         // the client is, and the first dial finds it being minted already.
-        let client = client(0x79, minting(), SessionAdmission::default());
+        let client = client(0x79, minting(), SessionAdmission::TokensOrWallet);
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while client.api().transport().directory_fetches() == 0 {
@@ -4565,8 +4677,9 @@ mod session_token_dials {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_client_built_from_a_signing_key_dials_on_the_wallet() {
-        // No seed, no blinding key: nothing to mint the wallet's batch with.
+    async fn a_client_built_from_a_signing_key_contacts_no_exit() {
+        // No seed, no blinding key: nothing to mint the wallet's batch with,
+        // and on the default admission nothing else to present.
         let (exit, seen) = exit().await;
         let client = WarrenClient::builder()
             .min_suite(warren_transport::KemSuite::Dhkem)
@@ -4575,6 +4688,35 @@ mod session_token_dials {
             ))
             .api_base("https://api.example.test")
             .allow_any_server_key()
+            .build_with_transport(minting())
+            .expect("build");
+
+        let result = client.connect_multihop(&exit).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(SdkError::Multihop(MultihopError::NoSessionToken(
+                    NoSessionTokenCause::Empty
+                )))
+            ),
+            "got {:?}",
+            result.map(|_| ())
+        );
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_built_from_a_signing_key_opted_into_the_fallback_dials_on_the_wallet() {
+        let (exit, seen) = exit().await;
+        let client = WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
+            .identity(WarrenIdentity::from_signing_key(
+                warren_identity::derive_node_key(&[0x7b; 32]),
+            ))
+            .api_base("https://api.example.test")
+            .allow_any_server_key()
+            .session_admission(SessionAdmission::TokensOrWallet)
             .build_with_transport(minting())
             .expect("build");
 
@@ -4908,6 +5050,39 @@ mod device_registry {
         assert!(!client.device_revoked());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_client_past_the_device_cap_contacts_no_exit_and_says_so() {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let (addr, keys, seen) = warren_test_support::spawn_token_multihop_exit(exit_key).await;
+        let dir = tempfile::tempdir().unwrap();
+        let full = minting();
+        full.reach_device_limit();
+        let client = WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
+            .identity(WarrenIdentity::from_seed(&[0x8C; 32]))
+            .api_base("https://api.example.test")
+            .allow_any_server_key()
+            .device(dir.path().join("device"), DevicePlatform::Linux, "1.2.0")
+            .build_with_transport(full)
+            .expect("build");
+
+        let err = client
+            .connect_multihop(&fake_verified_exit(addr, &keys))
+            .await
+            .map(|_| ())
+            .expect_err("no token, no session");
+
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+        assert!(
+            matches!(
+                err,
+                SdkError::Api(warren_api::ClientError::DeviceLimitReached)
+            ),
+            "got {err:?}"
+        );
+        assert!(client.device_limit_reached());
+    }
+
     #[tokio::test]
     async fn revoking_a_device_reaches_the_registry() {
         let dir = tempfile::tempdir().unwrap();
@@ -4940,7 +5115,7 @@ mod pinned_proxy {
     use super::*;
 
     /// The signed exit list's word on `exit`, as the pin's re-read sees it.
-    fn listing(exit: &VerifiedExit, active: bool) -> warren_discovery::Relay {
+    pub(super) fn listing(exit: &VerifiedExit, active: bool) -> warren_discovery::Relay {
         warren_discovery::Relay::new(
             exit.exit_ed25519_pubkey,
             warren_discovery::ExitId::from_bytes(exit.exit_id),
@@ -5206,6 +5381,8 @@ mod pinned_proxy {
         ));
         let (id, _m) = WarrenIdentity::generate();
         let client = WarrenClient::builder()
+            // The fake exit admits the wallet-signed request only.
+            .session_admission(warren_transport::SessionAdmission::TokensOrWallet)
             .min_suite(warren_transport::KemSuite::Dhkem)
             .identity(id)
             .api_base("https://api.example.test")
@@ -5378,6 +5555,8 @@ mod pinned_proxy {
         let (id, _m) = WarrenIdentity::generate();
         std::sync::Arc::new(
             WarrenClient::builder()
+                // The fake exit admits the wallet-signed request only.
+                .session_admission(warren_transport::SessionAdmission::TokensOrWallet)
                 .min_suite(warren_transport::KemSuite::Dhkem)
                 .identity(id)
                 .api_base("https://api.example.test")
@@ -6330,4 +6509,155 @@ fn a_closed_handle_has_ended_its_session_at_the_exit_when_its_process_goes() {
         0,
         "the exit must see the session end with the client, not at its idle timeout"
     );
+}
+
+mod no_wallet_without_a_token {
+    //! A client built with the default admission, whose account has no
+    //! token (no subscription), sends no setup that names the wallet in any
+    //! shape a consumer runs, and its datapath stops at once on the typed
+    //! refusal instead of retrying in silence. The fake exit records every
+    //! setup it receives.
+
+    use warren_test_support::issuer::{EPOCH_SECS, FakeEntitlementIssuer};
+    use warren_test_support::{TokenExit, spawn_token_multihop_exit};
+
+    use super::*;
+
+    const WITHIN: Duration = Duration::from_secs(15);
+
+    fn unsubscribed_client(seed: u8) -> WarrenClient<FakeEntitlementIssuer> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after 1970")
+            .as_secs();
+        let issuer = FakeEntitlementIssuer::new(&[now / EPOCH_SECS, now / EPOCH_SECS + 1], 3);
+        issuer.unsubscribe();
+        WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
+            .identity(WarrenIdentity::from_seed(&[seed; 32]))
+            .api_base("https://api.example.test")
+            .allow_any_server_key()
+            .build_with_transport(issuer)
+            .expect("build")
+    }
+
+    async fn exit(key: u8) -> (VerifiedExit, TokenExit) {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[key; 32]);
+        let (addr, keys, seen) = spawn_token_multihop_exit(exit_key).await;
+        (fake_verified_exit(addr, &keys), seen)
+    }
+
+    async fn refused_at_once(handle: &crate::SupervisedProxyHandle, seen: &TokenExit) {
+        let verdict = handle.first_session(WITHIN).await;
+        assert_eq!(
+            verdict,
+            Err(crate::FirstSessionError::Refused(
+                warren_transport::FatalCause::NotAuthorized
+            ))
+        );
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_supervised_one_hop_proxy() {
+        let (exit, seen) = exit(0x41).await;
+        let listeners = socks_only_listeners().await;
+        let handle = unsubscribed_client(0x91)
+            .start_proxy_supervised_on(&Circuit::SingleHop(exit), &listeners, None)
+            .await
+            .expect("the listeners bind");
+
+        refused_at_once(&handle, &seen).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_supervised_two_hop_proxy() {
+        let (exit, seen) = exit(0x42).await;
+        let listeners = socks_only_listeners().await;
+        let handle = unsubscribed_client(0x92)
+            .start_proxy_supervised_on(&Circuit::MultiHop(exit), &listeners, None)
+            .await
+            .expect("the listeners bind");
+
+        refused_at_once(&handle, &seen).await;
+    }
+
+    async fn pinned(seed: u8, key: u8, policy: crate::PinPolicy) {
+        let (exit, seen) = exit(key).await;
+        let pin = crate::ExitPin::ExitKey(exit.exit_ed25519_pubkey);
+        let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
+            let roster = crate::pin::Roster {
+                relays: vec![super::pinned_proxy::listing(&exit, true)],
+                directory: vec![exit.clone()],
+                expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
+                generation: 1,
+                directory_generation: 1,
+            };
+            Box::pin(async move { Ok(roster) })
+        });
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(unsubscribed_client(seed))
+            .start_pinned_with(pin, policy, &listeners, None, fetch)
+            .await
+            .expect("the listeners bind");
+
+        refused_at_once(&handle, &seen).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_strictly_pinned_proxy() {
+        pinned(0x93, 0x43, crate::PinPolicy::Strict).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preferring_pinned_proxy() {
+        pinned(0x94, 0x44, crate::PinPolicy::Prefer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_supervised_packet_datapath() {
+        // The TUN client's and the gateway's datapath.
+        let (exit, seen) = exit(0x45).await;
+        let handle = unsubscribed_client(0x95)
+            .start_packet_datapath_supervised(
+                &Circuit::SingleHop(exit),
+                FakeDevice::new(),
+                &crate::client::PacketDatapathConfig::default(),
+            )
+            .await
+            .expect("the datapath starts");
+
+        let mut states = handle.watch_state();
+        tokio::time::timeout(WITHIN, async {
+            while *states.borrow_and_update() != ConnectionState::Failed {
+                states.changed().await.expect("the supervisor lives");
+            }
+        })
+        .await
+        .expect("the datapath stops on the refusal");
+        assert_eq!(
+            handle.last_fatal(),
+            Some(warren_transport::FatalCause::NotAuthorized)
+        );
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_direct_one_hop_dial() {
+        let (exit, seen) = exit(0x46).await;
+        let client = unsubscribed_client(0x96);
+
+        let err = client
+            .connect_multihop(&exit)
+            .await
+            .map(|_| ())
+            .expect_err("no token, no session");
+
+        assert!(
+            matches!(err, SdkError::Api(warren_api::ClientError::NotSubscribed)),
+            "got {err:?}"
+        );
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+    }
 }

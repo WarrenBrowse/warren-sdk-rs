@@ -128,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..ProxyConfig::default()
     })
     .await?;
-    let handle = client
+    let handle = std::sync::Arc::clone(&client)
         .start_proxy_supervised_pinned(pin, policy, &listeners, None)
         .await?;
     println!("{} start policy={policy:?}", now_ms());
@@ -159,7 +159,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let states = async {
         println!("{} state: {:?}", now_ms(), *state_rx.borrow_and_update());
         while state_rx.changed().await.is_ok() {
-            println!("{} state: {:?}", now_ms(), *state_rx.borrow_and_update());
+            let state = *state_rx.borrow_and_update();
+            println!("{} state: {state:?}", now_ms());
+            if state == warren_sdk::ConnectionState::Failed {
+                // The refusal the datapath stopped on, and whether the issuer
+                // found the account without a subscription.
+                println!(
+                    "{} fatal: {:?} not_subscribed={}",
+                    now_ms(),
+                    handle.last_fatal(),
+                    client.not_subscribed()
+                );
+            }
         }
     };
     let pins = async {

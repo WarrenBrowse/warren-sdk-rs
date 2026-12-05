@@ -8,16 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
 use tokio::sync::watch;
-use warren_headless::forward::{ForwardConfig, ForwardProto, ShellHooks};
+use warren_headless::forward::{FirstConnect, ForwardConfig, ForwardProto, ShellHooks};
 use warren_headless::health::HealthView;
 use warren_headless::log::Log;
 use warren_sdk::identity::WarrenIdentity;
 use warren_sdk::net::{MapProto, ProxyConfig};
 use warren_sdk::socks_egress::{FIRST_EGRESS_RECHECK, FIRST_EGRESS_VERIFY, verify_first_egress};
-use warren_sdk::{
-    ConnectionState, PortRelease, SupervisedForwardedPort, SupervisedProxyHandle, WarrenClient,
-};
 use warren_sdk::{PortFollowConfig, PortFollowPolicy};
+use warren_sdk::{PortRelease, SupervisedForwardedPort, SupervisedProxyHandle, WarrenClient};
 
 use crate::config::Config;
 
@@ -48,13 +46,9 @@ pub async fn run(config: Config) -> anyhow::Result<i32> {
         config.server_pubkey_hex.as_deref(),
         None,
     )?;
-    let mut builder = WarrenClient::builder()
-        .identity(identity)
-        .trust_anchors(&anchors);
-    if let Some(base) = &config.api_base {
-        builder = builder.api_base(base.clone());
-    }
-    let client = builder.build().context("client construction failed")?;
+    let client = client_builder(identity, &anchors, config.api_base.as_deref())
+        .build()
+        .context("client construction failed")?;
 
     let candidates =
         warren_headless::candidate_circuits(&client, &config.exit_filters, config.circuit, LOG)
@@ -102,9 +96,33 @@ pub async fn run(config: Config) -> anyhow::Result<i32> {
     // would leave the proof standing on a probe made against the epoch before.
     let tracker_rx = handle.watch_state();
 
-    wait_until_connected(&handle, config.connect_timeout)
-        .await
-        .context("the tunnel never reached Connected")?;
+    match warren_headless::forward::first_connect(
+        handle.watch_state(),
+        || handle.last_fatal(),
+        config.connect_timeout,
+    )
+    .await
+    {
+        FirstConnect::Connected => {}
+        // No subscription, the device cap: say so now, with the exit code of
+        // a terminal refusal, rather than time out on it.
+        FirstConnect::Stopped(stop) => {
+            let code = warren_headless::forward::conclude(
+                LOG,
+                &ShellHooks(LOG),
+                stop,
+                config.forward.as_ref(),
+                None,
+            )
+            .await;
+            handle.shutdown();
+            return Ok(code);
+        }
+        FirstConnect::TimedOut => anyhow::bail!(
+            "the tunnel never reached Connected: timed out after {:?}",
+            config.connect_timeout
+        ),
+    }
 
     let probe_addr = probe_address(handle.local_addr());
     let probe_credentials = handle.credentials().clone();
@@ -169,23 +187,21 @@ pub async fn run(config: Config) -> anyhow::Result<i32> {
     Ok(code)
 }
 
-async fn wait_until_connected(
-    handle: &SupervisedProxyHandle,
-    timeout: std::time::Duration,
-) -> anyhow::Result<()> {
-    let mut state_rx = handle.watch_state();
-    tokio::time::timeout(timeout, async {
-        loop {
-            if *state_rx.borrow_and_update() == ConnectionState::Connected {
-                return Ok(());
-            }
-            if state_rx.changed().await.is_err() {
-                anyhow::bail!("the supervisor ended before reaching Connected");
-            }
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out after {timeout:?}"))?
+/// The daemon's client. Its sessions are admitted on the wallet's anonymous
+/// tokens only (the SDK default): a start without a token contacts no exit,
+/// and one whose account has no subscription stops on that refusal.
+fn client_builder(
+    identity: WarrenIdentity,
+    anchors: &warren_sdk::product::TrustAnchors,
+    api_base: Option<&str>,
+) -> warren_sdk::WarrenClientBuilder {
+    let builder = WarrenClient::builder()
+        .identity(identity)
+        .trust_anchors(anchors);
+    match api_base {
+        Some(base) => builder.api_base(base.to_owned()),
+        None => builder,
+    }
 }
 
 /// Whether the exit admitted the live session without learning the wallet,
@@ -287,6 +303,30 @@ fn start_forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_daemon_never_names_the_wallet_to_an_exit() {
+        // A later explicit setter on the daemon's builder must not bring the
+        // wallet-signed fallback back unnoticed.
+        let anchors = warren_sdk::product::TrustAnchors::resolve(
+            warren_sdk::product::Channel::Beta,
+            None,
+            None,
+        )
+        .expect("beta is provisioned");
+        let client = client_builder(
+            WarrenIdentity::from_seed(&[0x51; 32]),
+            &anchors,
+            Some("https://api.example.test"),
+        )
+        .build()
+        .expect("build");
+
+        assert_eq!(
+            client.session_admission(),
+            &warren_sdk::SessionAdmission::TokensOnly
+        );
+    }
 
     #[test]
     fn the_admission_line_says_whether_the_exit_learned_the_wallet() {

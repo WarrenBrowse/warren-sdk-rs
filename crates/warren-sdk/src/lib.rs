@@ -64,7 +64,9 @@ pub use warren_transport::{Carrier, MultihopMetrics, MultihopMetricsSnapshot, Pa
 
 /// How a tunnel is admitted at the exit (see
 /// [`WarrenClientBuilder::session_admission`]): the policy, what a session was
-/// admitted on, and why a tokens-only dial found no token.
+/// admitted on, and why a tokens-only dial found no token. A client is
+/// tokens-only unless it opts into [`SessionAdmission::TokensOrWallet`], whose
+/// fallback names the wallet to the exit.
 pub use warren_transport::{Admission, NoSessionTokenCause, SessionAdmission};
 
 /// The suites a multihop session is sealed with, and the floor a client sets
