@@ -13,6 +13,9 @@ publish.workspace = true
 # Optional on purpose: an application opts into iroh by depending on this
 # crate; `warren-sdk` itself never pulls iroh into its graph.
 warren-sdk = { path = "../warren-sdk" }
+# The forwarded port range the exits grant from, so the check of a peer's
+# address follows the engine rather than a copy of its value.
+warrenguard-config = { workspace = true }
 # Pinned exactly: the transport and the keeper rely on iroh 1.5.0 behaviours
 # (a custom sender's Pending dropped as a lost transmit, new connections routed
 # along the selected path only, custom paths opened at connection setup only).

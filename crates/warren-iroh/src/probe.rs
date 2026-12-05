@@ -57,7 +57,14 @@ struct ProbePlane {
     _open: mpsc::Sender<(Bytes, SocketAddrV4)>,
     public: watch::Receiver<Option<SocketAddrV4>>,
     budget: watch::Receiver<Option<usize>>,
+    #[cfg(test)]
+    diverted: Diverted,
 }
+
+/// Datagrams each probed address sent that a probe took instead of iroh
+/// (for the tests).
+#[cfg(test)]
+pub(crate) type Diverted = Arc<std::sync::Mutex<std::collections::HashMap<SocketAddrV4, u64>>>;
 
 impl DatagramPlane for ProbePlane {
     fn sender(&self) -> mpsc::Sender<(Bytes, SocketAddrV4)> {
@@ -65,7 +72,17 @@ impl DatagramPlane for ProbePlane {
     }
 
     fn poll_recv_from(&mut self, cx: &mut Context<'_>) -> Poll<Option<(Bytes, SocketAddrV4)>> {
-        self.inbound.poll_recv(cx)
+        let polled = self.inbound.poll_recv(cx);
+        #[cfg(test)]
+        if let Poll::Ready(Some((_, src))) = &polled {
+            *self
+                .diverted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(*src)
+                .or_default() += 1;
+        }
+        polled
     }
 
     fn watch_public_addr(&self) -> watch::Receiver<Option<SocketAddrV4>> {
@@ -84,6 +101,8 @@ pub(crate) struct ProbeKit {
     pub(crate) probes: Probes,
     pub(crate) public: watch::Receiver<Option<SocketAddrV4>>,
     pub(crate) budget: watch::Receiver<Option<usize>>,
+    #[cfg(test)]
+    pub(crate) diverted: Diverted,
 }
 
 impl ProbeKit {
@@ -93,6 +112,8 @@ impl ProbeKit {
             probes: transport.probes(),
             public: transport.watch_public_addr(),
             budget: transport.watch_max_datagram(),
+            #[cfg(test)]
+            diverted: Diverted::default(),
         }
     }
 }
@@ -175,6 +196,8 @@ async fn handshake(
         _open: tx,
         public: kit.public.clone(),
         budget: kit.budget.clone(),
+        #[cfg(test)]
+        diverted: Arc::clone(&kit.diverted),
     };
     let hold = identity.is_some();
     let mut builder = Endpoint::builder(presets::Minimal)
@@ -255,6 +278,84 @@ mod tests {
         assert!(
             took < PROBE_BUDGET + Duration::from_secs(1),
             "the verdict came {took:?} after the handshake started"
+        );
+    }
+
+    /// The endpoint ids a host accepted a connection from.
+    #[derive(Debug, Clone, Default)]
+    struct Accepted(Arc<Mutex<Vec<iroh::EndpointId>>>);
+
+    impl iroh::protocol::ProtocolHandler for Accepted {
+        async fn accept(
+            &self,
+            connection: iroh::endpoint::Connection,
+        ) -> Result<(), iroh::protocol::AcceptError> {
+            self.0.lock().unwrap().push(connection.remote_id());
+            Ok(())
+        }
+    }
+
+    /// A host on `exit` holding `key`, answering the control protocol.
+    async fn host(
+        net: &SimNet,
+        exit: Ipv4Addr,
+        key: iroh::SecretKey,
+    ) -> (std::net::SocketAddrV4, Accepted, iroh::protocol::Router) {
+        let (socket, _handle) = net.socket(exit, true, FULL_BUDGET);
+        let addr = (*socket.watch_public_addr().borrow()).expect("host address");
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(iroh::RelayMode::Disabled)
+            .secret_key(key)
+            .add_custom_transport(WarrenTransport::with_ingress(
+                socket,
+                crate::IngressPolicy::Open,
+            ))
+            .alpns(vec![crate::PATH_ALPN.to_vec()])
+            .bind()
+            .await
+            .expect("host bind");
+        let accepted = Accepted::default();
+        let router = iroh::protocol::Router::builder(ep)
+            .accept(crate::PATH_ALPN, accepted.clone())
+            .spawn();
+        (addr, accepted, router)
+    }
+
+    /// The client authenticates after the server: a host that cannot prove
+    /// it holds the peer's key never completes the handshake, so it never
+    /// receives the certificate that carries our endpoint id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_in_shows_our_identity_only_to_a_host_holding_the_peers_key() {
+        let net = SimNet::new();
+        let (socket, _handle) = net.socket(Ipv4Addr::new(51, 15, 20, 1), true, FULL_BUDGET);
+        let us = crate::WarrenEndpoint::builder(socket)
+            .ingress(crate::IngressPolicy::Open)
+            .bind()
+            .await
+            .expect("bind");
+        let peer = iroh::SecretKey::generate();
+        let (genuine, genuine_saw, _genuine) =
+            host(&net, Ipv4Addr::new(95, 216, 30, 1), peer.clone()).await;
+        let (impostor, impostor_saw, _impostor) = host(
+            &net,
+            Ipv4Addr::new(65, 108, 40, 1),
+            iroh::SecretKey::generate(),
+        )
+        .await;
+
+        let to_impostor = us.call_in_once(peer.public(), impostor).await;
+        let to_genuine = us.call_in_once(peer.public(), genuine).await;
+
+        assert!(to_genuine, "the host holding the peer's key completes it");
+        assert!(
+            genuine_saw.0.lock().unwrap().contains(&us.id()),
+            "and learns who called"
+        );
+        assert!(!to_impostor, "a host with another key completes nothing");
+        assert!(
+            impostor_saw.0.lock().unwrap().is_empty(),
+            "a host with another key learned our endpoint id"
         );
     }
 }

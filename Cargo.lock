@@ -5470,6 +5470,7 @@ dependencies = [
  "url",
  "warren-headless",
  "warren-sdk",
+ "warrenguard-config",
  "warrenguard-natpmp-protocol",
  "warrenguard-natpmp-server",
 ]

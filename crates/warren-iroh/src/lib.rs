@@ -26,7 +26,11 @@
 //! party the application's policy admits learns your one Warren address; no
 //! peer can make this endpoint hold unbounded state, run unbounded tasks, or
 //! send more than a small, rate-limited number of datagrams to an address it
-//! chose.
+//! chose. Under the default introduction policy, which admits any id, the
+//! peers an application dialed keep their own probe budget, and a peer
+//! admitted for a minute or more keeps half of every budget shared with
+//! newcomers; what strangers can still delay is listed under the residuals
+//! below.
 //!
 //! - The ingress filter ([`IngressPolicy::KnownPeers`]) drops every Warren
 //!   datagram from an IP that is neither a peer's proven address nor
@@ -51,8 +55,11 @@
 //! id. Nothing can prove the address at that time: a peer introduces the
 //! address it just moved to, while its Warren path is gone and the message
 //! travels over the relay. What the keeper admits as a peer's proven address,
-//! by contrast, is always the address a validated path of that peer was seen
-//! on, or the one a handshake with its id completed over.
+//! by contrast, is always the application's own choice for a peer it dialed,
+//! or an address a QUIC handshake with the peer's id completed over, alone.
+//! A path iroh lists is not enough: iroh records its address when it
+//! registers the path, and a peer able to spoof its source can move a path
+//! there before it is validated.
 //!
 //! The exit roster is not consulted: a forwarded address may sit on an exit
 //! IP the signed roster does not list (exits answer NAT-PMP with a separate
@@ -88,17 +95,23 @@
 //!
 //! # Status
 //!
-//! Beta, after a sixth audit passed. What the audits found is closed: a peer
+//! Beta, after a seventh audit passed (2026-12-05, the call-in, the 8 s hold
+//! and the 300 s idle timeout). What the audits found is closed: a peer
 //! holds at most two control connections and they go with its entry, an
-//! accepted peer's address is the path its traffic was seen on, an id the
-//! introduction policy refuses gets no state and no announcement, strangers
-//! and connected peers introduce themselves from separate budgets and
-//! tables, control connections drop QUIC datagrams, the endpoint refuses
-//! QUIC datagrams unless the application asks for them
-//! ([`WarrenEndpointBuilder::datagram_receive_buffer`]), and a peer let go
-//! onto the relay stays let go until an address proves it again (a Warren
-//! path iroh validated with the peer's keys counts). The call-in (see the
-//! keeper) came after the sixth audit and has not been audited.
+//! accepted peer's address is proven by a handshake with its key over that
+//! address, an id the introduction policy refuses gets no state, no
+//! announcement and no call-in, strangers and connected peers introduce
+//! themselves from separate budgets and tables, control connections drop
+//! QUIC datagrams, the endpoint refuses QUIC datagrams unless the
+//! application asks for them
+//! ([`WarrenEndpointBuilder::datagram_receive_buffer`]), a peer let go onto
+//! the relay stays let go until an address proves it again (a Warren path
+//! iroh validated with the peer's keys counts), and the call-in spends the
+//! faster budget only toward the exact address a handshake proved, never
+//! aims at an address another peer is seen from, bound to or vouches for,
+//! stops a minute after the peer said it has no address, spends a global
+//! budget of its own off the proven address, and can be turned off
+//! ([`WarrenEndpointBuilder::call_in`]).
 //!
 //! Every abuse and failover test runs in process, over simulated exits and an
 //! in-process relay; none has run against real exits.
@@ -118,6 +131,17 @@
 //!     introduction renewed longest ago;
 //!   - the hello budget shared by all strangers, 16 at once then 1 per
 //!     second;
+//!   - the two budgets call-ins share across peers: 16 at once then 1 per
+//!     second toward a proven address (proofs of an accepted peer's address
+//!     included), 10 at once then 1 every ten seconds toward any other. Each
+//!     peer draws on them only within its own bucket, they serve the peer
+//!     served longest ago first, and a peer admitted less than a minute ago
+//!     leaves half of each burst to those admitted before it. Strangers that
+//!     held a connection for a minute share them with honest peers in turn:
+//!     with K of them calling in at once, an accepted peer's call-in can wait
+//!     about K seconds on the first budget and 10 K seconds on the second,
+//!     instead of coming at once. The probe budget the peers the application
+//!     dialed rely on is never spent by anyone else;
 //!   - the peer table of 256 entries: an application connection it accepts
 //!     takes one, and a full table refuses every inbound newcomer (a peer the
 //!     application dials still gets in, evicting the least useful inbound
@@ -140,8 +164,10 @@
 //! - a peer let go onto the relay (its Warren path lost for longer than the
 //!   keeper's 8 s hold, whoever's tunnel lost it) comes back on Warren on the
 //!   live connection only when it calls in, once both tunnels carry QUIC:
-//!   iroh 1.5 does not reselect a direct path on a live connection by itself. A peer of an earlier version, which never calls
-//!   in, stays on the relay for the life of its connections:
+//!   iroh 1.5 does not reselect a direct path on a live connection by
+//!   itself. A peer of an earlier version, or one whose application turned
+//!   the call-in off, never calls in, and stays on the relay for the life of
+//!   its connections:
 //!   [`WarrenEndpoint::warren_regainable`] says when the path is obtainable
 //!   again, and [`WarrenEndpoint::restart_peer`], once the application closed
 //!   its connections, lets the next one start on Warren;
@@ -151,7 +177,28 @@
 //!   peer that vanished without closing its connection is reported lost
 //!   after up to five minutes. QUIC keeps the smaller of the two peers'
 //!   timeouts, so with a peer of an earlier version a gap of 30 s ends the
-//!   connection.
+//!   connection;
+//! - a call-in runs at the call-in pace only toward an address a handshake
+//!   proved: a peer we only accepted whose tunnel fails within the seconds
+//!   between its announcement and the proof of its address is called in to
+//!   at the probe pace, so its connection comes back on Warren once the
+//!   peer's probe budget allows a handshake, within a minute of the end of
+//!   the gap, the relay carrying meanwhile;
+//! - the call-in goes to the last address a peer we only accepted announced,
+//!   for up to a minute after the peer said it has none. A peer says so only
+//!   on a control connection opened while it has no address: the start of a
+//!   gap, or the loss of its mapping, is not announced. A peer that lost its
+//!   mapping for good and still talks over the relay is therefore called in
+//!   to at its old address, every 30 s once 40 call-ins found no way back,
+//!   for the life of the connection, and an exit grants a released port to
+//!   another subscriber five minutes after the release: that subscriber then
+//!   receives QUIC Initials from this endpoint's Warren address, showing the
+//!   control protocol's ALPN and no endpoint id;
+//! - the paths iroh lists still say which peer an address is seen from, and
+//!   a call-in or a probe refuses an address another peer is seen from: a
+//!   peer able to spoof its source and our forwarded port can make an address
+//!   look seen from it, which only withholds probes and call-ins from that
+//!   address.
 
 mod addr;
 mod bucket;
@@ -170,6 +217,8 @@ mod transport;
 mod abuse_tests;
 #[cfg(test)]
 mod attack_tests;
+#[cfg(test)]
+mod call_in_tests;
 #[cfg(test)]
 mod exits;
 #[cfg(test)]

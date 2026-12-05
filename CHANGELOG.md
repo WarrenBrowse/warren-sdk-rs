@@ -28,6 +28,23 @@ the pre-release `0.0.x` line.
   the hosts without a new binding; a number this build's registry does not
   hold is refused with `FfiError::UnknownSealSuite`.
 
+- `warren-iroh`: the findings of the audit of the call-in (2026-12-05) are
+  closed. Call-ins toward an address nothing proved spend a global budget of
+  their own, so strangers the default introduction policy admits never spend
+  the probe budget a dialed peer's failover needs; the shared call-in
+  budgets serve the peer served longest ago first and keep half of their
+  burst for peers admitted a minute or more ago. The faster call-in budget
+  applies only to the exact address, port included, a handshake with the
+  peer's key proved. A call-in refuses an address another peer is seen from,
+  bound to or vouches for, so it never takes that peer's datagrams away from
+  iroh. Call-ins stop a minute after the peer said it has no Warren address
+  (an exit re-grants a released port after five) and resume with its next
+  address. An accepted peer's address is now proven by a handshake with its
+  key over the address it announced, no longer by the path iroh lists, whose
+  address a peer able to spoof its source can move before validation.
+  `WarrenEndpointBuilder::call_in(false)` turns the call-in off. The check of
+  a peer's forwarded port follows the engine's NAT-PMP range constants.
+
 - The route KEM key of the token directory's route admission block is used
   only under the API server key's signature (warren-core doc 107 section 6.5,
   `warren_contract::route_kem`). `TokenManager::with_server_pubkey_pins` sets

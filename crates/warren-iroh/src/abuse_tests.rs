@@ -19,7 +19,7 @@ use crate::tests::{
 use crate::{PATH_ALPN, is_warren_direct};
 
 /// A bare control connection from `from` to `to` over the relay.
-async fn control_over_relay(from: &Peer, to: &Peer) -> Connection {
+pub(crate) async fn control_over_relay(from: &Peer, to: &Peer) -> Connection {
     let relay_only = EndpointAddr::from_parts(
         to.ep.id(),
         to.ep
@@ -37,7 +37,7 @@ async fn control_over_relay(from: &Peer, to: &Peer) -> Connection {
 }
 
 /// Sends `message` on a fresh stream of `conn` and waits until it was read.
-async fn send(conn: &Connection, message: &Message) {
+pub(crate) async fn send(conn: &Connection, message: &Message) {
     let Ok(mut stream) = conn.open_uni().await else {
         return;
     };
@@ -46,7 +46,7 @@ async fn send(conn: &Connection, message: &Message) {
     let _ = tokio::time::timeout(Duration::from_secs(2), stream.stopped()).await;
 }
 
-fn fresh(i: u32) -> SocketAddrV4 {
+pub(crate) fn fresh(i: u32) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::from(0x2E00_0000 + i), 50_000)
 }
 
@@ -312,7 +312,10 @@ async fn a_peer_opening_control_connections_in_a_loop_keeps_one_alive() {
 }
 
 /// A stranger: a bare iroh endpoint that reaches `to` over the relay only.
-async fn stranger_control(map: &iroh::RelayMap, to: &Peer) -> (iroh::Endpoint, Connection) {
+pub(crate) async fn stranger_control(
+    map: &iroh::RelayMap,
+    to: &Peer,
+) -> (iroh::Endpoint, Connection) {
     let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .clear_ip_transports()
         .relay_mode(iroh::RelayMode::Custom(map.clone()))
@@ -376,22 +379,22 @@ async fn an_accepted_peer_cannot_claim_the_port_of_another_client_of_its_exit() 
     a.ep.endpoint().online().await;
     let conn = b.ep.connect(a.ep.addr(), ECHO).await.expect("b to a");
     assert_eq!(echo_once(&conn, b"x").await, b"x");
+    let own = b.ep.warren_addr().expect("b has an address");
+    assert!(
+        wait_until(Duration::from_secs(5), || a.ep.proven_of(b.ep.id())
+            == Some(own))
+        .await,
+        "a handshake with b's key proves the address b announced"
+    );
     let control = control_over_relay(&b, &a).await;
 
     send(&control, &Message::Announce(Some(neighbour))).await;
+    tokio::time::sleep(crate::probe::PROBE_BUDGET + Duration::from_secs(1)).await;
 
-    assert!(
-        wait_until(Duration::from_secs(5), || a
-            .ep
-            .proven_of(b.ep.id())
-            .is_some())
-        .await,
-        "b's address is proven from its own traffic"
-    );
-    assert_ne!(
+    assert_eq!(
         a.ep.proven_of(b.ep.id()),
-        Some(neighbour),
-        "the path b's traffic was seen on, never the port it named"
+        Some(own),
+        "the port of another client b named is never proven for b"
     );
 }
 

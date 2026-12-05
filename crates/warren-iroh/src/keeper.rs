@@ -31,13 +31,20 @@
 //!   that is another peer's name, proven address, claim or observed source is
 //!   refused, or waits while another peer's probe of it runs.
 //! - **Prove before use.** An announced address is admitted at the ingress
-//!   only once proven. For a peer the application dialed, whose name iroh
-//!   routes, the proof is a QUIC handshake with the same endpoint id over that
-//!   address alone ([`crate::probe`]), from a per-peer and a global token
-//!   bucket that only time refills. For a peer the application only accepted,
-//!   to which nothing is routed, the proof is its own connection's traffic
-//!   seen on a validated path at the announced IP; the announcement itself
-//!   introduces that IP first (below).
+//!   only once proven, by a QUIC handshake with the same endpoint id over that
+//!   address alone ([`crate::probe`]), from token buckets that only time
+//!   refills: the peer's own, then a global one. For a peer the application
+//!   dialed, whose name iroh routes, the global one is the probe budget, which
+//!   nothing else spends. For a peer the application only accepted, the
+//!   proof runs once its own traffic is seen on the announced IP (the
+//!   announcement introduces that IP first, below), from the call-in budget,
+//!   and a call-in that reaches the peer at that address is one too.
+//!   The paths iroh lists prove nothing by themselves: iroh records a path's
+//!   address when its actor registers the path, and a server-side path moves
+//!   by passive migration to any source that sends it a valid packet, before
+//!   its validation (iroh 1.5.0 `remote_state.rs` 996-1013, `path_watcher.rs`
+//!   170-196 and 459-462; noq-proto 1.5.0 `connection/mod.rs` 2429-2436 and
+//!   5621-5627).
 //! - **Regain.** Once re-pointed, a control connection dialed by id goes out
 //!   along the kept Warren selection to the new address, and iroh reopens the
 //!   path on every client-side connection to that peer. Once both tunnels
@@ -62,14 +69,21 @@
 //!   it is a new connection from us over Warren, its iroh selects that path
 //!   and opens it on the connections it dialed. The target is the address a
 //!   handshake proved for a peer we dialed, else the latest forwarded address
-//!   the peer announced, kept through a gap of its tunnel (it announces none
-//!   meanwhile). On an IP the peer's own traffic was proven on, a burst of 4
-//!   then one every 4 s per peer, 16 then one a second across peers; anywhere
-//!   else (a peer that moved, or one never proven) the probe budget, so a
-//!   peer aims no more call-ins than probes at a host of its choice. The
-//!   backoff (1 to 4 s, 30 s once 40 call-ins in a row found no way back)
-//!   restarts at each announcement of the peer and at the end of our own
-//!   gap.
+//!   the peer announced, kept through a gap of its tunnel, for at most
+//!   [`CALL_IN_NO_ADDRESS_LIMIT`] once its latest word is that it has none.
+//!   Toward the proven address, port included, a burst of 4 then one every
+//!   4 s per peer, then the call-in budget shared by all peers (16, then one a
+//!   second); toward any other (a peer that moved, one not proven yet,
+//!   another port of its exit) the peer's probe budget, then a global budget
+//!   of their own (10, then one every ten seconds), so a peer aims no more
+//!   call-ins than probes at a host of its choice and strangers calling in
+//!   never spend the probes of the peers the application dialed. A shared
+//!   budget serves the peer served longest ago first, and keeps half its
+//!   burst for peers admitted at least [`SETTLED_AFTER`] ago. A call-in never
+//!   goes to an address another peer is bound to, seen from or vouches for.
+//!   The backoff (1 to 4 s, 30 s once 40 call-ins in a row found no way
+//!   back) restarts at each announcement of the peer and at the end of our
+//!   own gap.
 //! - **Introduce.** Under [`crate::IngressPolicy::KnownPeers`] a peer drops
 //!   Warren datagrams from an IP it does not know. A first contact sends one
 //!   hello over the relay: it admits the IP it names for a while, one slot per
@@ -194,9 +208,34 @@ const CALL_IN_MAX_BACKOFF: Duration = Duration::from_secs(4);
 /// the peer announces to restart the backoff.
 const CALL_IN_BURST: f64 = 4.0;
 const CALL_INS_PER_SECOND_PER_PEER: f64 = 0.25;
-/// Call-ins across all peers: a burst, then one a second.
+/// Handshakes toward an address a peer's own traffic points at, across all
+/// peers: call-ins to a proven address, and the proofs of an accepted peer's
+/// address on the IP its traffic comes from. A burst, then one a second.
 const CALL_IN_BURST_GLOBAL: f64 = 16.0;
 const CALL_INS_PER_SECOND: f64 = 1.0;
+/// Call-ins toward an address nothing proved (a peer that moved, or one
+/// never proven), across all peers: a burst, then one every ten seconds, the
+/// pace of probes, from a budget of their own so that the peers the
+/// application dialed keep the probe budget their failover needs.
+const AIMED_BURST_GLOBAL: f64 = 10.0;
+const AIMED_PER_SECOND: f64 = 0.1;
+/// How long a peer's entry exists before it counts as settled. A shared
+/// budget keeps half of its burst for settled peers, so ids admitted in a
+/// burst (any id, under the default introduction policy) cannot leave none
+/// for the peers that were there before them; a new id costs nothing, a
+/// minute of holding a connection does.
+const SETTLED_AFTER: Duration = Duration::from_secs(60);
+/// How long call-ins go on once the peer's latest word is that it has no
+/// Warren address. Calling in is worth it while that word may be stale (the
+/// peer's tunnel came back but its next announcement is still on its way, a
+/// relay that rides the same tunnel can take tens of seconds to carry it), and
+/// harmful once the port may belong to someone else: an exit grants a port
+/// another subscriber released to a third one only five minutes after the
+/// release (warrenguard `NATPMP_PORT_COOLDOWN_SECS`, armed at release and at
+/// lease expiry, `warrenguard-natpmp-server` `allocator.rs` `port_eligible`;
+/// warren-core doc 99). A minute stays well inside it, with room for the
+/// announcement to arrive late and for a call-in already running to end.
+pub(crate) const CALL_IN_NO_ADDRESS_LIMIT: Duration = Duration::from_secs(60);
 /// Call-ins at the short backoff before the long one takes over: about as
 /// long as a connection outlives a silent gap
 /// ([`crate::CONNECTION_IDLE_TIMEOUT`]), a call-in and a backoff at a time.
@@ -437,6 +476,10 @@ struct Peer {
     /// that it has none (a gap of its tunnel): where a call-in goes for a peer
     /// we only accepted.
     call_in_addr: Option<SocketAddrV4>,
+    /// Since when the peer's latest word is that it has no Warren address.
+    no_address_since: Option<Instant>,
+    /// When it was last granted a token of a shared budget.
+    served: Option<Instant>,
     /// The address its probe runs on.
     probing: Option<SocketAddrV4>,
     budgets: Budgets,
@@ -508,6 +551,8 @@ impl Peer {
             proven: None,
             announced: None,
             call_in_addr: None,
+            no_address_since: None,
+            served: None,
             probing: None,
             budgets,
             introduced: None,
@@ -540,22 +585,28 @@ impl Peer {
         !clients.is_empty() && clients.iter().all(is_warren_direct)
     }
 
-    /// Where a call-in toward this peer goes, and whether that address is on
-    /// an IP the peer's own traffic was proven on: the address a handshake
-    /// proved for a peer we dialed, whose name routes there; for a peer we
-    /// only accepted, the latest address it announced (kept through a gap of
-    /// its tunnel, during which it announces none). A target off the proven
-    /// IP is one the peer chose alone, after a move or before any proof: it
-    /// spends the probe budget, so that a peer can aim no more call-ins than
-    /// probes at a host of its choice.
+    /// Where a call-in toward this peer goes, and whether that address is the
+    /// one a handshake with the peer's key proved: the proven address, for a
+    /// peer we dialed, whose name routes there; for a peer we only accepted,
+    /// the latest address it announced (kept through a gap of its tunnel). A
+    /// target other than the proven socket address, port included, is one
+    /// the peer chose alone (a move, an address not proven yet, another port
+    /// of its exit, which may be another subscriber's): it spends the probe
+    /// budget, so that a peer aims no more call-ins than probes at a host of
+    /// its choice.
     fn call_in_target(&self) -> Option<(SocketAddrV4, bool)> {
         let target = if self.name.is_some() {
             self.proven?
         } else {
             self.call_in_addr?
         };
-        let on_proven_ip = self.proven.is_some_and(|p| p.ip() == target.ip());
-        is_forwarded_addr(target).then_some((target, on_proven_ip))
+        is_forwarded_addr(target).then_some((target, self.proven == Some(target)))
+    }
+
+    /// Whether the peer was admitted long enough ago to draw on the share
+    /// of a shared budget that newcomers leave.
+    fn settled(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created) >= SETTLED_AFTER
     }
 
     fn live_app(&mut self) -> Vec<Connection> {
@@ -599,13 +650,38 @@ struct Effects {
     route: Vec<(SocketAddrV4, SocketAddrV4)>,
 }
 
+/// A budget every peer draws on once its own allows, as a backstop behind
+/// the per-peer buckets. Peers take from it in turn, the one served longest
+/// ago first (see [`grant`]), and a peer that is not settled leaves the last
+/// half of the burst to those that are.
+struct Shared {
+    bucket: Bucket,
+    reserve: f64,
+}
+
+impl Shared {
+    fn new(burst: f64, per_second: f64) -> Self {
+        Self {
+            bucket: Bucket::new(burst, per_second),
+            reserve: (burst / 2.0).floor(),
+        }
+    }
+
+    fn take(&mut self, now: std::time::Instant, settled: bool) -> bool {
+        let keep = if settled { 0.0 } else { self.reserve };
+        self.bucket.take_leaving(now, keep)
+    }
+}
+
 struct State {
     peers: HashMap<EndpointId, Peer>,
     /// Every address bound to a peer (its name, proven address, or probe):
     /// an address bound to one endpoint id is never taken by another.
     claims: HashMap<SocketAddrV4, EndpointId>,
+    /// Probes of the peers the application dialed, and only theirs.
     probes: Bucket,
-    call_ins: Bucket,
+    call_ins: Shared,
+    aimed: Shared,
     /// The budgets of endpoint ids whose entry went, with when each was
     /// retired.
     retired: HashMap<EndpointId, (Budgets, Instant)>,
@@ -619,7 +695,8 @@ impl Default for State {
             peers: HashMap::new(),
             claims: HashMap::new(),
             probes: Bucket::new(PROBE_BURST_GLOBAL, PROBES_PER_SECOND),
-            call_ins: Bucket::new(CALL_IN_BURST_GLOBAL, CALL_INS_PER_SECOND),
+            call_ins: Shared::new(CALL_IN_BURST_GLOBAL, CALL_INS_PER_SECOND),
+            aimed: Shared::new(AIMED_BURST_GLOBAL, AIMED_PER_SECOND),
             retired: HashMap::new(),
             connecting: HashMap::new(),
         }
@@ -980,6 +1057,9 @@ impl Keeper {
             peer.announced = addr;
             if addr.is_some() {
                 peer.call_in_addr = addr;
+                peer.no_address_since = None;
+            } else {
+                peer.no_address_since.get_or_insert(now);
             }
             #[cfg(test)]
             self.started
@@ -1045,6 +1125,30 @@ impl Keeper {
                 && state.claims.get(&addr) == Some(&id)
             {
                 state.claims.remove(&addr);
+            }
+        }
+        self.apply(effects);
+    }
+
+    /// A call-in of `addr` for `id` ended; `reached` when its handshake with
+    /// the peer's key completed there. That is the proof a probe gives, so
+    /// the address a peer we only accepted announced is proven by it.
+    fn call_in_done(&self, id: EndpointId, addr: SocketAddrV4, reached: bool) {
+        let mut effects = Effects::default();
+        {
+            let mut state = self.state();
+            let taken = state.claims.get(&addr).is_some_and(|owner| *owner != id);
+            let Some(peer) = state.peers.get_mut(&id) else {
+                return;
+            };
+            peer.call_in.busy = false;
+            if reached
+                && !taken
+                && peer.name.is_none()
+                && peer.announced == Some(addr)
+                && peer.proven != Some(addr)
+            {
+                state.prove(id, addr, &mut effects);
             }
         }
         self.apply(effects);
@@ -1211,6 +1315,35 @@ impl Keeper {
     #[cfg(test)]
     pub(crate) fn admits(&self, ip: Ipv4Addr) -> bool {
         self.ingress.admits(ip)
+    }
+
+    /// Whether the probe budget of the dialed peers holds its whole burst.
+    #[cfg(test)]
+    pub(crate) fn probe_budget_full(&self) -> bool {
+        self.state().probes.full(std::time::Instant::now())
+    }
+
+    /// The Warren addresses `id`'s application connections have paths on.
+    #[cfg(test)]
+    pub(crate) fn warren_paths_of(&self, id: EndpointId) -> Vec<SocketAddrV4> {
+        let conns = self
+            .state()
+            .peers
+            .get_mut(&id)
+            .map(Peer::live_app)
+            .unwrap_or_default();
+        conns
+            .iter()
+            .flat_map(|conn| {
+                conn.paths()
+                    .iter()
+                    .filter_map(|path| match path.remote_addr() {
+                        TransportAddr::Custom(custom) => parse_warren_addr(custom),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 }
 
@@ -1381,7 +1514,7 @@ pub(crate) enum Done {
     Announce(EndpointId, Option<SocketAddrV4>, bool),
     Poke(EndpointId, bool),
     DialBack(EndpointId),
-    CallIn(EndpointId, Verdict),
+    CallIn(EndpointId, SocketAddrV4, Verdict),
 }
 
 /// A control connection the keeper holds, and the task reading it.
@@ -1633,10 +1766,8 @@ impl KeeperTask {
                 }
             }
             Done::DialBack(id) => self.keeper.dial_back_done(id),
-            Done::CallIn(id, verdict) => {
-                if let Some(p) = self.keeper.state().peers.get_mut(&id) {
-                    p.call_in.busy = false;
-                }
+            Done::CallIn(id, addr, verdict) => {
+                self.keeper.call_in_done(id, addr, verdict.reached);
                 closing.spawn(verdict.close());
             }
         }
@@ -1679,7 +1810,7 @@ impl KeeperTask {
         let mut idle = Vec::new();
         let mut rejoined = false;
         let mut plan: Vec<(EndpointId, Job)> = Vec::new();
-        let mut adopt: Vec<(EndpointId, SocketAddrV4)> = Vec::new();
+        let mut asks: Vec<Ask> = Vec::new();
         let mut effects = Effects::default();
         {
             let mut guard = self.keeper.state();
@@ -1770,37 +1901,37 @@ impl KeeperTask {
                 // bring it back.
                 let serving: Vec<&Connection> =
                     app.iter().filter(|c| c.side().is_server()).collect();
+                let mut calling_in = false;
                 if !serving.is_empty() {
-                    let clock = now.into_std();
                     if serving.iter().any(|c| is_warren_direct(c)) {
                         peer.call_in.reset();
                     } else if self.calls_in
                         && can_dial
                         && peer.call_in.due(now)
-                        && let Some((target, on_proven_ip)) = peer.call_in_target()
-                        && state.claims.get(&target).is_none_or(|owner| owner == id)
-                        && (if on_proven_ip {
-                            peer.budgets.call_ins.has(clock) && state.call_ins.take(clock)
-                        } else {
-                            peer.budgets.probes.has(clock) && state.probes.take(clock)
+                        // One handshake toward the peer at a time: a probe
+                        // and a call-in of one address cannot both hold its
+                        // datagrams.
+                        && peer.probing.is_none()
+                        // The peer's word that it has no address may be stale
+                        // for a while, never for long (see the constant).
+                        && peer.no_address_since.is_none_or(|since| {
+                            now.saturating_duration_since(since) < CALL_IN_NO_ADDRESS_LIMIT
                         })
+                        && let Some((target, proven)) = peer.call_in_target()
+                        // Like a probe, a call-in never goes to an address
+                        // another peer is bound to, seen from or vouches
+                        // for: while it runs, the transport hands every
+                        // datagram from its target to it instead of iroh.
+                        && state.claims.get(&target).is_none_or(|owner| owner == id)
+                        && observed.get(&target).is_none_or(|o| o == id)
+                        && vouched.get(&target).is_none_or(|o| o == id)
                     {
-                        if on_proven_ip {
-                            peer.budgets.call_ins.take(clock);
-                        } else {
-                            peer.budgets.probes.take(clock);
-                        }
-                        // Patient for as long as a connection outlives a
-                        // silent gap, then at the pace of every other
-                        // attempt: a peer the relay alone carries for good
-                        // costs a call-in every 30 s.
-                        let max = if peer.call_in.tries < CALL_IN_PATIENT_TRIES {
-                            CALL_IN_MAX_BACKOFF
-                        } else {
-                            MAX_BACKOFF
-                        };
-                        peer.call_in.start_within(now, CALL_IN_FIRST_BACKOFF, max);
-                        plan.push((*id, Job::CallIn(target)));
+                        asks.push(Ask {
+                            id: *id,
+                            kind: AskKind::CallIn(target),
+                            proven,
+                        });
+                        calling_in = true;
                     }
                 }
                 // A lost Warren selection is held for a regain only for a peer
@@ -1828,20 +1959,7 @@ impl KeeperTask {
                     let seen_from_other = observed.get(&announced).is_some_and(|o| o != id)
                         || vouched.get(&announced).is_some_and(|o| o != id);
                     let clock = now.into_std();
-                    if peer.name.is_none() {
-                        // Nothing is routed to a peer we only accepted: the
-                        // announcement only says which IP to look on, and
-                        // what is admitted and claimed is the address its own
-                        // connection is seen from there (let through first
-                        // because the peer introduced that IP).
-                        if peer.proven.map(|p| *p.ip()) != Some(*announced.ip())
-                            && let Some(&path) = seen.get(&(*id, *announced.ip()))
-                            && state.claims.get(&path).is_none_or(|owner| owner == id)
-                        {
-                            state.claims.insert(path, *id);
-                            adopt.push((*id, path));
-                        }
-                    } else if peer.probing.is_none()
+                    let may_probe = peer.probing.is_none()
                         && can_dial
                         && peer.probe.due(now)
                         // Our own new address reaches the peer first (its
@@ -1852,7 +1970,31 @@ impl KeeperTask {
                         // waits: no token is spent, and the address is never
                         // probed while it stays bound elsewhere.
                         && !claimed_by_other
-                        && !seen_from_other
+                        && !seen_from_other;
+                    if peer.name.is_none() {
+                        // Nothing is routed to a peer we only accepted, and
+                        // the paths iroh lists do not prove an address: one
+                        // is recorded as it stands when iroh registers it,
+                        // which a peer that spoofs its source can move
+                        // before its validation. The announced address is
+                        // proven like a dialed peer's, by a handshake with
+                        // the peer's key over it alone, and only once the
+                        // peer's own traffic is seen on its IP.
+                        // A call-in that reaches the peer proves the address
+                        // as well (see `call_in_done`): no proof runs beside
+                        // one.
+                        if may_probe
+                            && !peer.call_in.busy
+                            && !calling_in
+                            && seen.contains_key(&(*id, *announced.ip()))
+                        {
+                            asks.push(Ask {
+                                id: *id,
+                                kind: AskKind::Proof(announced),
+                                proven: false,
+                            });
+                        }
+                    } else if may_probe
                         && peer.budgets.probes.has(clock)
                         && state.probes.take(clock)
                     {
@@ -1876,9 +2018,7 @@ impl KeeperTask {
                     plan.push((*id, Job::Regain(clients)));
                 }
             }
-            for (id, addr) in adopt {
-                state.prove(id, addr, &mut effects);
-            }
+            plan.extend(grant(state, asks, now));
         }
         if rejoined {
             self.keeper.rejoin.send_modify(|n| *n = n.wrapping_add(1));
@@ -1945,12 +2085,95 @@ impl KeeperTask {
                     .push((id, addr));
                 let kit = self.kit.clone();
                 let identity = endpoint.secret_key().clone();
-                jobs.spawn(
-                    async move { Done::CallIn(id, call_in(&kit, identity, id, addr).await) },
-                );
+                jobs.spawn(async move {
+                    Done::CallIn(id, addr, call_in(&kit, identity, id, addr).await)
+                });
             }
         }
     }
+}
+
+/// A handshake a peer is due for that draws on a shared budget.
+struct Ask {
+    id: EndpointId,
+    kind: AskKind,
+    /// Toward the address a handshake already proved for the peer.
+    proven: bool,
+}
+
+#[derive(Clone, Copy)]
+enum AskKind {
+    CallIn(SocketAddrV4),
+    /// The proof of an address an accepted peer announced on the IP its
+    /// traffic comes from.
+    Proof(SocketAddrV4),
+}
+
+/// Grants the asks the budgets allow. Each spends from the peer's own
+/// bucket (the call-in one toward its proven address, the probe one toward
+/// any other), then from a shared budget: the call-in one for a handshake
+/// a peer's own traffic points at, the aimed one for a call-in nothing
+/// proved. The peer served longest ago goes first, a peer never served
+/// counting from its admission, so a stranger admitted later never goes
+/// before a peer that waits, and peers that keep asking take turns.
+fn grant(state: &mut State, mut asks: Vec<Ask>, now: Instant) -> Vec<(EndpointId, Job)> {
+    let clock = now.into_std();
+    asks.sort_by_key(|ask| {
+        state
+            .peers
+            .get(&ask.id)
+            .map(|peer| peer.served.unwrap_or(peer.created))
+    });
+    let mut plan = Vec::new();
+    for ask in asks {
+        let (AskKind::CallIn(target) | AskKind::Proof(target)) = ask.kind;
+        if state
+            .claims
+            .get(&target)
+            .is_some_and(|owner| *owner != ask.id)
+        {
+            continue;
+        }
+        let Some(peer) = state.peers.get_mut(&ask.id) else {
+            continue;
+        };
+        let settled = peer.settled(now);
+        let own = if ask.proven {
+            &mut peer.budgets.call_ins
+        } else {
+            &mut peer.budgets.probes
+        };
+        let shared = match ask.kind {
+            AskKind::CallIn(_) if !ask.proven => &mut state.aimed,
+            _ => &mut state.call_ins,
+        };
+        if !own.has(clock) || !shared.take(clock, settled) {
+            continue;
+        }
+        own.take(clock);
+        peer.served = Some(now);
+        match ask.kind {
+            AskKind::CallIn(target) => {
+                // Patient for as long as a connection outlives a silent
+                // gap, then at the pace of every other attempt: a peer the
+                // relay alone carries for good costs a call-in every 30 s.
+                let max = if peer.call_in.tries < CALL_IN_PATIENT_TRIES {
+                    CALL_IN_MAX_BACKOFF
+                } else {
+                    MAX_BACKOFF
+                };
+                peer.call_in.start_within(now, CALL_IN_FIRST_BACKOFF, max);
+                plan.push((ask.id, Job::CallIn(target)));
+            }
+            AskKind::Proof(target) => {
+                peer.probe.start(now);
+                peer.probing = Some(target);
+                state.claims.insert(target, ask.id);
+                plan.push((ask.id, Job::Probe(target)));
+            }
+        }
+    }
+    plan
 }
 
 enum Job {
@@ -2229,6 +2452,76 @@ mod tests {
             "the probe budget is still spent"
         );
         assert!(!peer.budgets.hellos.full(now), "and so is the hello one");
+    }
+
+    fn call_in_ask(id: EndpointId) -> Ask {
+        Ask {
+            id,
+            kind: AskKind::CallIn(a("95.216.30.1:50000")),
+            proven: true,
+        }
+    }
+
+    #[test]
+    fn newly_admitted_peers_leave_half_of_a_shared_budget_to_settled_ones() {
+        let mut state = State::default();
+        let mut effects = Effects::default();
+        let now = Instant::now();
+        let settled = nth(0);
+        state.entry(settled, false, &mut effects).unwrap().created =
+            now.checked_sub(SETTLED_AFTER).unwrap();
+        let newcomers: Vec<EndpointId> = (1..=30).map(nth).collect();
+        for id in &newcomers {
+            state.entry(*id, false, &mut effects).unwrap();
+        }
+
+        let first = grant(
+            &mut state,
+            newcomers.iter().copied().map(call_in_ask).collect(),
+            now,
+        );
+        let mut again: Vec<Ask> = newcomers.iter().copied().map(call_in_ask).collect();
+        again.push(call_in_ask(settled));
+        let second = grant(&mut state, again, now);
+
+        assert_eq!(first.len(), 8, "newcomers take half of a burst of 16");
+        assert_eq!(
+            second.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![settled],
+            "the rest goes to the peer that was there before them"
+        );
+    }
+
+    #[test]
+    fn peers_that_keep_asking_take_a_shared_budget_in_turn() {
+        let mut state = State {
+            call_ins: Shared::new(1.0, 1.0),
+            ..State::default()
+        };
+        let mut effects = Effects::default();
+        let now = Instant::now();
+        let ids: Vec<EndpointId> = (0..4).map(nth).collect();
+        for id in &ids {
+            state.entry(*id, false, &mut effects).unwrap().created =
+                now.checked_sub(SETTLED_AFTER).unwrap();
+        }
+
+        let mut served = Vec::new();
+        for round in 0..4 {
+            let at = now + Duration::from_secs(round);
+            let granted = grant(
+                &mut state,
+                ids.iter().copied().map(call_in_ask).collect(),
+                at,
+            );
+            assert_eq!(granted.len(), 1, "one token a second");
+            served.push(granted[0].0);
+        }
+
+        served.sort_by_key(|id| *id.as_bytes());
+        let mut all = ids.clone();
+        all.sort_by_key(|id| *id.as_bytes());
+        assert_eq!(served, all, "each peer was served once in four seconds");
     }
 
     #[test]

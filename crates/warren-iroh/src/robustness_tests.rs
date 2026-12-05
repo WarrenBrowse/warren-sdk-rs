@@ -306,10 +306,7 @@ async fn a_long_gap_in_the_dialers_own_tunnel_comes_back_on_warren() {
 /// connection let go onto the relay comes back on Warren only through the
 /// application's cycle.
 async fn earlier_version_peer(net: &SimNet, map: &iroh::RelayMap) -> crate::tests::Peer {
-    peer_with(net, EXIT_2, FULL_BUDGET, Some(map), |b| {
-        b.test_without_call_in()
-    })
-    .await
+    peer_with(net, EXIT_2, FULL_BUDGET, Some(map), |b| b.call_in(false)).await
 }
 
 /// Whether a restart left the next connection to start fresh: the restart

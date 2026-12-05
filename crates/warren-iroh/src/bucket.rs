@@ -22,12 +22,17 @@ impl Bucket {
 
     /// Takes one token if there is one.
     pub(crate) fn take(&mut self, now: Instant) -> bool {
+        self.take_leaving(now, 0.0)
+    }
+
+    /// Takes one token if `keep` tokens are still there after it.
+    pub(crate) fn take_leaving(&mut self, now: Instant, keep: f64) -> bool {
         if let Some(last) = self.last {
             let refill = now.saturating_duration_since(last).as_secs_f64() * self.per_second;
             self.tokens = (self.tokens + refill).min(self.burst);
         }
         self.last = Some(now);
-        if self.tokens >= 1.0 {
+        if self.tokens >= keep + 1.0 {
             self.tokens -= 1.0;
             true
         } else {
@@ -81,6 +86,17 @@ mod tests {
         let later = t0 + Duration::from_secs(3600);
         assert!(bucket.take(later) && bucket.take(later));
         assert!(!bucket.take(later));
+    }
+
+    #[test]
+    fn a_take_that_must_leave_tokens_stops_short_of_them() {
+        let mut bucket = Bucket::new(4.0, 1.0);
+        let t0 = Instant::now();
+
+        assert!(bucket.take_leaving(t0, 2.0) && bucket.take_leaving(t0, 2.0));
+        assert!(!bucket.take_leaving(t0, 2.0), "two must stay");
+        assert!(bucket.take(t0) && bucket.take(t0), "a plain take gets them");
+        assert!(!bucket.take(t0));
     }
 
     #[test]

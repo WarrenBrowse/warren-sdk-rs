@@ -90,8 +90,6 @@ pub struct WarrenEndpointBuilder {
     /// Holds the tests' relay leg while a first connection is set up.
     #[cfg(test)]
     relay_hold: Option<watch::Sender<bool>>,
-    /// Off for the tests that play a peer of an earlier version.
-    #[cfg(test)]
     calls_in: bool,
 }
 
@@ -128,15 +126,24 @@ impl WarrenEndpointBuilder {
             controller: None,
             #[cfg(test)]
             relay_hold: None,
-            #[cfg(test)]
             calls_in: true,
         }
     }
 
-    /// An endpoint that never calls in, as one of an earlier version.
-    #[cfg(test)]
-    pub(crate) fn test_without_call_in(mut self) -> Self {
-        self.calls_in = false;
+    /// Whether the endpoint calls in to a peer whose connection it only
+    /// accepted (on by default).
+    ///
+    /// A connection the peer dialed comes back on the Warren path, after a
+    /// gap that let it go onto the relay, only when this endpoint dials the
+    /// peer over Warren under its own identity (see [`PATH_ALPN`] and the
+    /// crate documentation). Turned off, the endpoint never sends that
+    /// handshake, and a connection the peer dialed stays on the relay until
+    /// the peer's application restarts it
+    /// ([`WarrenEndpoint::warren_regainable`] on the peer's side), as with a
+    /// peer of an earlier version.
+    #[must_use]
+    pub fn call_in(mut self, on: bool) -> Self {
+        self.calls_in = on;
         self
     }
 
@@ -363,17 +370,18 @@ impl WarrenEndpointBuilder {
             warren_tx,
             can_dial_tx,
         ));
+        let kit = ProbeKit::of(&transport);
         let task = KeeperTask {
             endpoint: endpoint.clone(),
             keeper: keeper.clone(),
             commands,
-            kit: ProbeKit::of(&transport),
+            #[cfg(test)]
+            kit: kit.clone(),
+            #[cfg(not(test))]
+            kit,
             own: warren_rx.clone(),
             can_dial: can_dial_rx,
-            #[cfg(test)]
             calls_in: self.calls_in,
-            #[cfg(not(test))]
-            calls_in: true,
         };
         let keeper_task = tokio::spawn(task.run());
         Ok(WarrenEndpoint {
@@ -387,6 +395,8 @@ impl WarrenEndpointBuilder {
             tasks: vec![follower, keeper_task],
             #[cfg(test)]
             relay_hold: self.relay_hold,
+            #[cfg(test)]
+            kit,
         })
     }
 }
@@ -485,6 +495,10 @@ pub struct WarrenEndpoint {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     #[cfg(test)]
     relay_hold: Option<watch::Sender<bool>>,
+    /// The keeper's probe kit, for the tests that run a call-in themselves
+    /// or count what probes took from iroh.
+    #[cfg(test)]
+    kit: ProbeKit,
 }
 
 /// Lowers the tests' relay hold however the connect it covers ends.
@@ -933,6 +947,42 @@ impl WarrenEndpoint {
         async move {
             let _ = job.await;
         }
+    }
+
+    /// Whether the probe budget of the dialed peers holds its whole burst.
+    #[cfg(test)]
+    pub(crate) fn probe_budget_full(&self) -> bool {
+        self.keeper.probe_budget_full()
+    }
+
+    /// Datagrams from `addr` that a probe or a call-in took instead of iroh.
+    #[cfg(test)]
+    pub(crate) fn diverted_from(&self, addr: SocketAddrV4) -> u64 {
+        self.kit
+            .diverted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&addr)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// A call-in to `id` over `addr` alone, run by the test: whether it
+    /// reached a host holding `id`'s key.
+    #[cfg(test)]
+    pub(crate) async fn call_in_once(&self, id: EndpointId, addr: SocketAddrV4) -> bool {
+        let verdict =
+            crate::probe::call_in(&self.kit, self.endpoint.secret_key().clone(), id, addr).await;
+        let reached = verdict.reached;
+        verdict.close().await;
+        reached
+    }
+
+    /// The Warren addresses the paths of `id`'s application connections run
+    /// on, as this endpoint sees them.
+    #[cfg(test)]
+    pub(crate) fn warren_paths_of(&self, id: EndpointId) -> Vec<SocketAddrV4> {
+        self.keeper.warren_paths_of(id)
     }
 
     #[cfg(test)]

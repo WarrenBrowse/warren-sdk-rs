@@ -339,9 +339,15 @@ async fn leak_scenario() {
         crate::tests::echo_once(&conn, b"after failover").await,
         b"after failover"
     );
+    // The dialer's tunnel goes down for long enough that the listener's side
+    // of the connection leaves Warren and the listener calls in: the
+    // call-in's throwaway endpoint binds and dials under the sampler too.
     handles[0].down();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let called_in =
+        crate::tests::wait_until(Duration::from_secs(30), || !b.call_ins_started().is_empty())
+            .await;
     handles[0].up(Ipv4Addr::new(51, 15, 20, 1), FULL_BUDGET);
+    assert!(called_in, "the scenario ran no call-in");
     assert_eq!(
         crate::tests::echo_once(&conn, b"after the gap").await,
         b"after the gap"

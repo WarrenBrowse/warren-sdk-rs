@@ -195,9 +195,11 @@ pub(crate) async fn with_test_relay(
     }
 }
 
-/// Waits until `holder` has taken in the Warren address `peer` announced, as
-/// it has on any connection that ran for a moment before a gap: the address a
-/// call-in goes to.
+/// Waits until `holder` has taken in the Warren address `peer` announced and
+/// proven it by a handshake with `peer`'s key, as it has on any connection
+/// that ran for a moment before a gap: the address a call-in goes to, at the
+/// call-in pace. A gap that starts before the proof leaves the address
+/// unproven, and its call-ins run at the probe pace.
 pub(crate) async fn knows_address(holder: &Peer, peer: &Peer) -> bool {
     let id = peer.ep.id();
     let Some(addr) = peer.ep.warren_addr() else {
@@ -208,6 +210,7 @@ pub(crate) async fn knows_address(holder: &Peer, peer: &Peer) -> bool {
             .ep
             .announcements_applied()
             .contains(&(id, Some(addr)))
+            && holder.ep.proven_of(id) == Some(addr)
     })
     .await
 }

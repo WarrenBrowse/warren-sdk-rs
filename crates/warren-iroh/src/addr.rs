@@ -49,14 +49,23 @@ pub fn parse_warren_addr(addr: &CustomAddr) -> Option<SocketAddrV4> {
 }
 
 /// First port of the range Warren exits forward (RFC 6335 dynamic ports).
-pub const FORWARDED_PORT_MIN: u16 = 49_152;
+///
+/// The range is the engine's (`warrenguard_config::NATPMP_EXTERNAL_PORT_MIN`
+/// to `NATPMP_EXTERNAL_PORT_MAX`), which the exit's NAT-PMP allocator grants
+/// from. An exit host answers nothing of its own there: its firewall accepts
+/// a port of that range only for a flow the port-forward DNAT rewrote toward
+/// a subscriber, and drops anything else that is not a reply to a flow the
+/// host opened itself (warren-core `infra/aadeploy/alpine-custom-script.sh`,
+/// input chain). A probe or a call-in to such a port therefore reaches a
+/// subscriber's mapping or nobody.
+pub const FORWARDED_PORT_MIN: u16 = warrenguard_config::NATPMP_EXTERNAL_PORT_MIN;
 
 /// Whether `addr` can be a peer's forwarded address on a Warren exit: a
 /// global unicast IPv4 and a port in the forwarded range. A peer's announced
 /// address is untrusted input; anything else (a tunnel gateway, a private,
 /// loopback, link-local, shared, documentation, benchmarking, multicast or
-/// reserved address, or a low port) would let a peer aim this endpoint's
-/// traffic at a host that is not a Warren exit mapping.
+/// reserved address, or a port outside the range) would let a peer aim this
+/// endpoint's traffic at a host that is not a Warren exit mapping.
 #[must_use]
 pub fn is_forwarded_addr(addr: SocketAddrV4) -> bool {
     let ip = *addr.ip();
@@ -73,7 +82,9 @@ pub fn is_forwarded_addr(addr: SocketAddrV4) -> bool {
         || (a == 192 && b == 0 && c == 0)
         || (a == 198 && (b == 18 || b == 19))
         || a >= 240;
-    !not_global && addr.port() >= FORWARDED_PORT_MIN
+    !not_global
+        && (FORWARDED_PORT_MIN..=warrenguard_config::NATPMP_EXTERNAL_PORT_MAX)
+            .contains(&addr.port())
 }
 
 /// The Warren endpoints among `addrs`.
