@@ -9,6 +9,21 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- Every refusal of the account's own standing now stops a supervised
+  datapath at once with its cause, so `first_session` answers it within a
+  second instead of waiting out its bound: the device cap
+  (`Fatal(DeviceLimit)`), the issuer refusing the device clock
+  (`Fatal(ClockSkew)`), a ban (`Fatal(Banned)`, now latched by the token
+  refresh like the others), a revoked device (`Fatal(NotAuthorized)`, told
+  apart by `WarrenClient::device_revoked`), beside the missing subscription
+  (`Fatal(NotAuthorized)`). They were retried in silence: the browser helper
+  answered a wallet at its device cap `exit_unreachable` after 30 s. The
+  supervisor stops instead of retrying; a consumer starts a new datapath once
+  the user acted (freed a device, fixed the clock, the ban lapsed). A 5xx or
+  an unreachable API stays a retry with no verdict. One table-driven test
+  crosses every standing with the direct dial, the supervised proxy and the
+  packet datapath against a recording exit.
+
 - A client that registers a device (the browser helper, wclaude, the apps)
   is now told at once that an account which never subscribed has no
   subscription. warren-api refuses such a wallet's device registration with

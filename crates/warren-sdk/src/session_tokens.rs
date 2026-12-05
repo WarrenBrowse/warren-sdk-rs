@@ -141,6 +141,9 @@ struct Inner {
     /// refresh was refused because the request stamp fell outside the
     /// issuer's window (the server's clock minus this device's, when known).
     clock_refused: Mutex<Option<Option<i64>>>,
+    /// The issuer's last word on a ban of the wallet: `Some` when the last
+    /// refresh was refused because the account is banned.
+    banned: Mutex<Option<(warren_api::BanReasonCode, Option<u64>)>>,
     /// `true` once the first refresh has come back, whatever it answered.
     answered: tokio::sync::watch::Sender<bool>,
     refresh: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -159,6 +162,7 @@ impl Inner {
             device_limit: std::sync::atomic::AtomicBool::new(false),
             not_subscribed: std::sync::atomic::AtomicBool::new(false),
             clock_refused: Mutex::new(None),
+            banned: Mutex::new(None),
             answered: tokio::sync::watch::channel(false).0,
             refresh: Mutex::new(None),
         })
@@ -186,6 +190,13 @@ impl Inner {
                     Err(TokenClientError::Api(warren_api::ClientError::ClockSkew {
                         offset_secs,
                     })) => Some(*offset_secs),
+                    _ => None,
+                };
+                *inner.banned.lock().unwrap_or_else(PoisonError::into_inner) = match &answer {
+                    Err(TokenClientError::Api(warren_api::ClientError::Banned {
+                        reason_code,
+                        lapses_at_unix_secs,
+                    })) => Some((*reason_code, *lapses_at_unix_secs)),
                     _ => None,
                 };
                 inner.device_limit.store(
@@ -404,6 +415,17 @@ impl SessionTokens {
         }
         if self.not_subscribed() {
             return crate::SdkError::Api(warren_api::ClientError::NotSubscribed);
+        }
+        if let Some((reason_code, lapses_at_unix_secs)) = *self
+            .inner
+            .banned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return crate::SdkError::Api(warren_api::ClientError::Banned {
+                reason_code,
+                lapses_at_unix_secs,
+            });
         }
         match *self
             .inner

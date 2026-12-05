@@ -4566,12 +4566,12 @@ mod session_token_dials {
 
         let result = client.connect_multihop(&exit).await;
 
+        // The ban the issuer answered is named, as every refusal of the
+        // account's standing is.
         assert!(
             matches!(
                 result,
-                Err(SdkError::Multihop(MultihopError::NoSessionToken(
-                    NoSessionTokenCause::Empty
-                )))
+                Err(SdkError::Api(warren_api::ClientError::Banned { .. }))
             ),
             "got {:?}",
             result.map(|_| ())
@@ -5209,6 +5209,198 @@ mod device_registry {
             "answered at once"
         );
         assert!(seen.seen().is_empty(), "no setup reached the exit");
+    }
+
+    /// How the fake API answers a device's account, as warren-api does.
+    #[derive(Clone, Copy, Debug)]
+    enum Standing {
+        /// No subscription record: the registration is refused 403 (bare).
+        NeverSubscribedBare,
+        /// The same, the 403 naming `not_subscribed`.
+        NeverSubscribedTyped,
+        /// A subscription that ended: the mint refuses the epoch.
+        Expired,
+        /// The account's device cap: the registration is refused 409.
+        DeviceCap,
+        /// This device was revoked from another device of the account.
+        Revoked,
+        /// The wallet is banned: the mint is refused with the ban.
+        Banned,
+        /// The issuer refuses the request stamp: the device clock is off.
+        ClockSkew,
+        /// The issuer cannot serve (a 5xx): no verdict on the account.
+        IssuerDown,
+        /// The API cannot be reached: no verdict on the account.
+        Unreachable,
+    }
+
+    impl Standing {
+        /// The engine's verdict a dial left without a token by this standing
+        /// carries, or `None` for a transient failure, which stays a retry.
+        fn cause(self) -> Option<warren_transport::FatalCause> {
+            use warren_transport::FatalCause;
+            match self {
+                Self::NeverSubscribedBare
+                | Self::NeverSubscribedTyped
+                | Self::Expired
+                | Self::Revoked => Some(FatalCause::NotAuthorized),
+                Self::DeviceCap => Some(FatalCause::DeviceLimit),
+                Self::Banned => Some(FatalCause::Banned),
+                Self::ClockSkew => Some(FatalCause::ClockSkew),
+                Self::IssuerDown | Self::Unreachable => None,
+            }
+        }
+
+        /// The fake API answering as this standing, for the device at `path`.
+        fn issuer(self, path: &Path) -> FakeEntitlementIssuer {
+            let issuer = minting();
+            match self {
+                Self::NeverSubscribedBare => issuer.never_subscribed(Some("")),
+                Self::NeverSubscribedTyped => {
+                    issuer.never_subscribed(Some(r#"{"error":"not_subscribed"}"#));
+                }
+                Self::Expired => issuer.unsubscribe(),
+                Self::DeviceCap => issuer.reach_device_limit(),
+                Self::Revoked => issuer.revoke_device(kept_device_identity(path).device_id),
+                Self::Banned => issuer.ban(),
+                Self::ClockSkew => {
+                    issuer.answer_issues_with(401, r#"{"error":"clock_skew","offset_secs":900}"#);
+                }
+                Self::IssuerDown => issuer.answer_issues_with(503, ""),
+                Self::Unreachable => issuer.set_unreachable(true),
+            }
+            issuer
+        }
+    }
+
+    /// Where a consumer starts a datapath.
+    #[derive(Clone, Copy, Debug)]
+    enum Entry {
+        /// `connect_multihop`, the direct dial.
+        Direct,
+        /// The supervised proxy and its `first_session`: the browser
+        /// helper's and wclaude's path.
+        SupervisedProxy,
+        /// The supervised packet datapath: the TUN client's and the gateway's.
+        PacketDatapath,
+    }
+
+    /// What `entry` gives a device client of `standing`, against a
+    /// recording exit: the typed cause within a second and no setup at the
+    /// exit, or, for a transient failure, no verdict at all.
+    async fn standing_through(seed: u8, standing: Standing, entry: Entry) {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let (addr, keys, seen) = warren_test_support::spawn_token_multihop_exit(exit_key).await;
+        let exit = fake_verified_exit(addr, &keys);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device");
+        let issuer = standing.issuer(&path);
+        let client = std::sync::Arc::new(device_client(seed, issuer, &path));
+        let case = format!("{standing:?} through {entry:?}");
+        let cause = standing.cause();
+        let started = std::time::Instant::now();
+        match entry {
+            Entry::Direct => {
+                let err = client
+                    .connect_multihop(&exit)
+                    .await
+                    .map(|_| ())
+                    .expect_err("no token, no session");
+                let verdict = match err.retryability() {
+                    warren_transport::Retryability::Fatal(cause) => Some(cause),
+                    _ => None,
+                };
+                assert_eq!(verdict, cause, "{case}: {err:?}");
+            }
+            Entry::SupervisedProxy => {
+                let handle = client
+                    .start_proxy_supervised(
+                        &Circuit::SingleHop(exit),
+                        &warren_net::ProxyConfig {
+                            socks5: "127.0.0.1:0".parse().unwrap(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("the listeners bind");
+                let within = Duration::from_secs(if cause.is_some() { 30 } else { 2 });
+                let settled = handle.first_session(within).await;
+                match cause {
+                    Some(cause) => {
+                        assert_eq!(
+                            settled,
+                            Err(crate::FirstSessionError::Refused(cause)),
+                            "{case}"
+                        );
+                        assert_eq!(handle.state(), ConnectionState::Failed, "{case}");
+                        assert_eq!(handle.last_fatal(), Some(cause), "{case}");
+                    }
+                    None => assert!(
+                        matches!(settled, Err(crate::FirstSessionError::NotWithin { .. })),
+                        "{case}: a transient failure stays a retry, got {settled:?}"
+                    ),
+                }
+            }
+            Entry::PacketDatapath => {
+                let handle = client
+                    .start_packet_datapath_supervised(
+                        &Circuit::SingleHop(exit),
+                        FakeDevice::new(),
+                        &crate::client::PacketDatapathConfig::default(),
+                    )
+                    .await
+                    .expect("the datapath starts");
+                let mut states = handle.watch_state();
+                let failed = tokio::time::timeout(Duration::from_secs(2), async {
+                    while *states.borrow_and_update() != ConnectionState::Failed {
+                        if states.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                })
+                .await
+                .is_ok();
+                assert_eq!(failed, cause.is_some(), "{case}");
+                assert_eq!(handle.last_fatal(), cause, "{case}");
+            }
+        }
+        if cause.is_some() {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{case}: answered in {:?}",
+                started.elapsed()
+            );
+        }
+        assert!(seen.seen().is_empty(), "{case}: no setup reached the exit");
+        if matches!(standing, Standing::Revoked) {
+            assert!(
+                client.device_revoked(),
+                "{case}: told apart from the account"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_answer_on_the_account_comes_out_typed_at_once_through_every_entry() {
+        let standings = [
+            Standing::NeverSubscribedBare,
+            Standing::NeverSubscribedTyped,
+            Standing::Expired,
+            Standing::DeviceCap,
+            Standing::Revoked,
+            Standing::Banned,
+            Standing::ClockSkew,
+            Standing::IssuerDown,
+            Standing::Unreachable,
+        ];
+        let entries = [Entry::Direct, Entry::SupervisedProxy, Entry::PacketDatapath];
+        let mut seed = 0xB0_u8;
+        for standing in standings {
+            for entry in entries {
+                standing_through(seed, standing, entry).await;
+                seed += 1;
+            }
+        }
     }
 
     #[tokio::test]
