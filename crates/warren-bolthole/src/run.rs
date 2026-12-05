@@ -119,13 +119,16 @@ pub async fn run(env: GatewayEnv) -> anyhow::Result<i32> {
         key_fingerprint(&device)
     ));
 
+    // An unprovisioned anchor stops the start: an empty pin set would trust
+    // any self-consistent list.
+    let anchors = warren_sdk::product::TrustAnchors::resolve(
+        warren_sdk::product::CHANNEL,
+        env.server_pubkey_hex.as_deref(),
+        None,
+    )?;
     let mut builder = WarrenClient::builder()
         .identity(identity)
-        .server_pubkey_pin(
-            env.server_pubkey_hex
-                .as_deref()
-                .unwrap_or(warren_sdk::product::SERVER_PUBKEY_HEX),
-        )
+        .trust_anchors(&anchors)
         // A restarted gateway leads with its predecessor's serial, so the
         // exit hands it back its inner address.
         .token_rotation(warren_sdk::kept_token_rotation(

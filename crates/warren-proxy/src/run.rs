@@ -41,14 +41,16 @@ pub async fn run(config: Config) -> anyhow::Result<i32> {
         .context("the recovery phrase must be 12 or 24 BIP39 words")?;
     LOG.info(&warren_headless::account_line(&identity.address()));
 
+    // An unprovisioned anchor stops the start: an empty pin set would trust
+    // any self-consistent list.
+    let anchors = warren_sdk::product::TrustAnchors::resolve(
+        warren_sdk::product::CHANNEL,
+        config.server_pubkey_hex.as_deref(),
+        None,
+    )?;
     let mut builder = WarrenClient::builder()
         .identity(identity)
-        .server_pubkey_pin(
-            config
-                .server_pubkey_hex
-                .as_deref()
-                .unwrap_or(warren_sdk::product::SERVER_PUBKEY_HEX),
-        );
+        .trust_anchors(&anchors);
     if let Some(base) = &config.api_base {
         builder = builder.api_base(base.clone());
     }

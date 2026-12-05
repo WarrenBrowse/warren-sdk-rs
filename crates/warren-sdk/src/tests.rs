@@ -2694,6 +2694,28 @@ fn builder_constructs_with_identity() {
 }
 
 #[test]
+fn trust_anchors_pin_every_server_key_and_root_of_the_set() {
+    let anchors = crate::product::TrustAnchors {
+        server_pubkeys_hex: vec!["aa".repeat(32), "bb".repeat(32)],
+        multihop_root_pubkeys_hex: vec!["cc".repeat(32), "dd".repeat(32)],
+    };
+    let (id, _m) = WarrenIdentity::generate();
+
+    let client = WarrenClient::builder()
+        .identity(id)
+        .api_base("https://api.example.test")
+        .trust_anchors(&anchors)
+        .build()
+        .expect("a pinned client builds");
+
+    assert_eq!(client.server_pubkey_pins, anchors.server_pubkeys_hex);
+    assert_eq!(
+        client.multihop_root_pubkey_pins,
+        anchors.multihop_root_pubkeys_hex
+    );
+}
+
+#[test]
 fn request_ipv6_is_off_by_default_and_opt_in() {
     let (id, _m) = WarrenIdentity::generate();
     let default = WarrenClient::builder()

@@ -228,6 +228,18 @@ impl WarrenClientBuilder {
         self
     }
 
+    /// Pins every server key and every multi-hop root of `anchors`, the sets
+    /// a build resolves for its channel with
+    /// [`TrustAnchors::resolve`](crate::product::TrustAnchors::resolve).
+    #[must_use]
+    pub fn trust_anchors(mut self, anchors: &crate::product::TrustAnchors) -> Self {
+        self.server_pubkey_pins
+            .extend(anchors.server_pubkeys_hex.iter().cloned());
+        self.multihop_root_pubkey_pins
+            .extend(anchors.multihop_root_pubkeys_hex.iter().cloned());
+        self
+    }
+
     /// Pins the QUIC endpoint to the default-route source IP for each exit
     /// (multi-NIC determinism). Off by default (the OS chooses the source); falls
     /// back to an unspecified bind if detection fails.
