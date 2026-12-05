@@ -7,6 +7,23 @@ the pre-release `0.0.x` line.
 
 ## [Unreleased]
 
+### Fixed
+
+- A client that registers a device (the browser helper, wclaude, the apps)
+  is now told at once that an account which never subscribed has no
+  subscription. warren-api refuses such a wallet's device registration with
+  a body-less 403 and then refuses the unregistered device's mint
+  `device_unregistered` before it reads any epoch, so the per-epoch
+  `not_subscribed` the client latched never came: the helper's connect
+  waited out its 30 s bound and answered `exit_unreachable`, and wclaude
+  waited 18 s. `WarrenApiClient::register_device` now reads that 403, and a
+  later `{"error":"not_subscribed"}` body, as `ClientError::NotSubscribed`;
+  `TokenManager` latches it from the registration as it does from the mint,
+  stops the pass there, and asks the issuer nothing more. A 403 naming
+  anything else, `device_revoked`, the 409 cap and a 503 keep their meaning.
+  An account whose subscription ended still registers and is read from the
+  mint, as before.
+
 ### Security
 
 - Behaviour change: a client without a session token no longer contacts an

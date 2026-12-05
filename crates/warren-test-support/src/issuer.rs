@@ -60,6 +60,11 @@ pub struct FakeEntitlementIssuer {
     issue_answer: Mutex<Option<(u16, &'static str)>>,
     /// Set to fail every request at the transport, as an unreachable API.
     unreachable: AtomicBool,
+    /// When set, the account never subscribed: `POST /v1/devices` answers 403
+    /// with this body and records nothing, and an issue request naming a
+    /// device answers 403 `device_unregistered` before any epoch is read, as
+    /// warren-api does.
+    never_subscribed: Mutex<Option<&'static str>>,
 }
 
 impl FakeEntitlementIssuer {
@@ -89,6 +94,7 @@ impl FakeEntitlementIssuer {
             revoked_devices: Mutex::new(HashMap::new()),
             registered_names: Mutex::new(Vec::new()),
             device_limit_reached: AtomicBool::new(false),
+            never_subscribed: Mutex::new(None),
             keeps_no_statement: AtomicBool::new(false),
             not_subscribed: AtomicBool::new(false),
             issue_answer: Mutex::new(None),
@@ -180,6 +186,9 @@ impl FakeEntitlementIssuer {
             .map_or("", |(_, rest)| rest);
         match (request.method, path.strip_prefix('/')) {
             (Method::Post, None) => {
+                if let Some(body) = *self.never_subscribed.lock().expect("never subscribed") {
+                    return HttpResponse::new(403, body.as_bytes().to_vec());
+                }
                 let registration: DeviceRegistration =
                     serde_json::from_slice(&request.body).expect("a registration");
                 self.registered_names
@@ -267,6 +276,19 @@ impl FakeEntitlementIssuer {
     /// subscription, until [`Self::subscribe`].
     pub fn unsubscribe(&self) {
         self.not_subscribed.store(true, Ordering::SeqCst);
+    }
+
+    /// Answers as warren-api answers a wallet that never subscribed (no
+    /// subscription record at all): the device registration is refused 403
+    /// with `body` (bare today, `""`), and the mint then refuses the
+    /// unregistered device `device_unregistered`, so the per-epoch
+    /// `not_subscribed` of [`Self::unsubscribe`] never comes. `None` lifts it.
+    ///
+    /// # Panics
+    ///
+    /// When a test panicked while holding the answer.
+    pub fn never_subscribed(&self, body: Option<&'static str>) {
+        *self.never_subscribed.lock().expect("never subscribed") = body;
     }
 
     /// Mints again after [`Self::unsubscribe`]: the account subscribed.
@@ -441,6 +463,20 @@ impl HttpTransport for FakeEntitlementIssuer {
         }
         if let Some((status, body)) = *self.issue_answer.lock().expect("issue answer") {
             return Ok(HttpResponse::new(status, body.as_bytes().to_vec()));
+        }
+        if self
+            .never_subscribed
+            .lock()
+            .expect("never subscribed")
+            .is_some()
+            && serde_json::from_slice::<serde_json::Value>(&request.body)
+                .ok()
+                .is_some_and(|req| req.get("device_id").is_some_and(|d| !d.is_null()))
+        {
+            return Ok(HttpResponse::new(
+                403,
+                br#"{"error":"device_unregistered"}"#.to_vec(),
+            ));
         }
         Ok(self.issue(&request.body))
     }

@@ -93,6 +93,10 @@ struct FakeIssuer {
     /// When set, every issue call waits for a permit before it answers, so a
     /// test can hold a refresh in flight.
     issue_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// When set, `POST /v1/devices` answers 403 with this body and records
+    /// nothing, as warren-api answers a wallet that holds no subscription
+    /// (a bare 403 today; a `not_subscribed` body read the same).
+    never_subscribed: Mutex<Option<&'static str>>,
 }
 
 impl FakeIssuer {
@@ -127,6 +131,7 @@ impl FakeIssuer {
             registered_names: Mutex::new(Vec::new()),
             device_limit_reached: AtomicBool::new(false),
             issue_gate: None,
+            never_subscribed: Mutex::new(None),
         }
     }
 
@@ -147,6 +152,9 @@ impl FakeIssuer {
         }
         if self.fail_register_once.swap(false, Ordering::SeqCst) {
             return HttpResponse::new(503, Vec::new());
+        }
+        if let Some(body) = *self.never_subscribed.lock().unwrap() {
+            return HttpResponse::new(403, body.as_bytes().to_vec());
         }
         self.registered_names
             .lock()
@@ -1392,6 +1400,103 @@ async fn an_unregistered_device_registers_then_asks_again() {
     );
     assert_eq!(manager.available(100), QUOTA as usize);
     assert!(!manager.device_revoked());
+}
+
+/// A device of a wallet that never subscribed: warren-api refuses its
+/// registration with a 403 (bare, or naming `not_subscribed`), then refuses
+/// the unregistered device's mint `device_unregistered` before it reads any
+/// epoch, so the per-epoch `not_subscribed` never comes.
+async fn a_never_subscribed_device_reads_as_no_subscription(body: &'static str) {
+    let mut fake = FakeIssuer::new(&[100, 101]);
+    fake.enforce_devices = true;
+    *fake.never_subscribed.lock().unwrap() = Some(body);
+    let api = std::sync::Arc::new(client(fake));
+    let manager = TokenManager::new(api.clone(), session_key()).with_device(this_device());
+
+    let refreshed = manager.refresh(100 * EPOCH_SECS + 5).await;
+
+    assert!(
+        matches!(
+            refreshed,
+            Err(TokenClientError::Api(ClientError::NotSubscribed))
+        ),
+        "got {refreshed:?}"
+    );
+    assert!(manager.not_subscribed());
+    assert_eq!(
+        api.transport().issue_calls.load(Ordering::SeqCst),
+        0,
+        "nothing is asked of an issuer that will only refuse the device"
+    );
+    assert_eq!(api.transport().register_calls.load(Ordering::SeqCst), 1);
+    assert!(!manager.device_revoked());
+
+    // The user subscribes: the next pass registers, mints, and the account
+    // is no longer read as unsubscribed.
+    *api.transport().never_subscribed.lock().unwrap() = None;
+    manager
+        .refresh(100 * EPOCH_SECS + 5)
+        .await
+        .expect("subscribed");
+    assert!(!manager.not_subscribed());
+    assert_eq!(manager.available(100), QUOTA as usize);
+}
+
+#[tokio::test]
+async fn a_registration_refused_with_a_bare_403_reads_as_no_subscription() {
+    a_never_subscribed_device_reads_as_no_subscription("").await;
+}
+
+#[tokio::test]
+async fn a_registration_refused_not_subscribed_reads_as_no_subscription() {
+    a_never_subscribed_device_reads_as_no_subscription(r#"{"error":"not_subscribed"}"#).await;
+}
+
+#[tokio::test]
+async fn a_mint_refused_unregistered_after_a_registration_refused_for_the_subscription_stops_there()
+{
+    // The pass's own registration meets a 503; the mint then refuses the
+    // unknown device, and the one registration it allows meets the 403.
+    let mut fake = FakeIssuer::new(&[100, 101]);
+    fake.enforce_devices = true;
+    fake.fail_register_once.store(true, Ordering::SeqCst);
+    *fake.never_subscribed.lock().unwrap() = Some("");
+    let api = std::sync::Arc::new(client(fake));
+    let manager = TokenManager::new(api.clone(), session_key()).with_device(this_device());
+
+    let refreshed = manager.refresh(100 * EPOCH_SECS + 5).await;
+
+    assert!(
+        matches!(
+            refreshed,
+            Err(TokenClientError::Api(ClientError::NotSubscribed))
+        ),
+        "the cause is named, not the unregistered device: {refreshed:?}"
+    );
+    assert!(manager.not_subscribed());
+    assert_eq!(api.transport().register_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        api.transport().issue_calls.load(Ordering::SeqCst),
+        1,
+        "one mint, no loop"
+    );
+}
+
+#[tokio::test]
+async fn a_registration_the_registry_cannot_serve_is_no_verdict_on_the_subscription() {
+    let mut fake = FakeIssuer::new(&[100]);
+    fake.registry_absent = false;
+    fake.fail_register_once.store(true, Ordering::SeqCst);
+    let api = std::sync::Arc::new(client(fake));
+    let manager = TokenManager::new(api.clone(), session_key()).with_device(this_device());
+
+    manager
+        .refresh(100 * EPOCH_SECS)
+        .await
+        .expect("a 503 is retried");
+
+    assert!(!manager.not_subscribed());
+    assert_eq!(manager.available(100), QUOTA as usize);
 }
 
 #[tokio::test]

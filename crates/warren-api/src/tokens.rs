@@ -866,11 +866,31 @@ impl<T: HttpTransport> TokenManager<T> {
         match minted {
             Err(TokenClientError::Api(ClientError::DeviceUnregistered)) if !*registered => {
                 *registered = true;
-                self.adopt(&self.client.register_device(&device).await?);
+                let view = self
+                    .client
+                    .register_device(&device)
+                    .await
+                    .map_err(|e| self.note_registration_refusal(e))?;
+                self.adopt(&view);
                 mint_as_device(&self.client, directory, &[epoch], &self.blinding, device_id).await
             }
             other => other,
         }
+    }
+
+    /// Records what a refused registration says of the account: the registry
+    /// refusing a wallet with no subscription is this pass's word on it, as
+    /// the issuer's per-epoch `not_subscribed` is for an account whose
+    /// subscription ended (a wallet that never subscribed registers nothing,
+    /// so its mints are refused `device_unregistered` and never get there).
+    fn note_registration_refusal(&self, error: ClientError) -> ClientError {
+        if matches!(error, ClientError::NotSubscribed) {
+            self.state
+                .lock()
+                .expect("token manager mutex poisoned")
+                .not_subscribed = true;
+        }
+        error
     }
 
     /// Registers this manager's device at the start of a refresh pass. That is
@@ -894,6 +914,11 @@ impl<T: HttpTransport> TokenManager<T> {
                 Err(ClientError::DeviceRevoked { revocation }.into())
             }
             Err(ClientError::DeviceLimitReached) => Err(ClientError::DeviceLimitReached.into()),
+            // A wallet with no subscription: no mint can succeed, and the
+            // mint would only say `device_unregistered`.
+            Err(ClientError::NotSubscribed) => Err(self
+                .note_registration_refusal(ClientError::NotSubscribed)
+                .into()),
             Err(_) => Ok(()),
         }
     }
@@ -1083,6 +1108,9 @@ impl<T: HttpTransport> TokenManager<T> {
                     return Err(e);
                 }
                 Err(e) if answers_every_epoch_alike(&e) => return Err(e),
+                // The registration the unregistered device's mint allowed
+                // was refused for want of a subscription (recorded there).
+                Err(e @ TokenClientError::Api(ClientError::NotSubscribed)) => return Err(e),
                 Err(TokenClientError::EpochRefused { epoch, reason })
                     if epoch == current && reason.as_deref() == Some(REJECT_NOT_SUBSCRIBED) =>
                 {

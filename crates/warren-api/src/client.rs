@@ -120,10 +120,12 @@ pub enum ClientError {
     /// account is revoked. The app opens the device list.
     #[error("the account already has as many devices as it may")]
     DeviceLimitReached,
-    /// The issuer refused the current epoch's session tokens because the
-    /// account has no active subscription (a per-epoch `not_subscribed` in
-    /// an HTTP 200 mint answer), so a tokens-only dial has nothing to
-    /// present. The app tells the user the account has no active
+    /// The account has no active subscription: the issuer refused the
+    /// current epoch's session tokens (a per-epoch `not_subscribed` in an
+    /// HTTP 200 mint answer, an account whose subscription ended), or the
+    /// device registry refused the registration of a wallet with no
+    /// subscription record (a 403, see `register_device`). A tokens-only
+    /// dial then has nothing to present. The app tells the user the account has no active
     /// subscription; a mint that succeeds later (the user subscribed) heals
     /// it.
     #[error("the account has no active subscription")]
@@ -499,7 +501,7 @@ impl<T: HttpTransport> WarrenApiClient<T> {
             .await
             .map_err(|err| match err {
                 ClientError::ServerStatus { status: 409, .. } => ClientError::DeviceLimitReached,
-                other => issuance_refusal(other),
+                other => registration_refusal(other),
             })
     }
 
@@ -964,6 +966,41 @@ fn issuance_refusal(err: ClientError) -> ClientError {
         Err(_) if names_a_revocation(body) => ClientError::DeviceRevoked { revocation: None },
         _ => ban_refusal(err),
     }
+}
+
+/// The device registry's refusal of a registration: what any issuance call
+/// reads (`device_revoked`, a ban), and the 403 warren-api answers a wallet
+/// that holds no subscription record, read as
+/// [`ClientError::NotSubscribed`]. That 403 is bare today and is the only
+/// body-less 403 of `POST /v1/devices`: the handler returns it when
+/// `subscriptions.get_expiry(..)` finds nothing (warren-core
+/// `crates/warren-api/src/handlers/devices.rs`, lines 68-74 and 83-90), the
+/// signed-request layer answers 401, 408, 413 or 503 and never 403
+/// (`auth_middleware.rs`), the limiter 429, and the edge serves no 403. A
+/// later API names it `{"error":"not_subscribed"}`, read the same; a 403
+/// naming anything else stays what it is.
+fn registration_refusal(err: ClientError) -> ClientError {
+    match issuance_refusal(err) {
+        ClientError::ServerStatus { status: 403, body } if refuses_for_the_subscription(&body) => {
+            ClientError::NotSubscribed
+        }
+        other => other,
+    }
+}
+
+/// Whether a registration's 403 `body` is the refusal of a wallet with no
+/// subscription: empty, or naming `not_subscribed`.
+fn refuses_for_the_subscription(body: &str) -> bool {
+    body.trim().is_empty()
+        || serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|error| error == "not_subscribed")
+            })
+            .unwrap_or(false)
 }
 
 /// Whether `body` refuses a revoked device whose statement does not parse:

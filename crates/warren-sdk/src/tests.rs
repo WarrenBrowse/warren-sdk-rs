@@ -5083,6 +5083,134 @@ mod device_registry {
         assert!(client.device_limit_reached());
     }
 
+    /// A default client registering a device (the browser helper, wclaude,
+    /// the apps), its account answered the way `issuer` was set up; it dials
+    /// the recording exits, which carry no ML-KEM key.
+    fn device_client(
+        seed: u8,
+        issuer: FakeEntitlementIssuer,
+        path: &Path,
+    ) -> WarrenClient<FakeEntitlementIssuer> {
+        WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
+            .identity(WarrenIdentity::from_seed(&[seed; 32]))
+            .api_base("https://api.example.test")
+            .allow_any_server_key()
+            .device(path, DevicePlatform::Linux, "1.2.0")
+            .build_with_transport(issuer)
+            .expect("build")
+    }
+
+    /// A wallet that never subscribed has no subscription record: warren-api
+    /// refuses its device registration 403 and its mint
+    /// `device_unregistered`, never the per-epoch `not_subscribed`.
+    async fn a_never_subscribed_device_contacts_no_exit_and_says_why(seed: u8, body: &'static str) {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let (addr, keys, seen) = warren_test_support::spawn_token_multihop_exit(exit_key).await;
+        let dir = tempfile::tempdir().unwrap();
+        let never = minting();
+        never.never_subscribed(Some(body));
+        let client = device_client(seed, never, &dir.path().join("device"));
+
+        let started = std::time::Instant::now();
+        let err = client
+            .connect_multihop(&fake_verified_exit(addr, &keys))
+            .await
+            .map(|_| ())
+            .expect_err("no token, no session");
+
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+        assert!(
+            matches!(err, SdkError::Api(warren_api::ClientError::NotSubscribed)),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.retryability(),
+            warren_transport::Retryability::Fatal(warren_transport::FatalCause::NotAuthorized)
+        );
+        assert!(client.not_subscribed());
+        assert!(!client.device_limit_reached());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "answered at once"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_never_subscribed_device_refused_with_a_bare_403_contacts_no_exit_and_says_why() {
+        a_never_subscribed_device_contacts_no_exit_and_says_why(0xA1, "").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_never_subscribed_device_refused_not_subscribed_contacts_no_exit_and_says_why() {
+        a_never_subscribed_device_contacts_no_exit_and_says_why(
+            0xA2,
+            r#"{"error":"not_subscribed"}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_whose_subscription_ended_contacts_no_exit_and_says_why() {
+        // An expired account keeps its record: the registration passes and
+        // the mint refuses the current epoch `not_subscribed`.
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[0xA3; 32]);
+        let (addr, keys, seen) = warren_test_support::spawn_token_multihop_exit(exit_key).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ended = minting();
+        ended.unsubscribe();
+        let client = device_client(0xA3, ended, &dir.path().join("device"));
+
+        let err = client
+            .connect_multihop(&fake_verified_exit(addr, &keys))
+            .await
+            .map(|_| ())
+            .expect_err("no token, no session");
+
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+        assert!(
+            matches!(err, SdkError::Api(warren_api::ClientError::NotSubscribed)),
+            "got {err:?}"
+        );
+        assert!(client.not_subscribed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_never_subscribed_device_ends_a_supervised_proxy_at_once_as_not_authorized() {
+        // The browser helper's path: the supervised proxy and its first
+        // session, which answers the extension's connect.
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[0xA4; 32]);
+        let (addr, keys, seen) = warren_test_support::spawn_token_multihop_exit(exit_key).await;
+        let dir = tempfile::tempdir().unwrap();
+        let never = minting();
+        never.never_subscribed(Some(""));
+        let client = std::sync::Arc::new(device_client(0xA4, never, &dir.path().join("device")));
+
+        let handle = client
+            .start_proxy_supervised(
+                &Circuit::SingleHop(fake_verified_exit(addr, &keys)),
+                &warren_net::ProxyConfig {
+                    socks5: "127.0.0.1:0".parse().unwrap(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the listeners bind");
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            handle.first_session(Duration::from_secs(30)).await,
+            Err(crate::FirstSessionError::Refused(
+                warren_transport::FatalCause::NotAuthorized
+            ))
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "answered at once"
+        );
+        assert!(seen.seen().is_empty(), "no setup reached the exit");
+    }
+
     #[tokio::test]
     async fn revoking_a_device_reaches_the_registry() {
         let dir = tempfile::tempdir().unwrap();
