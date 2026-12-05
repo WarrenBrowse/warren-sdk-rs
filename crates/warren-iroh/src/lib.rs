@@ -178,6 +178,20 @@
 //!   after up to five minutes. QUIC keeps the smaller of the two peers'
 //!   timeouts, so with a peer of an earlier version a gap of 30 s ends the
 //!   connection;
+//! - after such a gap the connection is back on Warren within the regain
+//!   bound and a stream opened then carries at once, but a stream that had
+//!   bytes in flight on the Warren path when the gap began waits for them:
+//!   the path idles out (6 s, [`PATH_IDLE_TIMEOUT`]) and noq 1.5 resends what
+//!   was in flight on it only once the peer's abandonment of the path has
+//!   arrived and three of that path's probe timeouts have run, after an
+//!   acknowledgement that crossed the gap made its RTT estimate about the
+//!   gap's length. That wait is about 3 x (srtt + 4 rttvar) of the idled path,
+//!   some 3.4 times the gap: 136.8 s after a 40 s gap in process (a bench
+//!   squeeze, where small packets still pass, did not show it: data moved
+//!   again over the relay 30 to 33 s before the tunnel's budget returned).
+//!   The fix belongs to noq (declaring a locally abandoned path's packets
+//!   lost at once); an application that resumes transfers itself can close
+//!   and reopen the stream;
 //! - a call-in runs at the call-in pace only toward an address a handshake
 //!   proved: a peer we only accepted whose tunnel fails within the seconds
 //!   between its announcement and the proof of its address is called in to

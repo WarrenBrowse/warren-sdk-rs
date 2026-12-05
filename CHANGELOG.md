@@ -506,6 +506,13 @@ the pre-release `0.0.x` line.
   14.5 s in process; 0.1 to 3.5 s after the tunnel's budget returned in 40
   real-exit runs). A peer of an earlier version, which never calls in, still
   needs the application cycle (`warren_regainable`, `restart_peer`).
+  Correction (2026-12-05, later): those bounds are the connection's and its
+  new streams'. A stream that had bytes in flight on the Warren path when the
+  gap began waits until noq 1.5 resends them, about 3.4 times the gap (136.8 s
+  after a 40 s gap in process), because the idled path's packets count as lost
+  only after the peer's abandonment arrives and three PTOs the gap inflated.
+  The real-exit squeezes did not show it (data moved again over the relay
+  before the budget returned). The fix is noq's; see the crate documentation.
 
 - A pinned proxy treats an exit the signed exit list marks `stale` (it
   stopped reporting to the API, and stays listed active) like a withdrawn

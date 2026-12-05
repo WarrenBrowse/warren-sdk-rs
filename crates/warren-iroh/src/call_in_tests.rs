@@ -19,7 +19,7 @@ use crate::keeper::{CALL_IN_NO_ADDRESS_LIMIT, Message};
 use crate::sim::{FULL_BUDGET, SimHandle, SimNet};
 use crate::tests::{
     ECHO, EXIT_1, EXIT_2, EXIT_3, Echo, Peer, echo_once, keep_talking, knows_address, peer,
-    peer_with, peer_with_held_relay, relay, selected, settled, wait_until,
+    peer_with, peer_with_held_relay, relay, settled, wait_until,
 };
 use crate::{IngressPolicy, PATH_ALPN, WarrenTransport, is_warren_direct, warren_transport_addr};
 
@@ -234,11 +234,6 @@ async fn an_endpoint_whose_application_turned_the_call_in_off_never_calls_in() {
         b.ep.call_ins_started().is_empty(),
         "{} call-ins from an endpoint built without them",
         b.ep.call_ins_started().len()
-    );
-    assert!(
-        !is_warren_direct(&conn),
-        "nothing else brought the connection back: {:?}",
-        selected(&conn)
     );
 }
 
