@@ -377,10 +377,107 @@ impl SupervisedProxyHandle {
         crate::SupervisedUdpSocket::spawn(self.forwarder_rx.clone(), internal_port)
     }
 
+    /// Waits, at most `within`, for the first session that carries the
+    /// listeners' clients: a session up on the pin or, under
+    /// [`PinPolicy::Prefer`](crate::PinPolicy::Prefer), outside it while the
+    /// pin is withdrawn. A request sent once this returns `Ok` is carried.
+    ///
+    /// Every `start_proxy_supervised*` entry point returns as soon as its
+    /// listeners are bound and dials in the background: a host that tells
+    /// its user "connected" on that return says it while nothing can flow
+    /// yet, and while a refusal that will never heal is still on its way.
+    /// [`FIRST_SESSION_WITHIN`] is the bound the hosts of this SDK use.
+    ///
+    /// # Errors
+    ///
+    /// [`FirstSessionError::Refused`] as soon as the supervisor stops on a
+    /// fatal verdict, [`FirstSessionError::NotWithin`] when no session came
+    /// up within `within` (with where the datapath stood then), and
+    /// [`FirstSessionError::Stopped`] when the supervisor ended without one.
+    /// The datapath keeps running after an error: the caller drops the handle
+    /// to tear it down.
+    pub async fn first_session(
+        &self,
+        within: std::time::Duration,
+    ) -> Result<(), FirstSessionError> {
+        let mut pins = self.watch_pin_state();
+        let mut states = self.watch_state();
+        let settled = async {
+            loop {
+                if matches!(
+                    *pins.borrow_and_update(),
+                    crate::PinState::OnPin | crate::PinState::OutsidePin
+                ) {
+                    return Ok(());
+                }
+                if *states.borrow_and_update() == ConnectionState::Failed {
+                    return Err(self
+                        .last_fatal()
+                        .map_or(FirstSessionError::Stopped, FirstSessionError::Refused));
+                }
+                let closed = tokio::select! {
+                    changed = pins.changed() => changed.is_err(),
+                    changed = states.changed() => changed.is_err(),
+                };
+                if closed {
+                    // The supervisor is gone: whatever it left says why.
+                    return Err(match self.last_fatal() {
+                        Some(cause) => FirstSessionError::Refused(cause),
+                        None => FirstSessionError::Stopped,
+                    });
+                }
+            }
+        };
+        match tokio::time::timeout(within, settled).await {
+            Ok(settled) => settled,
+            Err(_) => Err(FirstSessionError::NotWithin {
+                within,
+                pin: self.pin_state(),
+            }),
+        }
+    }
+
     /// Stops the supervisor and tears down the datapath.
     pub fn shutdown(self) {
         self.task.abort();
     }
+}
+
+/// How long a host waits for a supervised proxy's first session before it
+/// answers its user with the failure (see
+/// [`SupervisedProxyHandle::first_session`]). A healthy first session comes up
+/// in well under a second (0.2 to 0.6 s through the beta exits, measured from
+/// a home line on 2026-12-05), and a slow warm-up in about 15 s: twice that
+/// still leaves a browser's own bound of a minute room for the list reads
+/// that precede the dial.
+pub const FIRST_SESSION_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Why a supervised proxy's first session did not come up (see
+/// [`SupervisedProxyHandle::first_session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FirstSessionError {
+    /// The exit refused for good, with the engine's cause: no redial helps
+    /// (no subscription, the device cap, a ban, a clock two exits refused, a
+    /// suite this build cannot seal, a network that reaches no entry).
+    #[error("the session was refused for good ({0:?})")]
+    Refused(FatalCause),
+    /// No session came up within the bound. `pin` says where the datapath
+    /// stood: [`Connecting`](crate::PinState::Connecting) for an exit that
+    /// does not answer, or refuses for now;
+    /// [`PinnedLocationUnavailable`](crate::PinState::PinnedLocationUnavailable)
+    /// for a pinned location the signed exit list withdraws, with nothing
+    /// else allowed or able to carry the session.
+    #[error("no session came up within {} s", within.as_secs())]
+    NotWithin {
+        /// The bound that passed.
+        within: std::time::Duration,
+        /// Where the datapath stood when it passed.
+        pin: crate::PinState,
+    },
+    /// The supervisor ended without a session and without a verdict.
+    #[error("the datapath stopped before its first session")]
+    Stopped,
 }
 
 impl Drop for SupervisedProxyHandle {

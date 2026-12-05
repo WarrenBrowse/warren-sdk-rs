@@ -122,8 +122,9 @@ pub use store::{
     kept_device_identity, kept_token_rotation,
 };
 pub use supervisor::{
-    EpochEnd, EpochEndCause, MetricsReader, PacketForwarder, PortRelease, SupervisedForwardedPort,
-    SupervisedPacketHandle, SupervisedProxyHandle,
+    EpochEnd, EpochEndCause, FIRST_SESSION_WITHIN, FirstSessionError, MetricsReader,
+    PacketForwarder, PortRelease, SupervisedForwardedPort, SupervisedPacketHandle,
+    SupervisedProxyHandle,
 };
 pub use udp_forward::{SupervisedUdpSocket, UdpEpoch, UdpSocketCloser, UdpSocketState};
 

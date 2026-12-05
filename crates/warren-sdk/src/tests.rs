@@ -6013,4 +6013,202 @@ mod pinned_proxy {
         assert_eq!(down.pin_state(), crate::PinState::Connecting);
         drop(silent);
     }
+
+    /// A signed list that always says the same about `exits`.
+    fn fixed_list(exits: Vec<(VerifiedExit, bool)>) -> crate::pin::RosterFetch {
+        std::sync::Arc::new(move || {
+            let roster = crate::pin::Roster {
+                relays: exits
+                    .iter()
+                    .map(|(e, active)| listing(e, *active))
+                    .collect(),
+                directory: exits.iter().map(|(e, _)| e.clone()).collect(),
+                expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
+                generation: 1,
+                directory_generation: 1,
+            };
+            Box::pin(async move { Ok(roster) })
+        })
+    }
+
+    /// A listed exit at a UDP socket that never answers.
+    fn silent_exit(silent: &std::net::UdpSocket, tag: u8) -> VerifiedExit {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[tag; 32]);
+        let keys = warren_test_support::MultihopExitKeys {
+            ed25519_pubkey: key.verifying_key().to_bytes(),
+            x25519_pubkey: [tag; 32],
+            exit_id: [tag; 16],
+        };
+        fake_verified_exit(silent.local_addr().expect("addr"), &keys)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_session_settles_once_a_request_sent_next_is_carried_and_placed() {
+        // Helper 0.1.9 answered its connect on the bound listeners: the
+        // status read next named no exit and said `connecting`, and the
+        // standard release validation failed 3 runs of 3 (2026-12-05).
+        let (addr, keys) = warren_test_support::spawn_netstack_multihop_exit(
+            ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]),
+        )
+        .await;
+        let exit = fake_verified_exit(addr, &keys);
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(keys.ed25519_pubkey),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fixed_list(vec![(exit, true)]),
+            )
+            .await
+            .expect("the listeners bind");
+
+        handle
+            .first_session(Duration::from_secs(10))
+            .await
+            .expect("a live exit gives a first session");
+
+        assert_eq!(handle.pin_state(), crate::PinState::OnPin);
+        assert_eq!(
+            handle.exit_in_use(),
+            Some(crate::ExitPlace {
+                country: "ZZ".to_owned(),
+                city: "Test".to_owned()
+            }),
+            "the status read next names where the session leaves"
+        );
+        let target = warren_net::socks5::Target::Ip(std::net::SocketAddr::from((
+            warren_test_support::NETSTACK_EXIT_IP,
+            warren_test_support::NETSTACK_EXIT_PORT,
+        )));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            warren_net::socks5_connect(listeners.socks5_addr(), listeners.credentials(), &target),
+        )
+        .await
+        .expect("a request sent next is answered at once")
+        .expect("and carried through the exit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_session_on_an_exit_that_never_answers_ends_at_its_bound_still_connecting() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let pin = silent_exit(&silent, 0x52);
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(pin.exit_ed25519_pubkey),
+                crate::PinPolicy::Strict,
+                &listeners,
+                None,
+                fixed_list(vec![(pin, true)]),
+            )
+            .await
+            .expect("the listeners bind");
+
+        let started = std::time::Instant::now();
+        let settled = handle.first_session(Duration::from_secs(2)).await;
+
+        assert_eq!(
+            settled,
+            Err(crate::FirstSessionError::NotWithin {
+                within: Duration::from_secs(2),
+                pin: crate::PinState::Connecting,
+            })
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the bound holds"
+        );
+        drop(silent);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_session_on_a_pin_the_list_withdraws_ends_at_its_bound_unavailable() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let pin = silent_exit(&silent, 0x53);
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(pin.exit_ed25519_pubkey),
+                crate::PinPolicy::Strict,
+                &listeners,
+                None,
+                fixed_list(vec![(pin, false)]),
+            )
+            .await
+            .expect("the listeners bind");
+
+        assert_eq!(
+            handle.first_session(Duration::from_secs(3)).await,
+            Err(crate::FirstSessionError::NotWithin {
+                within: Duration::from_secs(3),
+                pin: crate::PinState::PinnedLocationUnavailable,
+            })
+        );
+        drop(silent);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_session_the_exit_refuses_for_good_ends_with_the_cause_before_the_bound() {
+        let (addr, keys, exit) = warren_test_support::spawn_token_multihop_exit(
+            ed25519_dalek::SigningKey::from_bytes(&[0x54; 32]),
+        )
+        .await;
+        // A refusal code this build does not know is the account's.
+        exit.refuse_dated_setups(0xEE);
+        let pin = fake_verified_exit(addr, &keys);
+        let listeners = socks_only_listeners().await;
+        let handle = std::sync::Arc::new(test_client())
+            .start_pinned_with(
+                crate::ExitPin::ExitKey(keys.ed25519_pubkey),
+                crate::PinPolicy::Prefer,
+                &listeners,
+                None,
+                fixed_list(vec![(pin, true)]),
+            )
+            .await
+            .expect("the listeners bind");
+
+        let settled = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle.first_session(Duration::from_secs(30)),
+        )
+        .await
+        .expect("a refusal answers before the bound");
+
+        assert_eq!(
+            settled,
+            Err(crate::FirstSessionError::Refused(
+                warren_transport::FatalCause::NotAuthorized
+            ))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_session_of_a_proxy_on_one_fixed_exit_settles_once_connected() {
+        // The circuit an entry selector composes is started unpinned.
+        let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(
+            ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]),
+        )
+        .await;
+        let exit = fake_verified_exit(addr, &keys);
+        let handle = test_client()
+            .start_proxy_supervised_on(
+                &Circuit::SingleHop(exit),
+                &socks_only_listeners().await,
+                None,
+            )
+            .await
+            .expect("the listeners bind");
+
+        handle
+            .first_session(Duration::from_secs(10))
+            .await
+            .expect("a live exit gives a first session");
+
+        assert_eq!(handle.state(), ConnectionState::Connected);
+    }
 }
