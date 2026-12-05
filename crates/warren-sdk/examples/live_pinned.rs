@@ -21,6 +21,10 @@
 //! - `PIN_COUNTRY` (two letters) or `PIN_EXIT_ID` (32 hex characters).
 //! - `PIN_POLICY`: `strict` (default) or `prefer`.
 //! - `PIN_HOLD_SECS`: how long to watch.
+//! - `PIN_END`: how the run ends its session once the hold passes:
+//!   `shutdown` (default, the synchronous stop most hosts call before they
+//!   return from `main`), `close` (the graceful `SupervisedProxyHandle::close`,
+//!   awaited), or `exit` (the process exits at once, as a killed client).
 //! - `RUST_LOG`: the level of the SDK's log lines on stderr (default `info`):
 //!   when the proxy reads the signed exit list again, and why. The SDK's lines
 //!   carry no address, key or account material, so the output can be shared.
@@ -86,6 +90,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("strict") | Err(_) => PinPolicy::Strict,
         Ok(other) => return Err(format!("PIN_POLICY is strict or prefer, not {other}").into()),
     };
+    let end = std::env::var("PIN_END").unwrap_or_else(|_| "shutdown".to_owned());
+    if !matches!(end.as_str(), "shutdown" | "close" | "exit") {
+        return Err(format!("PIN_END is shutdown, close or exit, not {end}").into());
+    }
     let hold = std::env::var("PIN_HOLD_SECS")
         .ok()
         .and_then(|secs| secs.parse::<u64>().ok())
@@ -183,6 +191,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::join!(probe, states, pins)
     })
     .await;
-    handle.shutdown();
+    println!("{} end: {end}", now_ms());
+    match end.as_str() {
+        "close" => handle.close().await,
+        "exit" => std::process::exit(0),
+        _ => handle.shutdown(),
+    }
     Ok(())
 }

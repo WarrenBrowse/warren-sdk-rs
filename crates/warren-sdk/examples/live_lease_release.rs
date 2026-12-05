@@ -10,7 +10,12 @@
 //! `LEASE_TOKEN_INDEX` picks which token of the wallet's current batch is
 //! used (default 0), so a run can avoid a serial a previous run left leased.
 //! `LEASE_POLL_SECS` (default 5) and `LEASE_MAX_SECS` (default 30) bound the
-//! wait for the other exit to admit the serial.
+//! wait for the other exit to admit the serial; `LEASE_POLL_MS`, when set,
+//! replaces the poll interval with one in milliseconds (0: redial at once),
+//! to measure how soon after a close the other exit admits it.
+//! `LEASE_HOLD_OPEN=1` never closes A: the run then measures how soon the
+//! other exit admits the serial after the holder exit dies under A (kill it
+//! by hand once the run prints that the other exit refused).
 //!
 //! 1. Session A on the holder, admitted on that one token only.
 //! 2. The other exit is dialed with the same single token while A is up: it
@@ -67,16 +72,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let holder_cc = std::env::var("LEASE_HOLDER").map_err(|_| "set LEASE_HOLDER")?;
     let other_cc = std::env::var("LEASE_OTHER").map_err(|_| "set LEASE_OTHER")?;
     let index = usize::try_from(env_u64("LEASE_TOKEN_INDEX", 0))?;
-    let poll = Duration::from_secs(env_u64("LEASE_POLL_SECS", 5));
+    let poll = std::env::var("LEASE_POLL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or_else(
+            || Duration::from_secs(env_u64("LEASE_POLL_SECS", 5)),
+            Duration::from_millis,
+        );
     let budget = Duration::from_secs(env_u64("LEASE_MAX_SECS", 30));
 
     let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;
-    let client = WarrenClient::builder()
+    // `WARREN_SERVER_PUBKEY` and `WARREN_MULTIHOP_ROOT_PUBKEY` (comma
+    // separated) replace the build's keys, for an API of another deployment.
+    let server_key = std::env::var("WARREN_SERVER_PUBKEY")
+        .unwrap_or_else(|_| warren_sdk::product::SERVER_PUBKEY_HEX.to_owned());
+    let mut builder = WarrenClient::builder()
         .identity(identity)
         .api_base(api_base.clone())
-        .server_pubkey_pin(warren_sdk::product::SERVER_PUBKEY_HEX)
-        .session_admission(SessionAdmission::TokensOnly)
-        .build()?;
+        .server_pubkey_pin(server_key.trim())
+        .session_admission(SessionAdmission::TokensOnly);
+    if let Ok(roots) = std::env::var(warren_sdk::product::MULTIHOP_ROOT_PUBKEY_ENV) {
+        for root in roots.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+            builder = builder.multihop_root_pubkey_pin(root);
+        }
+    }
+    let client = builder.build()?;
     let exits = client.fetch_multihop_directory().await?;
     let pick = |cc: &str| {
         exits
@@ -128,17 +148,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
-    a.connection().close(0u32.into(), b"");
-    drop(a);
+    let hold_open = std::env::var("LEASE_HOLD_OPEN").is_ok_and(|v| v == "1");
+    let _kept = if hold_open {
+        println!("{} session A kept open", now_unix_secs());
+        Some(a)
+    } else {
+        a.connection().close(0u32.into(), b"");
+        drop(a);
+        println!("{} session A closed", now_unix_secs());
+        None
+    };
     let closed = Instant::now();
-    println!("{} session A closed", now_unix_secs());
 
     loop {
         tokio::time::sleep(poll).await;
         match dial(&seed, &other, token).await {
             Ok(c) => {
                 println!(
-                    "{} ADMITTED on the other exit {:.1} s after A closed",
+                    "{} ADMITTED on the other exit {:.3} s after A closed",
                     now_unix_secs(),
                     closed.elapsed().as_secs_f64()
                 );
@@ -146,7 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             Err(e) => println!(
-                "{} refused {:.1} s after A closed ({e})",
+                "{} refused {:.3} s after A closed ({e})",
                 now_unix_secs(),
                 closed.elapsed().as_secs_f64()
             ),
