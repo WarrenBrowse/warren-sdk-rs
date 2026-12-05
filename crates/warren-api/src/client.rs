@@ -288,6 +288,29 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         self.send_json(http).await.map_err(ban_refusal)
     }
 
+    /// Redeems a voucher ([`Self::register`]) and answers the account's new
+    /// expiry read from the signed [`Self::subscription`], with the seconds
+    /// the voucher added from the register answer. The unsigned register
+    /// answer is not where the date comes from: it is readable by anyone who
+    /// names the wallet, so the server leaves it out.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::register`]. A redemption that went through but whose
+    /// expiry could not be read fails with the read's error; reading again
+    /// with [`Self::subscription`] gives the date, the voucher is spent.
+    pub async fn redeem(
+        &self,
+        req: &RegisterAccountRequest,
+    ) -> Result<RegisterAccountResponse, ClientError> {
+        let registered = self.register(req).await?;
+        let subscription = self.subscription().await?;
+        Ok(RegisterAccountResponse {
+            expires_at: subscription.expires_at,
+            added_secs: registered.added_secs,
+        })
+    }
+
     /// Signed `GET /v1/subscription`.
     ///
     /// # Errors
@@ -1413,6 +1436,74 @@ mod tests {
 
     fn connect_fail() -> Result<HttpResponse, TransportError> {
         Err(TransportError::Connect("blocked".to_owned()))
+    }
+
+    fn a_voucher_redemption() -> RegisterAccountRequest {
+        RegisterAccountRequest {
+            pubkey_ss58: a_ss58(),
+            voucher_secret: Some("voucher".to_owned()),
+            referral_code: None,
+        }
+    }
+
+    /// The register answer is unsigned, so the server stops telling anyone who
+    /// names a wallet when it expires: the date comes from the wallet's own
+    /// signed read.
+    #[tokio::test]
+    async fn a_redemption_takes_its_expiry_from_the_signed_subscription_read() {
+        let t = ScriptedTransport::new(|req| {
+            if req.url.ends_with("/v1/register") {
+                ok_200(r#"{"expires_at":0,"added_secs":2592000}"#)
+            } else {
+                ok_200(r#"{"expires_at":1800000000}"#)
+            }
+        });
+        let c = WarrenApiClient::new(
+            "https://api.example.test",
+            WarrenIdentity::from_seed(&[0x11; 32]),
+            t,
+        );
+
+        let redeemed = c.redeem(&a_voucher_redemption()).await.expect("redeemed");
+
+        assert_eq!(redeemed.expires_at, 1_800_000_000);
+        assert_eq!(redeemed.added_secs, 2_592_000);
+        let asked = c.transport().attempts.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1].method, Method::Get);
+        assert_eq!(asked[1].url, "https://api.example.test/v1/subscription");
+        assert!(
+            header(&asked[1], HEADER_PUBKEY).is_some(),
+            "the read is signed"
+        );
+    }
+
+    /// A redemption that went through but whose date cannot be read is an
+    /// error the caller retries, never the register answer's date.
+    #[tokio::test]
+    async fn a_redemption_whose_expiry_cannot_be_read_is_an_error() {
+        let t = ScriptedTransport::new(|req| {
+            if req.url.ends_with("/v1/register") {
+                ok_200(r#"{"expires_at":0,"added_secs":2592000}"#)
+            } else {
+                Ok(HttpResponse::new(
+                    503,
+                    br#"{"error":"store_unavailable"}"#.to_vec(),
+                ))
+            }
+        });
+        let c = WarrenApiClient::new(
+            "https://api.example.test",
+            WarrenIdentity::from_seed(&[0x11; 32]),
+            t,
+        );
+
+        let err = c
+            .redeem(&a_voucher_redemption())
+            .await
+            .expect_err("no date to show");
+
+        assert!(matches!(err, ClientError::ServerStatus { status: 503, .. }));
     }
 
     /// A backend that serves BOTH routes: the dual-stack one is what the

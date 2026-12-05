@@ -1143,7 +1143,8 @@ impl WarrenFfiClient {
 
     /// Redeems a voucher secret to create or extend the subscription bound to
     /// this client's wallet pubkey (unsigned `POST /v1/register`; the voucher is
-    /// the proof of purchase). Returns the new expiry (unix epoch seconds).
+    /// the proof of purchase). Returns the new expiry (unix epoch seconds),
+    /// read from the wallet's signed subscription once the voucher is spent.
     ///
     /// # Errors
     ///
@@ -1162,7 +1163,7 @@ impl WarrenFfiClient {
         let resp = self
             .inner
             .api()
-            .register(&req)
+            .redeem(&req)
             .await
             .map_err(map_client_error)?;
         Ok(resp.expires_at)
