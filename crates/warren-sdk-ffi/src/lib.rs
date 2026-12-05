@@ -134,6 +134,13 @@ pub enum FfiError {
     /// sealed with. Another exit may offer one.
     #[error("no seal suite shared with the exit at the required floor")]
     PostQuantumUnavailable,
+    /// [`FfiClientOptions::min_suite`] names a number the seal suite registry
+    /// of this build does not hold.
+    #[error("unknown seal suite number {id}")]
+    UnknownSealSuite {
+        /// The number the host passed.
+        id: u16,
+    },
 }
 
 /// Why an account is banned. Mirrors the contract's `BanReasonCode` across
@@ -290,27 +297,6 @@ pub enum FfiFatalCause {
     /// so the position, which the bindings carry as the variant's wire code,
     /// of every earlier cause stays unchanged.
     UpdateRequired,
-}
-
-/// A suite a multihop session is sealed with, weakest first. Mirrors
-/// [`warren_sdk::KemSuite`] across the FFI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum FfiKemSuite {
-    /// The classical seal, HPKE with DHKEM(X25519). As a floor, it reaches an
-    /// exit that publishes no ML-KEM key, such as a self-hosted one.
-    Dhkem,
-    /// The post-quantum hybrid seal, X-Wing (X25519 + ML-KEM-768). The
-    /// default floor.
-    XWing768,
-}
-
-impl From<FfiKemSuite> for warren_sdk::KemSuite {
-    fn from(suite: FfiKemSuite) -> Self {
-        match suite {
-            FfiKemSuite::Dhkem => Self::Dhkem,
-            FfiKemSuite::XWing768 => Self::XWing768,
-        }
-    }
 }
 
 /// Receives connection-state transitions during [`WarrenFfiClient::start_proxy`].
@@ -671,13 +657,17 @@ pub struct FfiClientOptions {
     /// `device_platform`.
     #[uniffi(default = None)]
     pub app_version: Option<String>,
-    /// The weakest suite a multihop session is sealed with. `None` keeps the
-    /// SDK default, [`FfiKemSuite::XWing768`], which refuses an exit that
-    /// offers no ML-KEM key ([`FfiError::PostQuantumUnavailable`]) rather
-    /// than sealing it classically. [`FfiKemSuite::Dhkem`] only to reach an
-    /// exit that publishes no ML-KEM key.
+    /// The weakest suite a multihop session is sealed with, as its number in
+    /// the seal suite registry (`vectors/kem_suite_v1.json`). `None` keeps
+    /// the SDK's default floor, the post-quantum suite, which refuses an exit
+    /// that offers no post-quantum key ([`FfiError::PostQuantumUnavailable`])
+    /// rather than sealing it classically. The classical suite's number only
+    /// reaches an exit that publishes no post-quantum key. A number the
+    /// registry of this build does not hold is refused
+    /// ([`FfiError::UnknownSealSuite`]). A number, never an enum: a new suite
+    /// then reaches the hosts without a new binding.
     #[uniffi(default = None)]
-    pub min_suite: Option<FfiKemSuite>,
+    pub min_suite: Option<u16>,
 }
 
 /// One device of the account, as [`WarrenFfiClient::list_devices`] lists it.
@@ -919,8 +909,10 @@ fn build_client_with_identity(
     if options.auto_local_ip {
         builder = builder.auto_local_ip();
     }
-    if let Some(suite) = options.min_suite {
-        builder = builder.min_suite(suite.into());
+    if let Some(id) = options.min_suite {
+        let suite =
+            warren_sdk::KemSuite::try_from(id).map_err(|_| FfiError::UnknownSealSuite { id })?;
+        builder = builder.min_suite(suite);
     }
     let inner = builder.build().map_err(|e| FfiError::Client {
         message: e.to_string(),
@@ -2463,7 +2455,7 @@ mod tests {
                 auto_local_ip: true,
                 device_platform: Some("linux".to_owned()),
                 app_version: Some("1.2.0".to_owned()),
-                min_suite: Some(FfiKemSuite::XWing768),
+                min_suite: Some(warren_sdk::KemSuite::XWing768.id()),
             },
         )
         .expect("valid build with full options");
@@ -3004,12 +2996,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_seal_floor_number_outside_the_registry_is_refused_when_the_client_is_built() {
+        let id = generate_identity();
+        let built = WarrenFfiClient::with_options(
+            id.mnemonic,
+            "https://api.example.test".to_owned(),
+            "ab".repeat(32),
+            FfiClientOptions {
+                min_suite: Some(0xffff),
+                ..FfiClientOptions::default()
+            },
+        );
+
+        assert!(
+            matches!(built, Err(FfiError::UnknownSealSuite { id: 0xffff })),
+            "a floor this build cannot name must never fall back to a default"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ffi_dhkem_floor_reaches_a_classical_only_exit() {
         let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
         let client = ffi_client(FfiClientOptions {
-            min_suite: Some(FfiKemSuite::Dhkem),
+            min_suite: Some(warren_sdk::KemSuite::Dhkem.id()),
             ..FfiClientOptions::default()
         });
 

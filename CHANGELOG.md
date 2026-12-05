@@ -23,6 +23,10 @@ the pre-release `0.0.x` line.
   `FfiError::PostQuantumUnavailable`, `FfiError::UpdateRequired` and
   `FfiFatalCause::UpdateRequired`. The engine is pinned at `ac10681`, the
   contract at `eabbad5`, the vectors at `680a4d8`.
+  `FfiClientOptions::min_suite` takes the suite's number in the seal suite
+  registry (`vectors/kem_suite_v1.json`), not an enum, so a new suite reaches
+  the hosts without a new binding; a number this build's registry does not
+  hold is refused with `FfiError::UnknownSealSuite`.
 
 - The route KEM key of the token directory's route admission block is used
   only under the API server key's signature (warren-core doc 107 section 6.5,
