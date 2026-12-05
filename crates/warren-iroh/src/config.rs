@@ -69,7 +69,9 @@ pub const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
 /// peer's call-in brings the Warren path back. The cost is how soon a peer
 /// that vanished without closing (its host gone) is reported: up to five
 /// minutes. A peer that closes its connection, or whose endpoint still runs
-/// and answers, is reported at once.
+/// and answers, is reported at once. QUIC keeps the smaller of the two
+/// peers' timeouts: both must run this value for a connection to ride the
+/// gap.
 pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// [`CONNECTION_IDLE_TIMEOUT`] in milliseconds, as QUIC carries it.

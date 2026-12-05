@@ -149,7 +149,9 @@
 //!   nothing reaches it on any path ([`CONNECTION_IDLE_TIMEOUT`]; the relay
 //!   rides the same tunnel, so a gap of the tunnel silences both paths), so a
 //!   peer that vanished without closing its connection is reported lost
-//!   after up to five minutes.
+//!   after up to five minutes. QUIC keeps the smaller of the two peers'
+//!   timeouts, so with a peer of an earlier version a gap of 30 s ends the
+//!   connection.
 
 mod addr;
 mod bucket;
