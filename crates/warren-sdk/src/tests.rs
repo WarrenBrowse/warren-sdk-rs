@@ -6831,6 +6831,102 @@ fn a_closed_handle_has_ended_its_session_at_the_exit_when_its_process_goes() {
     );
 }
 
+/// The synchronous stop a host calls before it returns from `main` (the
+/// browser helper's disconnect) must end the session at the exit too, not
+/// leave it open for the idle timeout: an open one keeps its token serial,
+/// and five such stops within that timeout leave the wallet's next session
+/// refused as the device limit (dev-limit, third Hetzner bench, 2026-12-05).
+/// The runtime is dropped right after the stop returns, as a process exit
+/// would.
+#[test]
+fn a_handle_shut_down_has_ended_its_session_at_the_exit_when_its_process_goes() {
+    let exit_runtime = tokio::runtime::Runtime::new().expect("exit runtime");
+    let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let (addr, keys, observed) = exit_runtime.block_on(
+        warren_test_support::spawn_migratable_multihop_exit(exit_key, true),
+    );
+    let client_runtime = tokio::runtime::Runtime::new().expect("client runtime");
+    client_runtime.block_on(async {
+        let cfg = warren_net::ProxyConfig {
+            socks5: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        };
+        let handle = test_client()
+            .start_proxy_supervised(&Circuit::SingleHop(fake_verified_exit(addr, &keys)), &cfg)
+            .await
+            .expect("supervised proxy binds");
+        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
+        assert_eq!(observed.open(), 1, "one session open at the exit");
+
+        handle.shutdown();
+    });
+    drop(client_runtime);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while observed.open() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        observed.open(),
+        0,
+        "a shut-down handle must end its session with the client, not at the exit's idle timeout"
+    );
+}
+
+/// The end a stop makes is its own session's alone: another session of the
+/// same wallet at the same exit stays up. A stop that reached further (the
+/// shared endpoint, every session of the wallet) would let one device end
+/// another's session, which the device cap must never turn into.
+#[test]
+fn a_shut_down_handle_leaves_the_wallets_other_session_up() {
+    let exit_runtime = tokio::runtime::Runtime::new().expect("exit runtime");
+    let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let (addr, keys, observed) = exit_runtime.block_on(
+        warren_test_support::spawn_migratable_multihop_exit(exit_key, true),
+    );
+    let client_runtime = tokio::runtime::Runtime::new().expect("client runtime");
+    client_runtime.block_on(async {
+        let cfg = warren_net::ProxyConfig {
+            socks5: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        };
+        let client = test_client();
+        let circuit = Circuit::SingleHop(fake_verified_exit(addr, &keys));
+        let ending = client
+            .start_proxy_supervised(&circuit, &cfg)
+            .await
+            .expect("first supervised proxy binds");
+        let staying = client
+            .start_proxy_supervised(&circuit, &cfg)
+            .await
+            .expect("second supervised proxy binds");
+        assert!(reaches_state(&ending, ConnectionState::Connected, Duration::from_secs(10)).await);
+        assert!(
+            reaches_state(
+                &staying,
+                ConnectionState::Connected,
+                Duration::from_secs(10)
+            )
+            .await
+        );
+        assert_eq!(observed.open(), 2, "two sessions open at the exit");
+
+        ending.shutdown();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while observed.open() > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            observed.open(),
+            1,
+            "the stop must end its own session and only that one"
+        );
+        assert_eq!(staying.state(), ConnectionState::Connected);
+        staying.close().await;
+    });
+}
+
 mod no_wallet_without_a_token {
     //! A client built with the default admission, whose account has no
     //! token (no subscription), sends no setup that names the wallet in any

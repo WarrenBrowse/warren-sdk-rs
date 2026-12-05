@@ -442,11 +442,22 @@ impl SupervisedProxyHandle {
         }
     }
 
-    /// Stops the supervisor and tears down the datapath at once. The mappings
-    /// of its forwards stay at the exit until their session is reaped there;
-    /// [`Self::close`] is the graceful end.
-    pub fn shutdown(self) {
-        self.task.abort();
+    /// Stops the supervisor and ends the datapath at its exit, without an
+    /// `.await`: the end of [`Self::close`], run to completion before this
+    /// returns when the caller is on a multi-thread tokio runtime (bounded as
+    /// `close` is), so a host that returns from `main` next has told its exit.
+    /// On a current-thread runtime the end runs in the background, as a drop's
+    /// does, and a host that ends there owes its exit `close().await`.
+    ///
+    /// A session left open holds its token serial at the exit until the idle
+    /// timeout: five such ends of one wallet within it and the wallet's next
+    /// session is refused as the device limit.
+    pub fn shutdown(mut self) {
+        if let Some(pin_task) = self.pin_task.take() {
+            pin_task.abort();
+        }
+        let session = current_session(&self.forwarder_rx, |f| &f.session);
+        end_before_returning(&self.handed_out, &mut self.task, session);
     }
 
     /// Ends the datapath at its exit, then stops it: deletes the mapping of
@@ -718,10 +729,11 @@ impl SupervisedPacketHandle {
         }
     }
 
-    /// Stops the supervisor and tears the datapath down at once;
-    /// [`Self::close`] is the graceful end.
-    pub fn shutdown(self) {
-        self.task.abort();
+    /// Stops the supervisor and ends the datapath at its exit without an
+    /// `.await`, as [`SupervisedProxyHandle::shutdown`] does.
+    pub fn shutdown(mut self) {
+        let session = current_session(&self.forwarder_rx, |f| &f.session);
+        end_before_returning(&self.handed_out, &mut self.task, session);
     }
 
     /// Ends the datapath at its exit, then stops it: the same graceful end as
@@ -1028,6 +1040,37 @@ async fn end_gracefully(
     if let Some(session) = session {
         let _ = session.close_gracefully(END_CLOSE_BUDGET).await;
     }
+}
+
+/// The end a synchronous stop makes: [`end_gracefully`] run to completion
+/// before it returns on a multi-thread runtime, the background end of a drop
+/// elsewhere.
+///
+/// A drop does not block: it can run while its runtime shuts down, whose
+/// drivers would then never finish the end. A stop is called by the host, so
+/// it can wait, and `block_in_place` hands this worker's queue to another
+/// thread meanwhile, so the end never waits on a task stuck behind it.
+fn end_before_returning(
+    handed_out: &HandedOut,
+    task: &mut tokio::task::JoinHandle<()>,
+    session: Option<Arc<warren_transport::MultihopSession>>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        task.abort();
+        return;
+    };
+    if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        end_in_background(handed_out, task, session);
+        return;
+    }
+    let Some(releases) = handed_out.end() else {
+        task.abort();
+        return;
+    };
+    let task = std::mem::replace(task, runtime.spawn(async {}));
+    tokio::task::block_in_place(|| {
+        runtime.block_on(end_gracefully(Some(releases), task, session));
+    });
 }
 
 /// The best effort a dropped handle makes: [`end_gracefully`] on the runtime

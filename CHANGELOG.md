@@ -9,6 +9,22 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- `SupervisedProxyHandle::shutdown` and `SupervisedPacketHandle::shutdown`
+  now end the session at its exit before they return: on a multi-thread
+  tokio runtime they run the graceful end of `close()` in place (bounded as
+  it is); on a current-thread runtime the end runs in the background, as a
+  drop's does. Before, a stop aborted the supervisor and left the close to a
+  background task that a host returning from `main` next never ran, so the
+  exit kept the session, and the token serial it holds, until the idle
+  timeout (25 s). Five such stops of one wallet within it and the next session
+  was refused as the device limit: measured on the third Hetzner bench with
+  `live_pinned` (one process per session, spacing 0, same exit): sessions 6
+  to 9 refused, the tenth admitted 24 s after the first ended. The browser
+  helper's disconnect stops this way and gains with the pin alone. A host that
+  only drops its handle (wclaude's `TunnelSession`) still ends in the
+  background, which a drop cannot avoid; it owes its exit `shutdown()` or
+  `close().await` before it returns.
+
 - Every refusal of the account's own standing now stops a supervised
   datapath at once with its cause, so `first_session` answers it within a
   second instead of waiting out its bound: the device cap
