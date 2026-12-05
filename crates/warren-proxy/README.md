@@ -61,7 +61,7 @@ ignored while the operator believed it applied.
 | `WARREN_HTTP_LISTEN` | off | HTTP proxy listener: CONNECT tunnels, and plain `http://` requests forwarded one per connection |
 | `WARREN_HEALTH_LISTEN` | `127.0.0.1:9999` | liveness endpoint: `/healthz` (200 only when Connected AND egress verified for the CURRENT epoch: a reconnect clears the proof until a fresh probe passes), `/state`, `/port`; `off`, `none` or empty disables it, and `warren-proxy healthcheck` then exits 0, which also makes the image's `HEALTHCHECK` a no-op: the runtime can no longer tell a wedged daemon from a healthy one |
 | `WARREN_EXITS` | all exits | priority list of `cc` or `cc/city` (e.g. `de, se/stockholm`); failover tries them in order |
-| `WARREN_CIRCUIT` | `single` | `single` (direct to exit) or `multi` (entry relay then exit) |
+| `WARREN_CIRCUIT` | `single` | `single` (direct to exit) or `multi` (entry relay then exit, never a direct dial: each exit is offered through up to two entry relays of another country, picked in the whole fleet whatever `WARREN_EXITS` selects, and an exit no relay may front is left out) |
 | `WARREN_DNS_SERVER` | exit forwarder | IPv4 resolver queried over the tunnel (needed for `dns_disabled` exits) |
 | `WARREN_CONNECT_TIMEOUT` | `90` | seconds allowed for first Connected + verified egress |
 | `WARREN_API_URL` | channel default | control-plane override (e.g. the beta host on a prod-built binary) |
@@ -110,15 +110,21 @@ and `http://warren:<password>@warren-proxy:8888` in `HTTPS_PROXY`. The
 `socks5h` scheme keeps name resolution inside the tunnel. A wrong or missing
 password gets the same refusal as any other, and nothing is forwarded for it.
 
-## Nested-VPN caveats (validated 2026-08-15)
+## Nested-VPN caveats
 
 - Running inside another VPN (including the Warren desktop app's own tunnel)
   squeezes the path: set `WARREN_TUNNEL_INITIAL_MTU=1200` (the engine knob) or
-  the QUIC handshake black-holes and connects fall back slowly, if at all.
-- Never constrain `WARREN_EXITS` to the SAME exit the outer tunnel uses: the
-  dial hairpins out of that exit back into itself and stalls in `Connecting`.
-  Leave the list free (failover rotates to a working exit) or pick another
-  country.
+  the QUIC handshake black-holes and connects fall back slowly, if at all
+  (validated 2026-08-15).
+- The Warren desktop app on macOS keeps its node's address for its own daemon:
+  it routes that node outside its tunnel and its firewall passes it for root
+  alone, so another process on the host gets no answer from that node, as an
+  exit or as an entry relay (measured 2026-12-05). A `single` proxy whose
+  `WARREN_EXITS` names only that exit stays in `Connecting`: leave the list
+  free (failover moves to an exit that answers), pick another exit, or use
+  `multi`, which reaches that exit through an entry relay and has a second
+  relay for an exit whose first relay is that node. On Linux the app carries
+  the dial inside its tunnel and the node answers.
 
 ## Live validation record
 

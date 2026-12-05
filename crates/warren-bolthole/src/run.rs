@@ -139,7 +139,7 @@ pub async fn run(env: GatewayEnv) -> anyhow::Result<i32> {
     let candidates =
         warren_headless::candidate_circuits(&client, &env.exit_filters, env.circuit, LOG).await?;
     LOG.info(&format!(
-        "{} candidate exit(s), circuit {:?}",
+        "{} candidate circuit(s), circuit {:?}",
         candidates.len(),
         env.circuit
     ));

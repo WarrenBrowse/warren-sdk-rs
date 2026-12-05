@@ -78,10 +78,16 @@ the pre-release `0.0.x` line.
   hop: the exit saw the client address, which the `multi` row of the proxy's
   README promises it never does. Up to `proxy-beta-v0.3.0` and
   `warren-bolthole` 0.2.0 included. Each
-  candidate exit is now fronted by the entry `select_multihop_entry` picks
-  under the circuit policy; an exit no entry may legally front is dropped, and
+  candidate exit is now offered through up to two entry relays, picked under
+  the circuit policy by the path-aware selection
+  (`select_multihop_entry_among`, with the path-quality advisory); an exit no
+  entry may legally front is left out and named in the startup log, and
   when none is left the daemon refuses to start (`CandidateError::NoEntry`)
-  rather than dial a single hop under a multi label. Seen live: with the
+  rather than dial a single hop under a multi label. An entry relay now
+  passes the cross-check an exit already passed: a node the multihop
+  directory names and the signed relay list does not is dialed neither as an
+  exit nor as the relay of a circuit, where it would be the hop that sees the
+  client address. Seen live: with the
   macOS app connected to an exit, a proxy on that same exit never came up
   (the app routes that address outside its tunnel and, per its firewall
   source, passes it for root alone); through an entry it came up in 11 s.
