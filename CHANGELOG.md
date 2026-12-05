@@ -57,6 +57,19 @@ the pre-release `0.0.x` line.
 
 ### Security
 
+- `WARREN_CIRCUIT=multi` now dials an entry relay. The headless daemons
+  (`warren-proxy`, `warren-bolthole`) labelled every candidate `MultiHop` but
+  dialed the exit as the directory lists it, so a `multi` circuit was a single
+  hop: the exit saw the client address, which the `multi` row of the proxy's
+  README promises it never does. Up to `proxy-beta-v0.3.0` and
+  `warren-bolthole` 0.2.0 included. Each
+  candidate exit is now fronted by the entry `select_multihop_entry` picks
+  under the circuit policy; an exit no entry may legally front is dropped, and
+  when none is left the daemon refuses to start (`CandidateError::NoEntry`)
+  rather than dial a single hop under a multi label. Seen live: with the
+  macOS app connected to an exit, a proxy on that same exit never came up
+  (the app routes that address outside its tunnel and, per its firewall
+  source, passes it for root alone); through an entry it came up in 11 s.
 - Behaviour change: a client without a session token no longer contacts an
   exit at all. `WarrenClientBuilder`'s default admission is now
   `SessionAdmission::TokensOnly`; it was `TokensOrWallet` since 2026-09-25
