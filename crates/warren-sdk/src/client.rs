@@ -137,6 +137,7 @@ pub struct WarrenClientBuilder {
     pub(crate) port_entitlement_blinding_key: Option<warren_api::BlindingKey>,
     pub(crate) stand_aside: bool,
     pub(crate) token_rotation: Option<u64>,
+    pub(crate) session_placement: Option<std::path::PathBuf>,
     pub(crate) device: Option<(std::path::PathBuf, warren_api::DevicePlatform, String)>,
 }
 
@@ -172,6 +173,25 @@ impl WarrenClientBuilder {
     #[must_use]
     pub fn token_rotation(mut self, rotation: u64) -> Self {
         self.token_rotation = Some(rotation);
+        self
+    }
+
+    /// Keeps where this client's sessions were placed in the file at `path`,
+    /// so a restarted process names its predecessor's address to the exit
+    /// that assigned it. With the predecessor's serial (a kept
+    /// [`Self::token_rotation`]) the exit places it there, with the forwarded
+    /// ports bound to it: the same public ports, at once, instead of a minute
+    /// with none while the predecessor's session times out. Keep it next to
+    /// the token rotation, in the install's own state directory.
+    ///
+    /// The file is locked for the life of the process: a second process
+    /// using the same file names nothing, since naming a live session's
+    /// address would place two processes on one downlink. Without it the
+    /// memory is the process's own, which still keeps an address across the
+    /// redials of one run.
+    #[must_use]
+    pub fn session_placement(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.session_placement = Some(path.into());
         self
     }
 
@@ -513,6 +533,12 @@ impl WarrenClientBuilder {
                 tokens: session_tokens,
                 admission: self.session_admission,
                 setup_clock: Some(setup_clock),
+                placement: std::sync::Arc::new(
+                    self.session_placement
+                        .as_deref()
+                        .map(crate::placement::SessionPlacement::kept_at)
+                        .unwrap_or_default(),
+                ),
             },
             server_pubkey_pins: pins,
             multihop_root_pubkey_pins: self.multihop_root_pubkey_pins,
@@ -619,6 +645,7 @@ impl WarrenClient<()> {
             session_admission: SessionAdmission::default(),
             stand_aside: false,
             token_rotation: None,
+            session_placement: None,
             device: None,
             session_blinding_key: None,
             port_entitlement_blinding_key: None,
@@ -1060,10 +1087,10 @@ impl<T: HttpTransport> WarrenClient<T> {
         // armed only on the non-DAITA path below.
         let cover = warrenguard_config::knobs::cover_defenses();
         let daita = daita_mode(self.daita, self.daita_machine.as_deref());
-        let mut tunnel = self.auth.tunnel().await;
-        if let Some(session) = join {
-            tunnel = tunnel.joining(session);
-        }
+        let mut tunnel = match join {
+            Some(session) => self.auth.tunnel().await.joining(session),
+            None => self.auth.tunnel_to(exit.exit_id).await,
+        };
         if daita == DaitaMode::Negotiated {
             tunnel = tunnel.with_daita(true);
         }
@@ -1121,6 +1148,11 @@ impl<T: HttpTransport> WarrenClient<T> {
             anonymous = session.admission().is_anonymous(),
             "multihop session admitted"
         );
+        if join.is_none() {
+            self.auth
+                .placement
+                .placed(exit.exit_id, session.assigned_ipv4());
+        }
         // Feed the RTT proximity cache (doc 52 §6.2 client): the first-hop path RTT is
         // available once the multihop handshake completes. Keyed by the exit's
         // Ed25519 endpoint pubkey, the same key the selector looks up.
@@ -1890,6 +1922,7 @@ impl<T: HttpTransport> WarrenClient<T> {
             epoch_end_rx,
             reconnect_request,
             pump_stats,
+            handed_out: crate::supervisor::HandedOut::default(),
             task,
         })
     }
@@ -2019,6 +2052,7 @@ impl<T: HttpTransport> WarrenClient<T> {
             pin_state_rx,
             exit_rx: tokio::sync::watch::channel(None).1,
             pin_task: Some(pin_task),
+            handed_out: crate::supervisor::HandedOut::default(),
             task,
         })
     }

@@ -585,6 +585,7 @@ mod tests {
             }),
             gateway: GATEWAY,
             entitlements: Some(entitlements.clone()),
+            session: std::sync::Weak::new(),
         }
     }
 

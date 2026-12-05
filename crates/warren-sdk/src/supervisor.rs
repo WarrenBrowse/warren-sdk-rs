@@ -100,6 +100,8 @@ pub struct SupervisedProxyHandle {
     pub(crate) exit_rx: tokio::sync::watch::Receiver<Option<crate::ExitPlace>>,
     /// Asks a preferring pinned datapath back onto its pin; aborted with it.
     pub(crate) pin_task: Option<tokio::task::JoinHandle<()>>,
+    /// The forwards this handle handed out, released when it ends.
+    pub(crate) handed_out: HandedOut,
     pub(crate) task: tokio::task::JoinHandle<()>,
 }
 
@@ -322,6 +324,7 @@ impl SupervisedProxyHandle {
         let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
         let forwarder_rx = self.forwarder_rx.clone();
         let release = ReleaseGate::default();
+        release.hand_out(&self.handed_out);
         // Held by the rule for its whole life: every rebuild presents the
         // entitlement of the same slot.
         let rule = crate::entitlements::RuleSlot::default();
@@ -374,7 +377,9 @@ impl SupervisedProxyHandle {
     /// [`SupervisedUdpSocket`]: crate::SupervisedUdpSocket
     #[must_use]
     pub fn forwarded_udp_socket(&self, internal_port: u16) -> crate::SupervisedUdpSocket {
-        crate::SupervisedUdpSocket::spawn(self.forwarder_rx.clone(), internal_port)
+        let socket = crate::SupervisedUdpSocket::spawn(self.forwarder_rx.clone(), internal_port);
+        socket.hand_out(&self.handed_out);
+        socket
     }
 
     /// Waits, at most `within`, for the first session that carries the
@@ -437,9 +442,34 @@ impl SupervisedProxyHandle {
         }
     }
 
-    /// Stops the supervisor and tears down the datapath.
+    /// Stops the supervisor and tears down the datapath at once. The mappings
+    /// of its forwards stay at the exit until their session is reaped there;
+    /// [`Self::close`] is the graceful end.
     pub fn shutdown(self) {
         self.task.abort();
+    }
+
+    /// Ends the datapath at its exit, then stops it: deletes the mapping of
+    /// every forwarded port and forwarded UDP socket this handle handed out
+    /// that still runs, while the tunnel that carries the deletes is up, then
+    /// closes the tunnel's session and waits for its close to leave. Bounded
+    /// (about four seconds when the exit does not answer).
+    ///
+    /// The end a client process owes its exit before it goes: an exit learns
+    /// that a client vanished without a close only at the idle timeout, and
+    /// frees what its session held (its inner address, its forwarded ports
+    /// and the port entitlements they hold) only after the orphan reaper's
+    /// grace on top, about a minute in all, during which the same client
+    /// started again has no inbound port. Dropping the handle does the same
+    /// on a best-effort basis, in the background of a runtime that may not
+    /// live long enough to finish it.
+    pub async fn close(mut self) {
+        let session = current_session(&self.forwarder_rx, |f| &f.session);
+        if let Some(pin_task) = self.pin_task.take() {
+            pin_task.abort();
+        }
+        let task = std::mem::replace(&mut self.task, tokio::spawn(async {}));
+        end_gracefully(self.handed_out.end(), task, session).await;
     }
 }
 
@@ -482,10 +512,11 @@ pub enum FirstSessionError {
 
 impl Drop for SupervisedProxyHandle {
     fn drop(&mut self) {
-        self.task.abort();
         if let Some(pin_task) = self.pin_task.take() {
             pin_task.abort();
         }
+        let session = current_session(&self.forwarder_rx, |f| &f.session);
+        end_in_background(&self.handed_out, &mut self.task, session);
     }
 }
 
@@ -510,6 +541,8 @@ pub struct SupervisedPacketHandle {
     pub(crate) reconnect_request: Arc<tokio::sync::Notify>,
     /// The counters of the pump under every epoch of this datapath.
     pub(crate) pump_stats: Arc<warren_net::PumpStats>,
+    /// The forwards this handle handed out, released when it ends.
+    pub(crate) handed_out: HandedOut,
     pub(crate) task: tokio::task::JoinHandle<()>,
 }
 
@@ -653,6 +686,7 @@ impl SupervisedPacketHandle {
         let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
         let forwarder_rx = self.forwarder_rx.clone();
         let release = ReleaseGate::default();
+        release.hand_out(&self.handed_out);
         let rule = crate::entitlements::RuleSlot::default();
         let task = tokio::spawn({
             let release = release.clone();
@@ -684,15 +718,26 @@ impl SupervisedPacketHandle {
         }
     }
 
-    /// Stops the supervisor and tears the datapath down.
+    /// Stops the supervisor and tears the datapath down at once;
+    /// [`Self::close`] is the graceful end.
     pub fn shutdown(self) {
         self.task.abort();
+    }
+
+    /// Ends the datapath at its exit, then stops it: the same graceful end as
+    /// [`SupervisedProxyHandle::close`], for the forwarded ports of this
+    /// handle and its tunnel's session.
+    pub async fn close(mut self) {
+        let session = current_session(&self.forwarder_rx, |f| &f.session);
+        let task = std::mem::replace(&mut self.task, tokio::spawn(async {}));
+        end_gracefully(self.handed_out.end(), task, session).await;
     }
 }
 
 impl Drop for SupervisedPacketHandle {
     fn drop(&mut self) {
-        self.task.abort();
+        let session = current_session(&self.forwarder_rx, |f| &f.session);
+        end_in_background(&self.handed_out, &mut self.task, session);
     }
 }
 
@@ -850,6 +895,158 @@ impl ReleaseGate {
             .store(deleted, std::sync::atomic::Ordering::SeqCst);
         self.answered.notify_one();
     }
+}
+
+impl ReleaseGate {
+    /// Lets `handed_out` ask this forward for its release while it runs,
+    /// without keeping it alive.
+    pub(crate) fn hand_out(&self, handed_out: &HandedOut) {
+        let requested = Arc::downgrade(&self.requested);
+        let answered = Arc::downgrade(&self.answered);
+        let deleted = Arc::downgrade(&self.deleted);
+        let alive = requested.clone();
+        handed_out.register(
+            move || alive.strong_count() > 0,
+            move || {
+                let gate = ReleaseGate {
+                    requested: requested.upgrade()?,
+                    answered: answered.upgrade()?,
+                    deleted: deleted.upgrade()?,
+                };
+                Some(Box::pin(
+                    async move { gate.release(PORT_RELEASE_BUDGET).await },
+                ))
+            },
+        );
+    }
+}
+
+/// One forward's release at the exit, as [`HandedOut`] asks for it.
+pub(crate) type ReleaseFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = PortRelease> + Send>>;
+
+/// One entry of [`HandedOut`]: whether its forward still runs, and how to ask
+/// it for its release (`None` once it is gone).
+type HandedOutEntry = (
+    Box<dyn Fn() -> bool + Send>,
+    Box<dyn Fn() -> Option<ReleaseFuture> + Send>,
+);
+
+/// The forwards a supervised handle handed out (its forwarded ports and
+/// forwarded UDP sockets), so that ending the handle releases their mappings
+/// at the exit while the tunnel that carries the deletes is still up.
+/// Holds nothing alive: an entry answers only while its forward runs, and a
+/// gone one is dropped at the next registration.
+#[derive(Clone, Default)]
+pub(crate) struct HandedOut(Arc<std::sync::Mutex<HandedOutState>>);
+
+#[derive(Default)]
+pub(crate) struct HandedOutState {
+    entries: Vec<HandedOutEntry>,
+    /// Set by the handle's end, so the drop that follows a graceful end does
+    /// nothing twice.
+    ended: bool,
+}
+
+impl HandedOut {
+    pub(crate) fn register(
+        &self,
+        alive: impl Fn() -> bool + Send + 'static,
+        release: impl Fn() -> Option<ReleaseFuture> + Send + 'static,
+    ) {
+        let mut state = self.lock();
+        state.entries.retain(|(alive, _)| alive());
+        state.entries.push((Box::new(alive), Box::new(release)));
+    }
+
+    /// Asks every forward still running for its release, once: `None` when
+    /// the handle already ended.
+    pub(crate) fn end(&self) -> Option<Vec<ReleaseFuture>> {
+        let mut state = self.lock();
+        if state.ended {
+            return None;
+        }
+        state.ended = true;
+        let entries = std::mem::take(&mut state.entries);
+        drop(state);
+        Some(
+            entries
+                .iter()
+                .filter_map(|(_, release)| release())
+                .collect(),
+        )
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HandedOutState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// How long a supervised handle's end waits for its forwards' deletes: one
+/// round trip through the tunnel each, side by side.
+const END_RELEASE_BUDGET: std::time::Duration = PORT_RELEASE_BUDGET;
+
+/// How long it waits for its session's close to leave.
+const END_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The current epoch's session, as its forwarder names it.
+fn current_session<F>(
+    forwarder_rx: &tokio::sync::watch::Receiver<Option<F>>,
+    session: impl Fn(&F) -> &std::sync::Weak<warren_transport::MultihopSession>,
+) -> Option<Arc<warren_transport::MultihopSession>> {
+    forwarder_rx
+        .borrow()
+        .as_ref()
+        .and_then(|forwarder| session(forwarder).upgrade())
+}
+
+/// A supervised handle's end, in the one order that reaches the exit: the
+/// forwards' deletes while the tunnel carries them, then the supervisor
+/// stopped (so nothing redials), then the session closed and its close sent.
+/// `releases` is `None` when the handle already ended.
+async fn end_gracefully(
+    releases: Option<Vec<ReleaseFuture>>,
+    task: tokio::task::JoinHandle<()>,
+    session: Option<Arc<warren_transport::MultihopSession>>,
+) {
+    let Some(releases) = releases else {
+        task.abort();
+        return;
+    };
+    let mut pending = tokio::task::JoinSet::new();
+    for release in releases {
+        pending.spawn(release);
+    }
+    let _ = tokio::time::timeout(END_RELEASE_BUDGET, async {
+        while pending.join_next().await.is_some() {}
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    if let Some(session) = session {
+        let _ = session.close_gracefully(END_CLOSE_BUDGET).await;
+    }
+}
+
+/// The best effort a dropped handle makes: [`end_gracefully`] on the runtime
+/// it is dropped in, or the supervisor aborted at once outside one.
+fn end_in_background(
+    handed_out: &HandedOut,
+    task: &mut tokio::task::JoinHandle<()>,
+    session: Option<Arc<warren_transport::MultihopSession>>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        task.abort();
+        return;
+    };
+    let Some(releases) = handed_out.end() else {
+        task.abort();
+        return;
+    };
+    let task = std::mem::replace(task, runtime.spawn(async {}));
+    runtime.spawn(end_gracefully(Some(releases), task, session));
 }
 
 /// What a graceful stop did to a forwarded port's mapping at the exit.
@@ -1935,6 +2132,11 @@ impl<S: warren_net::PacketSink + 'static> EpochDatapath<S> for ProxyDatapath {
             self.dns_server,
         );
         let gateway = addressing.gateway;
+        let session = sink
+            .multihop_session()
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
         let (connector, alive_rx) = warren_net::spawn_over_sink(sink, config);
         let probe_connector = connector.clone();
         let forwarder = ProxyForwarder {
@@ -1944,6 +2146,7 @@ impl<S: warren_net::PacketSink + 'static> EpochDatapath<S> for ProxyDatapath {
             // flag yet; stay permissive (doc 79).
             port_forward_supported: true,
             entitlements: self.entitlements.clone(),
+            session,
         };
         let socks = self.listeners.socks_listener();
         let http = self.listeners.http_listener();
@@ -2024,6 +2227,11 @@ impl<S: warren_net::PacketSink + 'static, D: warren_net::EpochPacketDevice> Epoc
             udp: Arc::new(udp),
             gateway,
             entitlements: self.entitlements.clone(),
+            session: sink
+                .multihop_session()
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
         };
         // Published after the device has begun the epoch, so a host reading the
         // addressing knows the device is already serving it.
@@ -2059,6 +2267,8 @@ pub struct PacketForwarder {
     pub(crate) udp: Arc<dyn warren_net::DynUdpOpener>,
     pub(crate) gateway: std::net::Ipv4Addr,
     pub(crate) entitlements: Option<crate::entitlements::PortEntitlements>,
+    /// The epoch's tunnel session, weakly (see [`ProxyForwarder`]).
+    pub(crate) session: std::sync::Weak<warren_transport::MultihopSession>,
 }
 
 impl std::fmt::Debug for PacketForwarder {
@@ -2684,16 +2894,18 @@ pub(crate) async fn establish_multihop_with_bypass(
     socket_bypass: Option<warren_transport::SocketBypass>,
 ) -> Result<EstablishedTunnel<MultihopPacketSink>, SdkError> {
     let tunnel = multihop_dial(
-        auth.tunnel().await,
+        auth.tunnel_to(exit.exit_id).await,
         exit,
         auto_local_ip,
         wants_ipv6,
         transport_config,
         socket_bypass,
     );
-    connect_established(tunnel, exit, rtt_cache)
+    let established = connect_established(tunnel, exit, rtt_cache)
         .await
-        .map_err(|e| auth.explain(e))
+        .map_err(|e| auth.explain(e))?;
+    auth.placement.placed(exit.exit_id, established.local_ip);
+    Ok(established)
 }
 
 /// Builds the multihop dial for `exit` with the supervised path's options.

@@ -152,6 +152,9 @@ pub struct ProxyForwarder {
     /// presents its rule's slot. `None` presents nothing, which an enforcing
     /// exit refuses.
     pub(crate) entitlements: Option<crate::entitlements::PortEntitlements>,
+    /// The epoch's tunnel session, so ending the handle closes it at the exit.
+    /// Weak: a forwarder held by a forward must never keep a session open.
+    pub(crate) session: std::sync::Weak<warren_transport::MultihopSession>,
 }
 
 impl ProxyForwarder {
@@ -344,6 +347,7 @@ impl ProxyHandle {
             gateway: self.gateway,
             port_forward_supported: self.port_forward_supported,
             entitlements: self.entitlements.clone(),
+            session: std::sync::Weak::new(),
         }
     }
 

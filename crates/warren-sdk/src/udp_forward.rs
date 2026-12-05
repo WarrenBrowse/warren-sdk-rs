@@ -54,8 +54,40 @@ const NATPMP_PORT: u16 = 5351;
 /// Lifetime asked for each map and renewal (the RFC 6886 suggestion).
 const MAP_LIFETIME_SECS: u32 = 7200;
 /// Bounds of the retry backoff after a refused or failed map.
-const RETRY_FIRST: Duration = Duration::from_millis(500);
-const RETRY_MAX: Duration = Duration::from_secs(30);
+const RETRY_BASE: Duration = Duration::from_millis(500);
+/// A refusal often names a lease the exit is about to free (a departed
+/// predecessor's mapping goes with the orphan reaper, about a minute after its
+/// client vanished), so no wait runs past a few seconds of it.
+const RETRY_MAX: Duration = Duration::from_secs(8);
+
+/// When a refused or failed map is asked again: at once the first time (a
+/// refused entitlement has just moved to another place of the batch), then on
+/// the engine's full-jitter schedule up to [`RETRY_MAX`], so the clients of
+/// one exit never retry in step and one rule never asks more than about once
+/// every four seconds.
+struct RetrySchedule(warren_transport::JitterBackoff);
+
+impl RetrySchedule {
+    fn new() -> Self {
+        Self(
+            warren_transport::Backoff {
+                base: RETRY_BASE,
+                max: RETRY_MAX,
+            }
+            .forever(),
+        )
+    }
+
+    /// The wait before the next request.
+    fn next(&mut self) -> Duration {
+        self.0.next_delay()
+    }
+
+    /// A grant: the next refusal starts the schedule over.
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
 /// Gateway replies queued for the mapping before the rest are dropped.
 const NATPMP_QUEUE: usize = 16;
 
@@ -224,6 +256,7 @@ impl SupervisedUdpSocket {
                 gateway: e.gateway,
                 port_forward_supported: true,
                 entitlements: None,
+                session: std::sync::Weak::new(),
             })
         };
         let (forwarder_tx, forwarder_rx) =
@@ -354,6 +387,24 @@ impl SupervisedUdpSocket {
     #[must_use]
     pub fn closer(&self) -> UdpSocketCloser {
         UdpSocketCloser(Arc::clone(&self.stop))
+    }
+
+    /// Lets `handed_out` (the handle that made this socket) ask it for its
+    /// release while it runs, without keeping it alive.
+    pub(crate) fn hand_out(&self, handed_out: &crate::supervisor::HandedOut) {
+        let stop = Arc::downgrade(&self.stop);
+        let alive = stop.clone();
+        handed_out.register(
+            move || alive.strong_count() > 0,
+            move || {
+                let stop = stop.upgrade()?;
+                let (tx, rx) = oneshot::channel();
+                stop.request(Some(tx));
+                Some(Box::pin(async move {
+                    rx.await.unwrap_or(PortRelease::TimedOut)
+                }))
+            },
+        );
     }
 
     /// Deletes the mapping at the exit, then stops the socket, reporting what
@@ -655,7 +706,7 @@ async fn keep_mapped(
         mapped.send_replace(addr);
     };
     let mut previous: Option<u16> = None;
-    let mut retry = RETRY_FIRST;
+    let mut retry = RetrySchedule::new();
     loop {
         if !forwarder.port_forward_supported {
             outcome.send_replace(Some(PortFollowOutcome::Failed));
@@ -691,14 +742,13 @@ async fn keep_mapped(
                 outcome.send_replace(Some(PortFollowOutcome::from_failure(&err)));
                 set_mapping(None);
                 tokio::select! {
-                    () = tokio::time::sleep(retry) => {}
+                    () = tokio::time::sleep(retry.next()) => {}
                     _ = &mut stop => return PortRelease::NoMapping,
                 }
-                retry = (retry * 2).min(RETRY_MAX);
                 continue;
             }
         };
-        retry = RETRY_FIRST;
+        retry.reset();
         let announce = |port: u16, previous: &mut Option<u16>| {
             outcome.send_replace(Some(if *previous == Some(port) {
                 PortFollowOutcome::Kept { port }
@@ -874,6 +924,9 @@ mod tests {
         egress: tokio::sync::Mutex<mpsc::Receiver<Egress>>,
         maps: Arc<Mutex<Vec<Seen>>>,
         stalled: Arc<AtomicBool>,
+        /// Set: the tunnel to this exit is gone, and every packet sent on it
+        /// is lost.
+        gone: Arc<AtomicBool>,
         connector: warren_net::TunnelConnector,
     }
 
@@ -936,6 +989,8 @@ mod tests {
             let maps = Arc::new(Mutex::new(Vec::new()));
             let answers = Arc::new(Mutex::new(answers.iter().copied().collect::<VecDeque<_>>()));
             let stalled = Arc::new(AtomicBool::new(false));
+            let gone = Arc::new(AtomicBool::new(false));
+            let task_gone = Arc::clone(&gone);
             let gateway = SocketAddrV4::new(GATEWAY, NATPMP_PORT);
             let task_maps = Arc::clone(&maps);
             let task_answers = Arc::clone(&answers);
@@ -949,6 +1004,9 @@ mod tests {
                     let Some(packet) = at_exit.recv().await else {
                         return;
                     };
+                    if task_gone.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let Some((src, dst, payload)) = parse_udp(&packet) else {
                         continue;
                     };
@@ -1021,12 +1079,14 @@ mod tests {
                 gateway: GATEWAY,
                 port_forward_supported: true,
                 entitlements: None,
+                session: std::sync::Weak::new(),
             };
             let exit = Arc::new(Self {
                 to_client,
                 egress: tokio::sync::Mutex::new(egress),
                 maps,
                 stalled,
+                gone,
                 connector,
             });
             (exit, forwarder)
@@ -1295,6 +1355,47 @@ mod tests {
         );
     }
 
+    /// A refusal is often a lease the exit is about to release (a departed
+    /// predecessor's, an orphan the reaper takes about a minute after its
+    /// client vanished): the next request must come soon after it is freed,
+    /// whatever the refusal lasted, and never in a burst every client of an
+    /// exit shares.
+    #[test]
+    fn a_refused_mapping_is_asked_again_within_the_retry_ceiling_and_never_faster_than_half_of_it()
+    {
+        let mut retry = RetrySchedule::new();
+        let delays: Vec<Duration> = (0..40).map(|_| retry.next()).collect();
+
+        assert_eq!(
+            delays[0],
+            Duration::ZERO,
+            "the first retry is at once, on a new place"
+        );
+        assert!(
+            delays.iter().all(|d| *d <= RETRY_MAX),
+            "no wait past the ceiling: {delays:?}"
+        );
+        assert!(
+            RETRY_MAX <= Duration::from_secs(10),
+            "a freed lease is found within seconds, not half a minute"
+        );
+        assert!(
+            delays[10..].iter().all(|d| *d >= RETRY_MAX / 2),
+            "steady state stays at least half the ceiling apart: {delays:?}"
+        );
+        let distinct: std::collections::HashSet<Duration> = delays[10..].iter().copied().collect();
+        assert!(
+            distinct.len() > 1,
+            "jittered, so a fleet of clients spreads out"
+        );
+        retry.reset();
+        assert_eq!(
+            retry.next(),
+            Duration::ZERO,
+            "a grant starts the schedule over"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_renewal_clears_the_address_and_the_socket_maps_again() {
         let public = Ipv4Addr::new(198, 51, 100, 7);
@@ -1543,6 +1644,7 @@ mod tests {
             pin_state_rx: watch::channel(crate::PinState::OnPin).1,
             exit_rx: watch::channel(None).1,
             pin_task: None,
+            handed_out: crate::supervisor::HandedOut::default(),
             task: tokio::spawn(async {}),
         };
 
@@ -1557,5 +1659,87 @@ mod tests {
             recv(&mut socket).await.0,
             Bytes::from_static(b"through the handle")
         );
+    }
+
+    /// A supervisor's epoch: the tunnel it carries stops carrying anything the
+    /// moment the epoch is gone, as a real session does when the supervisor
+    /// is stopped.
+    struct TunnelOfTheEpoch {
+        exit: Arc<FakeExit>,
+        _forwarder: watch::Sender<Option<ProxyForwarder>>,
+    }
+
+    impl Drop for TunnelOfTheEpoch {
+        fn drop(&mut self) {
+            self.exit.gone.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn handle_over(
+        exit: &Arc<FakeExit>,
+        forwarder: ProxyForwarder,
+    ) -> crate::SupervisedProxyHandle {
+        let (forwarder_tx, forwarder_rx) = watch::channel(Some(forwarder));
+        let epoch = TunnelOfTheEpoch {
+            exit: Arc::clone(exit),
+            _forwarder: forwarder_tx,
+        };
+        crate::SupervisedProxyHandle {
+            local_addr: "127.0.0.1:1".parse().unwrap(),
+            http_addr: None,
+            credentials: warren_net::ProxyCredentials::generate(),
+            state_rx: watch::channel(warren_transport::ConnectionState::Connected).1,
+            forwarder_rx,
+            metrics_rx: watch::channel(None).1,
+            migration_rx: watch::channel(None).1,
+            fatal_rx: watch::channel(None).1,
+            epoch_end_rx: watch::channel(None).1,
+            reconnect_request: Arc::new(tokio::sync::Notify::new()),
+            system_exit_rx: watch::channel(None).1,
+            pin_state_rx: watch::channel(crate::PinState::OnPin).1,
+            exit_rx: watch::channel(None).1,
+            pin_task: None,
+            handed_out: crate::supervisor::HandedOut::default(),
+            task: tokio::spawn(async move {
+                let _epoch = epoch;
+                std::future::pending::<()>().await;
+            }),
+        }
+    }
+
+    /// A socket handed on to a transport (an iroh endpoint holds it) is
+    /// released by closing the handle, through the tunnel that is still up:
+    /// stopping the supervisor first would leave the delete nothing to travel
+    /// on, and the mapping to its lease.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_the_handle_deletes_a_socket_s_mapping_before_its_tunnel_goes() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (exit, forwarder) = FakeExit::granting(public, 50_123);
+        let handle = handle_over(&exit, forwarder);
+        let socket = handle.forwarded_udp_socket(PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+        let _held_by_a_transport = socket;
+
+        handle.close().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(exit.deletes(), 1, "the mapping was deleted at the exit");
+    }
+
+    /// Dropping the handle without closing it is a best effort with the same
+    /// order: the release first, then the tunnel.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_handle_deletes_a_socket_s_mapping_before_its_tunnel_goes() {
+        let public = Ipv4Addr::new(198, 51, 100, 7);
+        let (exit, forwarder) = FakeExit::granting(public, 50_123);
+        let handle = handle_over(&exit, forwarder);
+        let socket = handle.forwarded_udp_socket(PORT);
+        wait_public(&socket, mapped(public, 50_123)).await;
+        let _held_by_a_transport = socket;
+
+        drop(handle);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(exit.deletes(), 1, "the mapping was deleted at the exit");
     }
 }

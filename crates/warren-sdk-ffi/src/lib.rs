@@ -837,7 +837,8 @@ fn build_client_with_identity(
             .generation_store(Arc::new(relay_gen))
             .multihop_generation_store(Arc::new(mh_gen))
             .server_key_store(Arc::new(key_store))
-            .token_rotation(warren_sdk::kept_token_rotation(&dir.join("token_rotation")));
+            .token_rotation(warren_sdk::kept_token_rotation(&dir.join("token_rotation")))
+            .session_placement(dir.join("session_placement"));
     }
     if options.device_platform.is_none() && options.app_version.is_some() {
         return Err(FfiError::Client {

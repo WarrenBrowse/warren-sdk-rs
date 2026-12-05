@@ -2656,6 +2656,7 @@ async fn forward_port_is_refused_when_exit_lacks_port_forward_capability() {
         gateway: gw,
         port_forward_supported: false,
         entitlements: None,
+        session: std::sync::Weak::new(),
     };
     let err = forwarder
         .forward_port(
@@ -3849,6 +3850,7 @@ async fn a_supervised_packet_datapath_counts_the_uplink_it_drops() {
         epoch_end_rx: tokio::sync::watch::channel(None).1,
         reconnect_request: Arc::new(tokio::sync::Notify::new()),
         pump_stats: Arc::clone(&stats),
+        handed_out: crate::supervisor::HandedOut::default(),
         task: tokio::spawn(async {}),
     };
     assert_eq!(
@@ -6211,4 +6213,45 @@ mod pinned_proxy {
 
         assert_eq!(handle.state(), ConnectionState::Connected);
     }
+}
+
+/// A client process that ends (it returns from `main`, is updated, restarts)
+/// must leave no session open at its exit: an open one keeps its inner address
+/// and its forwarded ports for the idle timeout and then the orphan reaper's
+/// grace, about a minute, during which the same client started again has no
+/// inbound port (third Hetzner bench, 2026-12-05). The runtime is dropped
+/// right after the close returns, as a process exit would.
+#[test]
+fn a_closed_handle_has_ended_its_session_at_the_exit_when_its_process_goes() {
+    let exit_runtime = tokio::runtime::Runtime::new().expect("exit runtime");
+    let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let (addr, keys, observed) = exit_runtime.block_on(
+        warren_test_support::spawn_migratable_multihop_exit(exit_key, true),
+    );
+    let client_runtime = tokio::runtime::Runtime::new().expect("client runtime");
+    client_runtime.block_on(async {
+        let cfg = warren_net::ProxyConfig {
+            socks5: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        };
+        let handle = test_client()
+            .start_proxy_supervised(&Circuit::SingleHop(fake_verified_exit(addr, &keys)), &cfg)
+            .await
+            .expect("supervised proxy binds");
+        assert!(reaches_state(&handle, ConnectionState::Connected, Duration::from_secs(10)).await);
+        assert_eq!(observed.open(), 1, "one session open at the exit");
+
+        handle.close().await;
+    });
+    drop(client_runtime);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while observed.open() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        observed.open(),
+        0,
+        "the exit must see the session end with the client, not at its idle timeout"
+    );
 }

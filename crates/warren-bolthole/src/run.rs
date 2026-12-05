@@ -134,6 +134,9 @@ pub async fn run(env: GatewayEnv) -> anyhow::Result<i32> {
         .token_rotation(warren_sdk::kept_token_rotation(
             &env.state_dir.join("token_rotation"),
         ))
+        // And names that address, so the exit places it there with the
+        // gateway's forwarded ports.
+        .session_placement(env.state_dir.join("session_placement"))
         // Listed in the account's devices under one identity across restarts.
         .device(
             env.state_dir.join("device"),

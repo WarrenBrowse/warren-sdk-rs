@@ -419,6 +419,9 @@ pub(crate) struct DialAuth {
     /// corrected with, so an exit sees the time the API accepts. `None`
     /// dates setups with the device clock.
     pub(crate) setup_clock: Option<warren_transport::SetupClock>,
+    /// Where this client's sessions were placed, named on its next token
+    /// dial to the same exit.
+    pub(crate) placement: Arc<crate::placement::SessionPlacement>,
 }
 
 impl DialAuth {
@@ -430,6 +433,7 @@ impl DialAuth {
             tokens: None,
             admission: SessionAdmission::default(),
             setup_clock: None,
+            placement: Arc::default(),
         }
     }
 
@@ -450,6 +454,16 @@ impl DialAuth {
         }
         match &self.tokens {
             Some(tokens) => tunnel.with_session_tokens(tokens.source().await),
+            None => tunnel,
+        }
+    }
+
+    /// [`Self::tunnel`] for an independent session to `exit`: it names the
+    /// address this client's last session there was placed on.
+    pub(crate) async fn tunnel_to(&self, exit: [u8; 16]) -> MultihopClientTunnel {
+        let tunnel = self.tunnel().await;
+        match self.placement.named_for(exit) {
+            Some(address) => tunnel.resuming(address),
             None => tunnel,
         }
     }

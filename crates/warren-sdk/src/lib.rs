@@ -89,6 +89,7 @@ mod host_route;
 /// to probe through (see [`socks_egress`] for the proxy datapath's own).
 pub mod packet_egress;
 mod pin;
+mod placement;
 mod portfollow;
 /// Product/deployment anchors (API base URL, pinned server keys, canonical
 /// override env names), resolved for this build's release channel, so
