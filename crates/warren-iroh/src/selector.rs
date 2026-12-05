@@ -80,7 +80,9 @@ pub(crate) fn choose(candidates: &[Candidate]) -> Option<usize> {
 ///
 /// iroh sends a new connection's first datagrams only along the selected
 /// path, and opens a path on a live connection only when a selection names it.
-/// So once the relay is selected, nothing ever reopens a Warren path. Keeping
+/// So once the relay is selected, nothing this side does reopens a Warren
+/// path: only a new connection from the peer over Warren (its call-in) gives
+/// the selection a Warren path to pick. Keeping
 /// the lost Warren path selected (the relay still carries the data meanwhile,
 /// since QUIC uses a backup path whenever no available one is validated) lets
 /// the keeper's next control connection go out over Warren, and iroh then
@@ -90,13 +92,12 @@ pub(crate) fn choose(candidates: &[Candidate]) -> Option<usize> {
 /// hold: it holds a name only for a peer that ever held a control connection
 /// with it (one that can take part in a regain), and withdraws it (and has the
 /// peer dial back, which makes iroh select again) when the peer announces it
-/// has no Warren address, or when one of two limits runs out: the peer
-/// unreachable over Warren for the lost limit (60 s) of time our own tunnel
-/// could carry QUIC, or our own tunnel unable to carry QUIC for the own-gap
-/// limit (300 s) in a row. iroh 1.5 selects again only on a path event or a
-/// new connection, and sends a new connection's first datagrams only along
-/// the selected path, so while the hold lasts no new connection to that peer
-/// opens; a hold nobody ends would keep them on a path that is gone.
+/// has no Warren address, or once the path has been lost for the keeper's
+/// hold (8 s, whoever's tunnel lost it; the keeper says why it is short).
+/// iroh 1.5 selects again only on a path event or a new connection, and sends
+/// a new connection's first datagrams only along the selected path, so while
+/// the hold lasts no new connection to that peer opens; a hold nobody ends
+/// would keep them on a path that is gone.
 pub(crate) fn keep_lost_warren(
     current: Option<&FourTuple>,
     candidates: &[Candidate],

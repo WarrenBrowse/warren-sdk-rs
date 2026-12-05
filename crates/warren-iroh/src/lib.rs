@@ -137,11 +137,10 @@
 //! - the end of a tunnel gap is announced to every connected peer, which
 //!   tells each of them when this endpoint's tunnel recovered, to within one
 //!   500 ms tick;
-//! - a peer let go onto the relay (its Warren path lost past the lost limit,
-//!   or our own tunnel unable to carry QUIC past the own-gap limit) comes
-//!   back on Warren on the live connection only when it calls in, once both
-//!   tunnels carry QUIC: iroh 1.5 does not reselect a direct path on a live
-//!   connection by itself. A peer of an earlier version, which never calls
+//! - a peer let go onto the relay (its Warren path lost for longer than the
+//!   keeper's 8 s hold, whoever's tunnel lost it) comes back on Warren on the
+//!   live connection only when it calls in, once both tunnels carry QUIC:
+//!   iroh 1.5 does not reselect a direct path on a live connection by itself. A peer of an earlier version, which never calls
 //!   in, stays on the relay for the life of its connections:
 //!   [`WarrenEndpoint::warren_regainable`] says when the path is obtainable
 //!   again, and [`WarrenEndpoint::restart_peer`], once the application closed

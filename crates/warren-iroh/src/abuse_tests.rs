@@ -717,10 +717,11 @@ async fn a_stranger_churning_connections_wakes_no_regain_waiter() {
     );
 }
 
-/// A peer we only accepted chooses where our call-ins go only on its own
-/// exit: an address it announces on another IP is never called in to, and
-/// announcing its own address over and over cannot make us call in faster
-/// than the call-in budget (a burst of 4, then one every 4 s).
+/// A peer we only accepted aims our call-ins at a host of its choice no more
+/// than it aims probes: an address it announces on an IP its traffic was
+/// never proven on gets the probe budget (a burst of 3, then one a minute),
+/// and announcing its own address over and over cannot make us call in
+/// faster than the call-in budget (a burst of 4, then one every 4 s).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_cannot_aim_our_call_ins_off_its_exit_nor_hurry_them() {
     let (map, _relay) = relay().await;
@@ -753,28 +754,24 @@ async fn a_peer_cannot_aim_our_call_ins_off_its_exit_nor_hurry_them() {
         send(&control, &Message::Announce(Some(elsewhere))).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let off_exit = |list: &[(iroh::EndpointId, SocketAddrV4)]| {
+        list.iter().filter(|(_, t)| *t.ip() == EXIT_3).count()
+    };
+    let aimed = off_exit(&a.ep.call_ins_started());
     assert!(
-        a.ep.call_ins_started()
-            .iter()
-            .all(|(_, target)| *target.ip() != EXIT_3),
-        "no call-in to an address off the peer's exit"
+        aimed <= 3,
+        "{aimed} call-ins in 15 s to an address off the peer's exit"
     );
 
     // Its own address, announced again and again: call-ins go there, at the
-    // budget's pace.
+    // call-in budget's pace.
     while down.elapsed() < Duration::from_secs(35) {
         send(&control, &Message::Announce(Some(own))).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let call_ins = a.ep.call_ins_started();
-    assert!(!call_ins.is_empty(), "a calls in to the peer's own address");
-    assert!(
-        call_ins.iter().all(|(_, target)| *target == own),
-        "only there"
-    );
-    assert!(
-        call_ins.len() <= 4 + 35 / 4 + 1,
-        "{} call-ins in 35 s",
-        call_ins.len()
-    );
+    let home = call_ins.iter().filter(|(_, t)| *t == own).count();
+    assert!(home > 0, "a calls in to the peer's own address");
+    assert_eq!(off_exit(&call_ins), aimed, "and no longer off its exit");
+    assert!(home <= 4 + 35 / 4 + 1, "{home} call-ins in 35 s");
 }

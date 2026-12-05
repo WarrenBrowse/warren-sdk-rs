@@ -15,13 +15,14 @@ use std::time::Duration;
 use crate::is_warren_direct;
 use crate::sim::{FULL_BUDGET, SimHandle, SimNet};
 use crate::tests::{
-    ECHO, EXIT_1, EXIT_2, RelayLeg, keep_talking, peer_with_stalling_relay, relay, selected,
-    settled, wait_until,
+    ECHO, EXIT_1, EXIT_2, RelayLeg, keep_talking, knows_address, peer_with_stalling_relay, relay,
+    selected, settled, wait_until,
 };
 
 /// Longer than QUIC's default idle timeout (30 s) with nothing received on
-/// any path, shorter than every limit of the keeper under test (the own-gap
-/// limit, 45 s, counts from the loss of the path, a few seconds into the gap).
+/// any path, and than iroh's 30 s idle close of the relay path; well past
+/// the keeper's hold (8 s), so the Warren path comes back by the peer's
+/// call-in whenever the dialer's own regain no longer holds.
 const SILENT_GAP: Duration = Duration::from_secs(40);
 
 /// The regain bound of the keeper (a tick, three dials and one backoff) and
@@ -63,6 +64,10 @@ async fn a_connection_outlives_a_silent_gap_of_the_dialers_tunnel_and_regains_wa
     assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
     let (echoed, talker) = keep_talking(conn.clone());
     assert!(settled(&conn, &echoed).await);
+    assert!(
+        knows_address(&b, &a).await,
+        "the listener holds the dialer's address"
+    );
 
     gap_starts(&a.handle, &a_leg);
     tokio::time::sleep(SILENT_GAP).await;
@@ -93,6 +98,10 @@ async fn a_connection_outlives_a_silent_gap_of_both_tunnels_and_regains_warren()
     assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
     let (echoed, talker) = keep_talking(conn.clone());
     assert!(settled(&conn, &echoed).await);
+    assert!(
+        knows_address(&b, &a).await,
+        "the listener holds the dialer's address"
+    );
 
     gap_starts(&a.handle, &a_leg);
     gap_starts(&b.handle, &b_leg);
@@ -124,8 +133,12 @@ async fn a_connection_outlives_a_silent_gap_of_the_listeners_tunnel_and_regains_
     assert!(wait_until(Duration::from_secs(10), || is_warren_direct(&conn)).await);
     let (echoed, talker) = keep_talking(conn.clone());
     assert!(settled(&conn, &echoed).await);
+    assert!(
+        knows_address(&b, &a).await,
+        "the listener holds the dialer's address"
+    );
 
-    // Past the dialer's lost limit (20 s under test): the dialer cannot tell
+    // Past the dialer's hold (8 s): the dialer cannot tell
     // the listener's gap from its absence.
     gap_starts(&b.handle, &b_leg);
     tokio::time::sleep(SILENT_GAP).await;

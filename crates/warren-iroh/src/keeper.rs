@@ -43,9 +43,11 @@
 //!   path on every client-side connection to that peer. Once both tunnels
 //!   carry QUIC again, the regain reaches the peer within 13.5 s in the worst
 //!   case (a tick, a failed dial, a backoff, a second dial, and the peer's own
-//!   dial in flight), plus iroh's path validation.
+//!   dial in flight), plus iroh's path validation, if the hold has not run
+//!   out ([`HOLD_LIMIT`], 8 s); past it, the peer's call-in does, within
+//!   12.5 s.
 //! - **Release.** If the peer announces it has no Warren address, or stays
-//!   unreachable over Warren past a limit, its name is withdrawn and the peer
+//!   unreachable over Warren past the hold, its name is withdrawn and the peer
 //!   is asked to dial back (at most one dial-back in flight per peer, and a
 //!   minimum interval between two), which makes iroh select the relay. The
 //!   live connection comes back on Warren when the peer calls in (below); a
@@ -59,9 +61,12 @@
 //!   endpoint under its own identity ([`crate::probe::call_in`]): to the peer
 //!   it is a new connection from us over Warren, its iroh selects that path
 //!   and opens it on the connections it dialed. The target is the address a
-//!   handshake proved for a peer we dialed, else the forwarded address the
-//!   peer announced, only on the IP its own traffic was proven on. A burst of
-//!   4 then one every 4 s per peer, 16 then one a second across peers; the
+//!   handshake proved for a peer we dialed, else the latest forwarded address
+//!   the peer announced, kept through a gap of its tunnel (it announces none
+//!   meanwhile). On an IP the peer's own traffic was proven on, a burst of 4
+//!   then one every 4 s per peer, 16 then one a second across peers; anywhere
+//!   else (a peer that moved, or one never proven) the probe budget, so a
+//!   peer aims no more call-ins than probes at a host of its choice. The
 //!   backoff (1 to 4 s, 30 s once 40 call-ins in a row found no way back)
 //!   restarts at each announcement of the peer and at the end of our own
 //!   gap.
@@ -205,32 +210,28 @@ pub(crate) const CALL_IN_WORST_CASE: Duration = TICK
     .saturating_add(crate::probe::PROBE_BUDGET)
     .saturating_add(CALL_IN_MAX_BACKOFF)
     .saturating_add(crate::probe::PROBE_BUDGET);
-/// How long a lost Warren path stays selected for a peer that does not come
-/// back (see [`crate::selector::keep_lost_warren`]), counted only while our
-/// own tunnel carries QUIC: time in an own gap pauses it. Counted in keeper
-/// time: each tick adds at most [`LOSS_STEP_CAP`], so a keeper that stalls
-/// for S seconds adds one second for it, and a keeper scheduled every 3 s
-/// takes about 180 s to reach this limit.
-#[cfg(not(test))]
-const LOST_LIMIT: Duration = Duration::from_secs(60);
-#[cfg(test)]
-const LOST_LIMIT: Duration = Duration::from_secs(20);
-
-/// How long our own tunnel may stay unable to carry QUIC, continuously,
-/// before every peer whose Warren path that loses is let go onto the relay as
-/// on peer loss. During an own gap the lost Warren selection is kept so the
-/// path returns by itself, but iroh 1.5 sends a new connection's first
-/// datagrams only along the selected path, which the transport refuses: no
-/// new connection to such a peer opens for the gap's length. Five minutes
-/// covers a black-hole verdict whose MTU search ends on loss (60 s on
-/// warren-quinn fork.17) several times over, and keeps an exit that stays
-/// narrow (the TLS-over-TCP carrier) from blocking new connections for good.
-/// Counted in keeper time like [`LOST_LIMIT`]: a keeper scheduled every 3 s
-/// takes about 900 s to reach it.
-#[cfg(not(test))]
-const OWN_GAP_LIMIT: Duration = Duration::from_secs(300);
-#[cfg(test)]
-pub(crate) const OWN_GAP_LIMIT: Duration = Duration::from_secs(45);
+/// How long a lost Warren path stays selected for a peer, whatever lost it
+/// (the peer unreachable, or our own tunnel unable to carry QUIC), before the
+/// peer is let go onto the relay (see [`crate::selector::keep_lost_warren`]).
+///
+/// The hold is short because it is not free. Each path event iroh sees while
+/// it lasts reopens the lost path on every connection to the peer, and while
+/// a gap lasts that reopened path cannot validate, yet it counts as an open
+/// path: when iroh's 30 s idle close comes for the relay path (the relay rides
+/// the same tunnel, so it went silent with the gap), the relay is not the
+/// last open path any more and is abandoned on this side only. Its
+/// abandonment can then only travel on the dead relay itself, so the peer
+/// keeps its side of the relay path, and the data it had in flight there is
+/// never sent again: the stream stays stuck after the Warren path is back.
+/// The first loss comes at least one path idle timeout (6 s) into a gap, a
+/// reopened path lives one more, so a hold of 8 s leaves no reopened path
+/// open when the relay's idle close comes, 28 s at the earliest.
+///
+/// A gap longer than the hold comes back by the peer's call-in (see the
+/// module documentation). Counted in keeper time: each tick adds at most
+/// [`LOSS_STEP_CAP`], so a keeper that stalls for S seconds adds one second
+/// for it.
+pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(8);
 
 /// Decides which endpoint ids may introduce themselves.
 pub(crate) type IntroductionPolicy = Arc<dyn Fn(EndpointId) -> bool + Send + Sync>;
@@ -339,10 +340,11 @@ pub(crate) struct LossClock {
 }
 
 impl LossClock {
-    /// One tick on a lost path. `Some(own_gap)` once a limit is reached:
-    /// `false` for the lost limit (the peer is unreachable while we could
-    /// reach it), `true` for the own-gap limit (our tunnel could not carry
-    /// QUIC long enough that new connections must not wait on it).
+    /// One tick on a lost path. `Some(own_gap)` once the hold limit is
+    /// reached: `true` when our own tunnel was unable to carry QUIC for most
+    /// of the hold (the peer never moved, its path is obtainable once our
+    /// tunnel carries QUIC again), `false` when the peer was unreachable while
+    /// we could reach it.
     pub(crate) fn lost_tick(&mut self, now: Instant, can_dial: bool) -> Option<bool> {
         let step = self.last_tick.map_or(Duration::ZERO, |at| {
             now.saturating_duration_since(at).min(LOSS_STEP_CAP)
@@ -353,13 +355,8 @@ impl LossClock {
         } else {
             self.own_gap_for = self.own_gap_for.saturating_add(step);
         }
-        if self.lost_for >= LOST_LIMIT {
-            Some(false)
-        } else if self.own_gap_for >= OWN_GAP_LIMIT {
-            Some(true)
-        } else {
-            None
-        }
+        (self.lost_for.saturating_add(self.own_gap_for) >= HOLD_LIMIT)
+            .then_some(self.own_gap_for > self.lost_for)
     }
 
     /// The peer is on a Warren-direct path: nothing is lost.
@@ -436,6 +433,10 @@ struct Peer {
     proven: Option<SocketAddrV4>,
     /// The peer's latest accepted announcement.
     announced: Option<SocketAddrV4>,
+    /// The latest address the peer announced, kept through an announcement
+    /// that it has none (a gap of its tunnel): where a call-in goes for a peer
+    /// we only accepted.
+    call_in_addr: Option<SocketAddrV4>,
     /// The address its probe runs on.
     probing: Option<SocketAddrV4>,
     budgets: Budgets,
@@ -506,6 +507,7 @@ impl Peer {
             name: None,
             proven: None,
             announced: None,
+            call_in_addr: None,
             probing: None,
             budgets,
             introduced: None,
@@ -538,20 +540,22 @@ impl Peer {
         !clients.is_empty() && clients.iter().all(is_warren_direct)
     }
 
-    /// Where a call-in toward this peer goes: the address a handshake proved
-    /// for a peer we dialed, whose name routes there; for a peer we only
-    /// accepted, the forwarded address it announced, and only on the IP its
-    /// own traffic was proven on, so that a peer can aim our call-ins at
-    /// nothing but its own exit.
-    fn call_in_target(&self) -> Option<SocketAddrV4> {
+    /// Where a call-in toward this peer goes, and whether that address is on
+    /// an IP the peer's own traffic was proven on: the address a handshake
+    /// proved for a peer we dialed, whose name routes there; for a peer we
+    /// only accepted, the latest address it announced (kept through a gap of
+    /// its tunnel, during which it announces none). A target off the proven
+    /// IP is one the peer chose alone, after a move or before any proof: it
+    /// spends the probe budget, so that a peer can aim no more call-ins than
+    /// probes at a host of its choice.
+    fn call_in_target(&self) -> Option<(SocketAddrV4, bool)> {
         let target = if self.name.is_some() {
             self.proven?
         } else {
-            let announced = self.announced?;
-            let seen_on = self.proven.map(|p| *p.ip());
-            (seen_on == Some(*announced.ip())).then_some(announced)?
+            self.call_in_addr?
         };
-        is_forwarded_addr(target).then_some(target)
+        let on_proven_ip = self.proven.is_some_and(|p| p.ip() == target.ip());
+        is_forwarded_addr(target).then_some((target, on_proven_ip))
     }
 
     fn live_app(&mut self) -> Vec<Connection> {
@@ -974,6 +978,9 @@ impl Keeper {
             let now = Instant::now();
             peer.last_useful = now;
             peer.announced = addr;
+            if addr.is_some() {
+                peer.call_in_addr = addr;
+            }
             #[cfg(test)]
             self.started
                 .announced
@@ -1736,10 +1743,10 @@ impl KeeperTask {
                         peer.release = false;
                     }
                 } else if we_dialed && peer.name.is_some() {
-                    // Time lost while our tunnel carries QUIC counts against
-                    // the peer; time in our own gap counts against the
-                    // own-gap limit instead, since a kept selection blocks
-                    // every new connection to the peer meanwhile.
+                    // The hold ends at its limit whoever's tunnel lost the
+                    // path; the share of it spent in our own gap says
+                    // whether the path is obtainable again once our tunnel
+                    // carries QUIC.
                     if let Some(own_gap) = peer.loss.lost_tick(now, can_dial)
                         && !peer.release
                     {
@@ -1770,12 +1777,19 @@ impl KeeperTask {
                     } else if self.calls_in
                         && can_dial
                         && peer.call_in.due(now)
-                        && let Some(target) = peer.call_in_target()
+                        && let Some((target, on_proven_ip)) = peer.call_in_target()
                         && state.claims.get(&target).is_none_or(|owner| owner == id)
-                        && peer.budgets.call_ins.has(clock)
-                        && state.call_ins.take(clock)
+                        && (if on_proven_ip {
+                            peer.budgets.call_ins.has(clock) && state.call_ins.take(clock)
+                        } else {
+                            peer.budgets.probes.has(clock) && state.probes.take(clock)
+                        })
                     {
-                        peer.budgets.call_ins.take(clock);
+                        if on_proven_ip {
+                            peer.budgets.call_ins.take(clock);
+                        } else {
+                            peer.budgets.probes.take(clock);
+                        }
                         // Patient for as long as a connection outlives a
                         // silent gap, then at the pace of every other
                         // attempt: a peer the relay alone carries for good
@@ -2054,8 +2068,9 @@ mod tests {
         assert_eq!(decode(&[1, 3, 0]), Some(Message::Poke));
     }
 
-    /// Ticks of `TICK` from `start`, `can_dial` per tick, until a limit is
-    /// reached: the tick count and which limit.
+    /// Ticks of `TICK` from `start`, `can_dial` per tick, until the hold
+    /// limit is reached: the tick count and whether our own gap took most of
+    /// the hold.
     fn run_clock(pattern: impl Fn(u32) -> bool, max_ticks: u32) -> Option<(u32, bool)> {
         let start = Instant::now();
         let mut clock = LossClock::default();
@@ -2067,25 +2082,27 @@ mod tests {
         None
     }
 
+    fn limit_ticks() -> u32 {
+        u32::try_from(HOLD_LIMIT.as_millis() / TICK.as_millis()).unwrap()
+    }
+
     #[test]
-    fn own_gaps_under_the_limit_split_by_one_tick_up_phases_still_add_up() {
-        // 30 s gaps (60 ticks), each followed by one dialable tick.
-        let gap = |i: u32| i % 61 == 60;
-        let (ticks, own_gap) = run_clock(gap, 1_000).expect("released");
-        assert!(own_gap, "by the own-gap limit");
-        let limit_ticks = u32::try_from(OWN_GAP_LIMIT.as_millis() / TICK.as_millis()).unwrap();
+    fn an_own_gap_split_by_one_tick_up_phases_ends_the_hold_at_its_limit() {
+        // 3 s gaps (6 ticks), each followed by one dialable tick.
+        let (ticks, own_gap) = run_clock(|i| i % 7 == 6, 1_000).expect("released");
+        assert!(own_gap, "our own gap took most of the hold");
         assert!(
-            ticks <= limit_ticks + limit_ticks / 30 + 2,
-            "released at tick {ticks}, the limit is {limit_ticks} gap ticks"
+            ticks <= limit_ticks() + 1,
+            "released at tick {ticks}, the limit is {} ticks",
+            limit_ticks()
         );
     }
 
     #[test]
-    fn alternating_dialable_and_gapped_ticks_still_let_a_gone_peer_go() {
+    fn alternating_dialable_and_gapped_ticks_end_the_hold_at_its_limit() {
         let (ticks, own_gap) = run_clock(|i| i % 2 == 0, 1_000).expect("released");
-        assert!(!own_gap, "by the lost limit, counted on the dialable ticks");
-        let limit_ticks = u32::try_from(LOST_LIMIT.as_millis() / TICK.as_millis()).unwrap();
-        assert!(ticks <= 2 * limit_ticks + 2, "released at tick {ticks}");
+        assert!(!own_gap, "the peer was out of reach for half of it");
+        assert!(ticks <= limit_ticks() + 1, "released at tick {ticks}");
     }
 
     #[test]

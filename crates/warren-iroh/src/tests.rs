@@ -195,6 +195,23 @@ pub(crate) async fn with_test_relay(
     }
 }
 
+/// Waits until `holder` has taken in the Warren address `peer` announced, as
+/// it has on any connection that ran for a moment before a gap: the address a
+/// call-in goes to.
+pub(crate) async fn knows_address(holder: &Peer, peer: &Peer) -> bool {
+    let id = peer.ep.id();
+    let Some(addr) = peer.ep.warren_addr() else {
+        return false;
+    };
+    wait_until(Duration::from_secs(10), || {
+        holder
+            .ep
+            .announcements_applied()
+            .contains(&(id, Some(addr)))
+    })
+    .await
+}
+
 pub(crate) async fn echo_once(conn: &Connection, payload: &[u8]) -> Vec<u8> {
     let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
     send.write_all(payload).await.expect("write");
@@ -457,19 +474,29 @@ async fn a_failover_of_the_dialer_keeps_the_warren_path() {
     let before = echoed.load(Ordering::Relaxed);
 
     // The old path stalls until it is given up (at most the path idle
-    // timeout), the relay carries the stream meanwhile, and the keeper reopens
-    // the Warren path from the new exit to the peer's unchanged address.
+    // timeout), the relay carries the stream meanwhile, and a Warren path
+    // from the new exit comes back: the keeper reopens it to the peer's
+    // unchanged address, or the peer's call-in to the new one lands first and
+    // the path goes through the mapping the peer reached us from.
     let resumed = wait_until(crate::PATH_IDLE_TIMEOUT * 2, || {
         echoed.load(Ordering::Relaxed) > before
     })
     .await;
     assert!(resumed, "data resumed through the failover");
     assert!(
-        wait_until(Duration::from_secs(30), || {
-            selected(&conn) == Some(warren_transport_addr(b_warren))
-        })
-        .await,
+        wait_until(Duration::from_secs(30), || is_warren_direct(&conn)).await,
         "selected path: {:?}",
+        selected(&conn)
+    );
+    let to_peers_exit = match selected(&conn) {
+        Some(TransportAddr::Custom(custom)) => {
+            crate::parse_warren_addr(&custom).is_some_and(|a| a.ip() == b_warren.ip())
+        }
+        _ => false,
+    };
+    assert!(
+        to_peers_exit,
+        "a Warren path to the peer's exit: {:?}",
         selected(&conn)
     );
     tokio::time::sleep(crate::PATH_IDLE_TIMEOUT + Duration::from_secs(1)).await;

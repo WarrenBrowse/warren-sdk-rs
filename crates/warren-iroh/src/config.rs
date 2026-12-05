@@ -64,11 +64,12 @@ pub const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
 /// listener's side 72 s in, in 3 runs of 11, and the dialer held its side
 /// for minutes more with no path that could ever carry it.
 ///
-/// Five minutes is the own-gap limit of the keeper: a connection outlives
-/// every gap through which the keeper holds its Warren selection. The cost
-/// is how soon a peer that vanished without closing (its host gone) is
-/// reported: up to five minutes. A peer that closes its connection, or whose
-/// endpoint still runs and answers, is reported at once.
+/// Five minutes covers that gap (both paths silent for about 125 s) twice
+/// over; once both tunnels carry QUIC again, the keeper's regain or the
+/// peer's call-in brings the Warren path back. The cost is how soon a peer
+/// that vanished without closing (its host gone) is reported: up to five
+/// minutes. A peer that closes its connection, or whose endpoint still runs
+/// and answers, is reported at once.
 pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// [`CONNECTION_IDLE_TIMEOUT`] in milliseconds, as QUIC carries it.

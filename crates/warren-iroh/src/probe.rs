@@ -37,11 +37,13 @@ use crate::transport::{Probes, WarrenTransport};
 
 /// How long a probe handshake may take.
 pub(crate) const PROBE_BUDGET: Duration = Duration::from_secs(4);
-/// How long a call-in holds its connection once the handshake completed: the
-/// peer completes its side half a round trip later and only then takes the
-/// connection in. Datagrams from the peer's address reach the call-in, not
-/// iroh, for that long.
-const CALL_IN_HOLD: Duration = Duration::from_millis(300);
+/// How long a call-in keeps its connection open once the handshake completed:
+/// the peer completes its side half a round trip later, and takes the
+/// connection in when its runtime gets to it, which a loaded host delays;
+/// closed before that, the connection opens no path there. The datagrams from
+/// the peer's address go back to iroh as soon as the handshake completed,
+/// since the path the peer then opens toward us starts from that address.
+const CALL_IN_HOLD: Duration = Duration::from_secs(2);
 /// Datagrams from the probed address queued for the probe.
 const PROBE_QUEUE: usize = 64;
 
@@ -193,14 +195,14 @@ async fn handshake(
         Ok(Ok(conn)) if conn.remote_id() == peer => Some(conn),
         _ => None,
     };
+    // The probed address's datagrams go back to iroh at once, which a
+    // proven route needs, and so does the path a call-in makes the peer open.
+    drop(registration);
     if hold && conn.is_some() {
         tokio::time::sleep(CALL_IN_HOLD).await;
     }
     let reached = conn.is_some();
     drop(conn);
-    // The probed address's datagrams go back to iroh at once, which a
-    // proven route needs.
-    drop(registration);
     Verdict {
         reached,
         endpoint: Some(endpoint),
