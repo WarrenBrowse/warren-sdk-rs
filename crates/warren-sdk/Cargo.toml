@@ -69,11 +69,11 @@ nix = { version = "0.31", default-features = false, features = ["net"] }
 [features]
 # Bundle the reqwest transport so an app can build a working client with one
 # dependency. Apps that bring their own HttpTransport can disable it.
-# `pq-hpke` is on by default so the multihop dial prefers the post-quantum
-# X-Wing seal (inert until an exit advertises a signed ML-KEM key).
+# `pq-hpke` is on by default: the default seal floor is the post-quantum X-Wing
+# seal, which a build without it cannot reach on any exit.
 default = ["reqwest-transport", "pq-hpke"]
 reqwest-transport = ["warren-api/reqwest-transport", "dep:reqwest"]
-# Forwards the post-quantum X-Wing multihop seal preference to the transport.
+# Forwards the post-quantum X-Wing multihop seal to the transport.
 pq-hpke = ["warren-transport/pq-hpke"]
 # Socket-marked control-plane transport for the privileged daemon (warrend): its
 # control-plane fetch carries the Warren tunnel fwmark so a `meta mark` lockdown

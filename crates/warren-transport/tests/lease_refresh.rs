@@ -42,6 +42,7 @@ async fn live_session(
     tokens: &StaticTokens,
 ) -> (Arc<MultihopSession>, tokio::task::JoinHandle<()>) {
     let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
         .with_session_tokens(Arc::new(tokens.clone()))
         .with_lease_refresh_schedule(FAST)
         .connect(keys.ed25519_pubkey, keys.x25519_pubkey, keys.exit_id, addr)

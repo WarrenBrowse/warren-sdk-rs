@@ -87,6 +87,7 @@ use crate::session_tokens::{
 use crate::tls;
 use warren_wire::{MAX_SESSION_TOKENS, SessionToken};
 use warrenguard_socket_bypass::SocketBypass;
+use warrenguard_transport::KemSuite;
 
 /// DAITA dummy first byte (padding traffic), dropped on the receive path.
 const DAITA_DUMMY_FIRST_BYTE: u8 = 0xFF;
@@ -182,6 +183,16 @@ pub enum MultihopError {
     /// be that exit's (see [`ClockSkewWatch`]).
     #[error("two exits refused this device's time; set the date and time to automatic")]
     ClockSkew,
+    /// No seal suite the dialed exit offers reaches this tunnel's floor
+    /// ([`MultihopClientTunnel::with_min_suite`]): its verified descriptor
+    /// carries no ML-KEM key, or this build cannot seal post-quantum at all.
+    /// Refused before any packet is sent, since sealing below the floor is
+    /// exactly the downgrade the floor exists to prevent. On a build without
+    /// the post-quantum seal it is fatal with
+    /// [`FatalCause::UpdateRequired`](warrenguard_transport::FatalCause::UpdateRequired);
+    /// with it, another exit may offer a key, so it reselects.
+    #[error("no seal suite shared with the exit at the required floor (downgrade refused)")]
+    PostQuantumUnavailable,
 }
 
 impl From<QuicDialError> for MultihopError {
@@ -204,6 +215,23 @@ impl From<QuicDialError> for MultihopError {
 }
 
 impl MultihopError {
+    /// Whether the client and the exit share no seal suite at the client's
+    /// floor: this client refused to seal below it
+    /// ([`Self::PostQuantumUnavailable`]), or the exit refused the suite the
+    /// setup was sealed with (its `SetupRefused` code 4). Whether that ends
+    /// in an update or another exit is [`Self::retryability`]'s call.
+    #[must_use]
+    pub fn is_below_seal_floor(&self) -> bool {
+        match self {
+            Self::PostQuantumUnavailable => true,
+            Self::Setup(SetupError::SetupRefused(code)) => matches!(
+                warrenguard_multihop::SetupRefusalCode::from_code(*code),
+                warrenguard_multihop::SetupRefusalCode::SealSuiteBelowFloor
+            ),
+            _ => false,
+        }
+    }
+
     /// The engine's reconnect verdict for this dial/setup failure, mapped (never
     /// re-decided) from the engine's own classification.
     ///
@@ -225,6 +253,15 @@ impl MultihopError {
             }
             MultihopError::ClockSkew => {
                 Retryability::Fatal(warrenguard_transport::FatalCause::ClockSkew)
+            }
+            // The engine's own verdict on the same refusal, so this SDK and
+            // the engine supervisor never disagree on it.
+            MultihopError::PostQuantumUnavailable => {
+                if cfg!(feature = "pq-hpke") {
+                    Retryability::RetryReselect
+                } else {
+                    Retryability::Fatal(warrenguard_transport::FatalCause::UpdateRequired)
+                }
             }
             // Whatever its code: the node that closed during setup has read the
             // exit id, and on a two-hop circuit it is the entry relay, whose
@@ -636,12 +673,16 @@ pub struct MultihopClientTunnel {
     daita_support: bool,
     /// The dialed exit's signed ML-KEM-768 recipient key from the verified
     /// directory (the X-Wing hybrid-seal half), when the exit published one.
-    /// `None`/empty selects the classical `/v1` seal. Threaded to
-    /// [`MultiHopClient::from_established_connection_pq`] with `require_pq =
-    /// false`, so the dial is byte-identical to the classical path until an
-    /// exit advertises PQ. Set via [`Self::with_exit_mlkem768`].
-    #[cfg(feature = "pq-hpke")]
+    /// Threaded to [`MultiHopClient::from_established_connection_pq`]; whether
+    /// its absence refuses the dial or seals classically is `min_suite`'s
+    /// call. Set via [`Self::with_exit_mlkem768`]. Kept on a build without
+    /// the `pq-hpke` feature too, which seals to no key and refuses a
+    /// post-quantum floor.
+    #[cfg_attr(not(feature = "pq-hpke"), allow(dead_code))]
     exit_mlkem768: Option<Vec<u8>>,
+    /// The weakest suite this tunnel seals a session with. Set via
+    /// [`Self::with_min_suite`].
+    min_suite: KemSuite,
     /// Where the anonymous tokens this tunnel presents come from. `None`
     /// presents the wallet-signed request. Set via
     /// [`Self::with_session_tokens`].
@@ -701,8 +742,8 @@ impl MultihopClientTunnel {
             socket_bypass: None,
             alt_endpoint: None,
             daita_support: false,
-            #[cfg(feature = "pq-hpke")]
             exit_mlkem768: None,
+            min_suite: KemSuite::XWing768,
             session_tokens: None,
             admission: SessionAdmission::default(),
             join: None,
@@ -921,16 +962,35 @@ impl MultihopClientTunnel {
 
     /// Carry the dialed exit's signed ML-KEM-768 recipient key (the X-Wing
     /// hybrid-seal half) from the verified directory, so the multihop setup
-    /// prefers the post-quantum `/v2` seal. Pass the value the SDK surfaced in
-    /// `VerifiedExit::exit_mlkem768_pubkey`: `Some` only when the exit's PQ
-    /// operational signature bound the key, `None` otherwise. `None` or an empty
-    /// slice keeps the classical `/v1` seal, byte-identical to a build without
-    /// this call, since [`Self::connect`] threads it with `require_pq = false`.
-    #[cfg(feature = "pq-hpke")]
+    /// seals with the post-quantum `/v2` seal. Pass the value the SDK surfaced
+    /// in `VerifiedExit::exit_mlkem768_pubkey`: `Some` only when the exit's PQ
+    /// operational signature bound the key, `None` otherwise. Without a key the
+    /// dial is refused under the default [`KemSuite::XWing768`] floor
+    /// ([`MultihopError::PostQuantumUnavailable`]) and seals with the classical
+    /// `/v1` seal under a [`KemSuite::Dhkem`] one. A build without the
+    /// `pq-hpke` feature keeps the key and seals to it never.
     #[must_use]
     pub fn with_exit_mlkem768(mut self, exit_mlkem768: Option<Vec<u8>>) -> Self {
         self.exit_mlkem768 = exit_mlkem768;
         self
+    }
+
+    /// Sets the weakest suite a session is sealed with (the seal floor).
+    /// The default, [`KemSuite::XWing768`], refuses an exit that offers no
+    /// post-quantum key rather than sealing classically, and refuses every
+    /// exit on a build without the `pq-hpke` feature.
+    /// [`KemSuite::Dhkem`] accepts the classical `/v1` seal when the exit
+    /// offers nothing stronger, for an exit that publishes no ML-KEM key.
+    #[must_use]
+    pub fn with_min_suite(mut self, min_suite: KemSuite) -> Self {
+        self.min_suite = min_suite;
+        self
+    }
+
+    /// The seal floor set by [`Self::with_min_suite`].
+    #[must_use]
+    pub fn min_suite(&self) -> KemSuite {
+        self.min_suite
     }
 
     /// Keep the QUIC carrier socket on the physical link, out of the full-tunnel
@@ -976,7 +1036,9 @@ impl MultihopClientTunnel {
     /// that reselects ([`SetupError::SetupRefused`]: the clock, a replay, a
     /// busy exit) or pool exhaustion ([`SetupError::IpExhausted`]);
     /// [`MultihopError::ClockSkew`] means a second, different exit refused this
-    /// device's time; and [`MultihopError::RelayIdentity`] means the relay's
+    /// device's time; [`MultihopError::PostQuantumUnavailable`] means the exit
+    /// offers no suite at the seal floor ([`Self::with_min_suite`]) and nothing
+    /// was sent; and [`MultihopError::RelayIdentity`] means the relay's
     /// in-band identity proof was absent, malformed, or signed by the wrong key
     /// (X.509 cover-domain mode only).
     ///
@@ -994,6 +1056,7 @@ impl MultihopClientTunnel {
         exit_id: [u8; EXIT_ID_LEN],
         exit_addr: SocketAddr,
     ) -> Result<MultihopSession, MultihopError> {
+        self.check_seal_floor()?;
         let target = Target {
             exit_pubkey,
             exit_x25519,
@@ -1002,6 +1065,36 @@ impl MultihopClientTunnel {
         };
         let session = self.connect_admitted(target).await?;
         Ok(self.refreshing_lease(session))
+    }
+
+    /// Refuses, before any packet is sent, a dial whose exit offers no suite
+    /// this build can seal at or above the floor: the rule of the engine's
+    /// `negotiate_seal_suite`, over the key the verified directory carried for
+    /// this exit. Stricter than the engine's own dialler, which counts any
+    /// non-empty key as offered and refuses a malformed one only after the
+    /// QUIC handshake: a key of the wrong length is refused here, unsent.
+    fn check_seal_floor(&self) -> Result<(), MultihopError> {
+        let offered = [
+            Some(KemSuite::Dhkem),
+            self.exit_offers_xwing().then_some(KemSuite::XWing768),
+        ];
+        KemSuite::strongest_offered_at_or_above(self.min_suite, offered.into_iter().flatten())
+            .map(|_| ())
+            .ok_or(MultihopError::PostQuantumUnavailable)
+    }
+
+    /// Whether this build can seal X-Wing to the dialed exit: it holds the
+    /// post-quantum seal and a key of the ML-KEM-768 length for the exit.
+    #[cfg(feature = "pq-hpke")]
+    fn exit_offers_xwing(&self) -> bool {
+        self.exit_mlkem768
+            .as_ref()
+            .is_some_and(|key| key.len() == warren_multihop::MLKEM768_ENCAPS_KEY_LEN)
+    }
+
+    #[cfg(not(feature = "pq-hpke"))]
+    fn exit_offers_xwing(&self) -> bool {
+        false
     }
 
     /// The dial of [`Self::connect`]: a bonded leg repeats its session's
@@ -1337,10 +1430,9 @@ impl MultihopClientTunnel {
             .is_some()
             .then(|| tls::WarrenPubkey::from_bytes(exit_pubkey));
 
-        // Prefer the post-quantum X-Wing seal when the exit advertised a signed
-        // ML-KEM key; `require_pq = false` and an absent/empty key both fall back
-        // to the byte-identical classical `/v1` session inside the engine, so the
-        // wire is unchanged until exits publish PQ descriptors.
+        // The engine seals with X-Wing when the exit's signed ML-KEM key
+        // parses, and falls back to the classical `/v1` session only under a
+        // `Dhkem` floor; above it a key that does not parse refuses the dial.
         #[cfg(feature = "pq-hpke")]
         let inner = MultiHopClient::from_established_connection_pq(
             endpoint.clone(),
@@ -1348,7 +1440,7 @@ impl MultihopClientTunnel {
             ExitId::from_bytes(exit_id),
             &exit_x25519,
             self.exit_mlkem768.as_deref().unwrap_or(&[]),
-            false,
+            self.min_suite,
             relay_auth_pubkey,
         )
         .map_err(map_engine_err)?;
@@ -2552,6 +2644,7 @@ mod real_exit_tests {
         // First connection completes the real sealed IpRequest -> IpAssign exchange.
         let key = SigningKey::from_bytes(&CLIENT_SEED);
         let s1 = MultihopClientTunnel::new(key.clone())
+            .with_min_suite(crate::KemSuite::Dhkem)
             .connect(exit_rpk, exit_x25519, TEST_EXIT_ID, addr)
             .await
             .expect("full multihop handshake");
@@ -2566,6 +2659,7 @@ mod real_exit_tests {
         // SAME tunnel IP: this is exactly the multipath/bonding coherence the exit
         // guarantees via its sticky allocator keyed on client_pubkey.
         let s2 = MultihopClientTunnel::new(key.clone())
+            .with_min_suite(crate::KemSuite::Dhkem)
             .connect(exit_rpk, exit_x25519, TEST_EXIT_ID, addr)
             .await
             .expect("second same-identity handshake");
@@ -2579,6 +2673,7 @@ mod real_exit_tests {
         // an address across accounts).
         let other = SigningKey::from_bytes(&[0x42u8; 32]);
         let s3 = MultihopClientTunnel::new(other)
+            .with_min_suite(crate::KemSuite::Dhkem)
             .connect(exit_rpk, exit_x25519, TEST_EXIT_ID, addr)
             .await
             .expect("distinct-identity handshake");
@@ -2606,6 +2701,7 @@ mod real_exit_tests {
         // would fault the session. Interleave dummies with IP-looking packets.
         let key = SigningKey::from_bytes(&CLIENT_SEED);
         let session = MultihopClientTunnel::new(key)
+            .with_min_suite(crate::KemSuite::Dhkem)
             .connect(exit_rpk, exit_x25519, TEST_EXIT_ID, addr)
             .await
             .expect("handshake against the DAITA-active exit");
@@ -2653,6 +2749,7 @@ mod real_exit_tests {
         let key = SigningKey::from_bytes(&CLIENT_SEED);
         let session = Arc::new(
             MultihopClientTunnel::new(key)
+                .with_min_suite(crate::KemSuite::Dhkem)
                 .connect(exit_rpk, exit_x25519, TEST_EXIT_ID, addr)
                 .await
                 .expect("handshake for the DAITA driver"),
@@ -2710,6 +2807,7 @@ mod path_quality_tests {
         let exit_key = SigningKey::from_bytes(&[9u8; 32]);
         let (exit_addr, keys) = spawn_fake_multihop_exit(exit_key).await;
         MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]))
+            .with_min_suite(crate::KemSuite::Dhkem)
             .connect(
                 keys.ed25519_pubkey,
                 keys.x25519_pubkey,
@@ -2727,6 +2825,7 @@ mod path_quality_tests {
         let exit_key = SigningKey::from_bytes(&[9u8; 32]);
         let (exit_addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
         let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]))
+            .with_min_suite(crate::KemSuite::Dhkem)
             .connect(
                 keys.ed25519_pubkey,
                 keys.x25519_pubkey,
@@ -2834,7 +2933,8 @@ mod rotation_tests {
     async fn loopback_session(policy: Option<RekeyPolicy>) -> MultihopSession {
         let exit_key = SigningKey::from_bytes(&[9u8; 32]);
         let (exit_addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
-        let mut tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]));
+        let mut tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]))
+            .with_min_suite(crate::KemSuite::Dhkem);
         if let Some(policy) = policy {
             tunnel = tunnel.with_rekey_policy_for_test(policy);
         }
@@ -3134,6 +3234,7 @@ mod migration_tests {
         let exit_key = SigningKey::from_bytes(&[9u8; 32]);
         let (exit_addr, keys, _observed) = spawn_migratable_multihop_exit(exit_key, true).await;
         MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]))
+            .with_min_suite(crate::KemSuite::Dhkem)
             .connect(
                 keys.ed25519_pubkey,
                 keys.x25519_pubkey,
@@ -3218,5 +3319,42 @@ mod migration_tests {
             ),
             "the close must be local, so the redial path treats it as transient"
         );
+    }
+}
+
+#[cfg(all(test, feature = "pq-hpke"))]
+mod seal_floor_tests {
+    use super::*;
+
+    fn tunnel(min_suite: KemSuite, key: Option<Vec<u8>>) -> MultihopClientTunnel {
+        MultihopClientTunnel::new(SigningKey::from_bytes(&[5u8; 32]))
+            .with_min_suite(min_suite)
+            .with_exit_mlkem768(key)
+    }
+
+    #[test]
+    fn an_xwing_floor_dials_an_exit_whose_key_has_the_mlkem_length() {
+        let key = vec![7u8; warren_multihop::MLKEM768_ENCAPS_KEY_LEN];
+
+        assert!(
+            tunnel(KemSuite::XWing768, Some(key))
+                .check_seal_floor()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_xwing_floor_refuses_a_key_of_the_wrong_length() {
+        let short = vec![7u8; warren_multihop::MLKEM768_ENCAPS_KEY_LEN - 1];
+
+        assert!(matches!(
+            tunnel(KemSuite::XWing768, Some(short)).check_seal_floor(),
+            Err(MultihopError::PostQuantumUnavailable)
+        ));
+    }
+
+    #[test]
+    fn a_dhkem_floor_dials_an_exit_without_a_key() {
+        assert!(tunnel(KemSuite::Dhkem, None).check_seal_floor().is_ok());
     }
 }

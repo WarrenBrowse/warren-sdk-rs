@@ -16,7 +16,8 @@ async fn multihop_setup_assigns_ip_and_sealed_datagram_echoes() {
     let exit_key = SigningKey::from_bytes(&[9u8; 32]);
     let (exit_addr, keys) = spawn_fake_multihop_exit(exit_key).await;
 
-    let tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]));
+    let tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem);
     let session = tunnel
         .connect(
             keys.ed25519_pubkey,
@@ -64,6 +65,7 @@ async fn cover_traffic_is_sent_then_a_real_packet_still_round_trips() {
     let exit_key = SigningKey::from_bytes(&[9u8; 32]);
     let (exit_addr, keys) = spawn_fake_multihop_exit(exit_key).await;
     let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
         .connect(
             keys.ed25519_pubkey,
             keys.x25519_pubkey,
@@ -108,6 +110,7 @@ async fn a_fresh_session_puts_a_frame_on_its_connection_before_any_traffic() {
     let exit_key = SigningKey::from_bytes(&[9u8; 32]);
     let (exit_addr, keys, observer) = spawn_migratable_multihop_exit(exit_key, true).await;
     let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
         .connect(
             keys.ed25519_pubkey,
             keys.x25519_pubkey,
@@ -141,7 +144,8 @@ async fn wrong_exit_pubkey_is_rejected() {
     let wrong = SigningKey::from_bytes(&[7u8; 32])
         .verifying_key()
         .to_bytes();
-    let tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]));
+    let tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem);
     // MultihopSession is intentionally not Debug (it holds secret key material),
     // so assert on the Result shape directly instead of `expect_err`.
     match tunnel

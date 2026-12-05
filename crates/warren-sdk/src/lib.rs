@@ -67,6 +67,10 @@ pub use warren_transport::{Carrier, MultihopMetrics, MultihopMetricsSnapshot, Pa
 /// admitted on, and why a tokens-only dial found no token.
 pub use warren_transport::{Admission, NoSessionTokenCause, SessionAdmission};
 
+/// The suites a multihop session is sealed with, and the floor a client sets
+/// on them (see [`WarrenClientBuilder::min_suite`]).
+pub use warren_transport::KemSuite;
+
 /// The engine's rule for reading a received-payload counter as evidence about
 /// the exit, re-exported because a host that runs its OWN liveness probe over
 /// this SDK's listener needs the same discriminant the SDK's in-tunnel probe

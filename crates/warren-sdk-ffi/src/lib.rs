@@ -123,6 +123,17 @@ pub enum FfiError {
     /// padding.
     #[error("invalid device id")]
     InvalidDeviceId,
+    /// This build cannot seal a session with a suite the exits accept: the
+    /// host tells the user to update the app. Neither the account nor the
+    /// network is at fault.
+    #[error("this build cannot seal a session the exits accept; update the app")]
+    UpdateRequired,
+    /// The dialed exit and this client share no seal suite at the client's
+    /// floor ([`FfiClientOptions::min_suite`]): the exit's verified descriptor
+    /// carries no ML-KEM key, or the exit refused the suite the session was
+    /// sealed with. Another exit may offer one.
+    #[error("no seal suite shared with the exit at the required floor")]
+    PostQuantumUnavailable,
 }
 
 /// Why an account is banned. Mirrors the contract's `BanReasonCode` across
@@ -272,10 +283,34 @@ pub enum FfiFatalCause {
     NoReachableEntry,
     /// Two different exits refused this device's time for the dated session
     /// setup: the device clock is wrong. The host tells the user to set the
-    /// date and time to automatic, never to renew. Declared last so the
-    /// position, which the bindings carry as the variant's wire code, of every
-    /// earlier cause stays unchanged.
+    /// date and time to automatic, never to renew.
     ClockSkew,
+    /// This build cannot seal a session with a suite the exits accept: the
+    /// host tells the user to update the app, never to renew. Declared last
+    /// so the position, which the bindings carry as the variant's wire code,
+    /// of every earlier cause stays unchanged.
+    UpdateRequired,
+}
+
+/// A suite a multihop session is sealed with, weakest first. Mirrors
+/// [`warren_sdk::KemSuite`] across the FFI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiKemSuite {
+    /// The classical seal, HPKE with DHKEM(X25519). As a floor, it reaches an
+    /// exit that publishes no ML-KEM key, such as a self-hosted one.
+    Dhkem,
+    /// The post-quantum hybrid seal, X-Wing (X25519 + ML-KEM-768). The
+    /// default floor.
+    XWing768,
+}
+
+impl From<FfiKemSuite> for warren_sdk::KemSuite {
+    fn from(suite: FfiKemSuite) -> Self {
+        match suite {
+            FfiKemSuite::Dhkem => Self::Dhkem,
+            FfiKemSuite::XWing768 => Self::XWing768,
+        }
+    }
 }
 
 /// Receives connection-state transitions during [`WarrenFfiClient::start_proxy`].
@@ -636,6 +671,13 @@ pub struct FfiClientOptions {
     /// `device_platform`.
     #[uniffi(default = None)]
     pub app_version: Option<String>,
+    /// The weakest suite a multihop session is sealed with. `None` keeps the
+    /// SDK default, [`FfiKemSuite::XWing768`], which refuses an exit that
+    /// offers no ML-KEM key ([`FfiError::PostQuantumUnavailable`]) rather
+    /// than sealing it classically. [`FfiKemSuite::Dhkem`] only to reach an
+    /// exit that publishes no ML-KEM key.
+    #[uniffi(default = None)]
+    pub min_suite: Option<FfiKemSuite>,
 }
 
 /// One device of the account, as [`WarrenFfiClient::list_devices`] lists it.
@@ -876,6 +918,9 @@ fn build_client_with_identity(
     }
     if options.auto_local_ip {
         builder = builder.auto_local_ip();
+    }
+    if let Some(suite) = options.min_suite {
+        builder = builder.min_suite(suite.into());
     }
     let inner = builder.build().map_err(|e| FfiError::Client {
         message: e.to_string(),
@@ -1767,6 +1812,7 @@ fn map_fatal_cause(cause: FatalCause) -> FfiFatalCause {
         FatalCause::PolicyRefused => FfiFatalCause::PolicyRefused,
         FatalCause::NoReachableEntry => FfiFatalCause::NoReachableEntry,
         FatalCause::ClockSkew => FfiFatalCause::ClockSkew,
+        FatalCause::UpdateRequired => FfiFatalCause::UpdateRequired,
         _ => FfiFatalCause::PolicyRefused,
     }
 }
@@ -1803,6 +1849,8 @@ fn map_client_error(e: ClientError) -> FfiError {
 /// strings, no pubkey/address/IP).
 fn map_sdk_error(e: SdkError) -> FfiError {
     match e {
+        e if e.is_update_required() => FfiError::UpdateRequired,
+        e if e.is_below_seal_floor() => FfiError::PostQuantumUnavailable,
         SdkError::Api(inner) => map_client_error(inner),
         SdkError::PortForwardRefused {
             entitlement_presented,
@@ -2415,6 +2463,7 @@ mod tests {
                 auto_local_ip: true,
                 device_platform: Some("linux".to_owned()),
                 app_version: Some("1.2.0".to_owned()),
+                min_suite: Some(FfiKemSuite::XWing768),
             },
         )
         .expect("valid build with full options");
@@ -2702,6 +2751,7 @@ mod tests {
             exit_mlkem768_pubkey: None,
         };
         let client = WarrenClient::builder()
+            .min_suite(warren_sdk::KemSuite::Dhkem)
             .identity(WarrenIdentity::generate().0)
             .api_base("https://api.example.test")
             .allow_any_server_key()
@@ -2898,6 +2948,101 @@ mod tests {
         );
     }
 
+    fn fake_verified_exit(
+        addr: SocketAddr,
+        keys: &warren_test_support::MultihopExitKeys,
+    ) -> warren_sdk::discovery::VerifiedExit {
+        warren_sdk::discovery::VerifiedExit {
+            exit_id: keys.exit_id,
+            exit_ed25519_pubkey: keys.ed25519_pubkey,
+            exit_x25519_multihop_pubkey: keys.x25519_pubkey,
+            endpoint: addr,
+            endpoint_v6: None,
+            country: "ZZ".to_owned(),
+            asn: 0,
+            city: "Test".to_owned(),
+            weight: 100,
+            dns_disabled: false,
+            cover_domain: None,
+            tcp_fallback: false,
+            edge_cert_sha256: None,
+            exit_mlkem768_pubkey: None,
+        }
+    }
+
+    fn ffi_client(options: FfiClientOptions) -> Arc<WarrenFfiClient> {
+        WarrenFfiClient::with_options(
+            generate_identity().mnemonic,
+            "https://api.example.test".to_owned(),
+            "ab".repeat(32),
+            options,
+        )
+        .expect("valid build")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ffi_default_is_xwing() {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
+        let client = ffi_client(FfiClientOptions::default());
+
+        let err = match client
+            .inner
+            .connect_multihop(&fake_verified_exit(addr, &keys))
+            .await
+        {
+            Ok(_) => panic!("default FFI options sealed a session with an exit without ML-KEM key"),
+            Err(e) => e,
+        };
+
+        assert!(
+            matches!(
+                err,
+                SdkError::Multihop(warren_sdk::transport::MultihopError::PostQuantumUnavailable)
+            ),
+            "expected the post-quantum refusal, got {err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ffi_dhkem_floor_reaches_a_classical_only_exit() {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
+        let client = ffi_client(FfiClientOptions {
+            min_suite: Some(FfiKemSuite::Dhkem),
+            ..FfiClientOptions::default()
+        });
+
+        client
+            .inner
+            .connect_multihop(&fake_verified_exit(addr, &keys))
+            .await
+            .expect("a classical floor seals with the classical suite the exit offers");
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[test]
+    fn a_seal_floor_refusal_crosses_the_ffi_as_post_quantum_unavailable() {
+        let err = map_sdk_error(SdkError::Multihop(
+            warren_sdk::transport::MultihopError::PostQuantumUnavailable,
+        ));
+
+        assert!(matches!(err, FfiError::PostQuantumUnavailable), "{err:?}");
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[test]
+    fn an_exit_refusing_the_sealed_suite_crosses_the_ffi_as_post_quantum_unavailable() {
+        // Code 4 is the exit's seal-floor refusal of the setup.
+        let err = map_sdk_error(SdkError::Multihop(
+            warren_sdk::transport::MultihopError::Setup(
+                warren_sdk::transport::SetupError::SetupRefused(4),
+            ),
+        ));
+
+        assert!(matches!(err, FfiError::PostQuantumUnavailable), "{err:?}");
+    }
+
     #[test]
     fn fatal_cause_kinds_stay_distinguishable_across_the_ffi() {
         // The fatal-cause guarantee: the engine's three definitive fatal causes must reach
@@ -2923,6 +3068,10 @@ mod tests {
         assert_eq!(
             map_fatal_cause(FatalCause::ClockSkew),
             FfiFatalCause::ClockSkew
+        );
+        assert_eq!(
+            map_fatal_cause(FatalCause::UpdateRequired),
+            FfiFatalCause::UpdateRequired
         );
         // No two engine causes may collapse to the same FFI kind.
         assert_ne!(

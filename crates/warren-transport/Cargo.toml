@@ -65,11 +65,9 @@ rand_core = { version = "0.9", default-features = false, features = ["os_rng"] }
 
 [features]
 default = ["pq-hpke"]
-# Prefer the engine's hybrid post-quantum multihop seal (X-Wing) when the dialed
-# exit advertises a signed ML-KEM-768 key, classical /v1 otherwise. On by default
-# but inert on the wire: the dial passes require_pq = false, so a no-PQ exit
-# builds the byte-identical classical session and PQ stays dormant until exits
-# publish signed ML-KEM descriptors.
+# The engine's hybrid post-quantum multihop seal (X-Wing), sealed to an exit
+# whose verified descriptor carries a signed ML-KEM-768 key. On by default: the
+# default seal floor is X-Wing, so a build without it refuses every exit.
 pq-hpke = ["warrenguard-transport/pq-hpke", "warren-multihop/pq-hpke"]
 
 [dev-dependencies]

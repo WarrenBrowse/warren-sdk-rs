@@ -26,8 +26,9 @@ async fn idle_cover_emits_and_keeps_connection_alive() {
     let (exit_addr, keys) = spawn_fake_multihop_exit(exit_key).await;
 
     // with_idle_cover(true) disables the keep-alive PING (keep_alive_interval None).
-    let tunnel =
-        MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32])).with_idle_cover(true);
+    let tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
+        .with_idle_cover(true);
     let session = Arc::new(
         tunnel
             .connect(

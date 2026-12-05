@@ -11,6 +11,7 @@ async fn replayed_data_frames_are_dropped_exactly_once() {
     let (exit_addr, keys) = spawn_replaying_multihop_exit(SigningKey::from_bytes(&[9u8; 32])).await;
 
     let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
         .connect(
             keys.ed25519_pubkey,
             keys.x25519_pubkey,

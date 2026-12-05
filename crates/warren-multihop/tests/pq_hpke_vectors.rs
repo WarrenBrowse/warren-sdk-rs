@@ -13,9 +13,9 @@ use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use warren_multihop::test_support::xwing_reference_flow;
 use warren_multihop::{
-    ExitDescriptorSigned, ExitId, ExitPkiError, PqAvailability, PqClientSession, PqExitSession,
-    XWingRecipientSecretKey, encode_frame_v2, exit_descriptor_signing_payload_pq, negotiate_pq,
-    verify_exit_descriptor_pq, xwing_combiner,
+    ExitDescriptorSigned, ExitId, ExitPkiError, KemSuite, PqClientSession, PqExitSession,
+    XWingRecipientSecretKey, encode_frame_v2, exit_descriptor_signing_payload_pq,
+    negotiate_seal_suite, verify_exit_descriptor_pq, xwing_combiner,
 };
 
 fn h(s: &str) -> Vec<u8> {
@@ -238,9 +238,10 @@ fn reverse_reply_frame_is_byte_for_byte_frozen() {
 
 /// A PQ-advertising exit (validly signed ML-KEM key) negotiates to the
 /// post-quantum seal, while the SAME exit with its ML-KEM key stripped falls
-/// back to the classical seal, and a `require_pq` client refuses the stripped
-/// descriptor rather than being silently downgraded. This is the exact decision
-/// the SDK dial consumes to pick the `/v2` vs classical `/v1` session.
+/// back to the classical seal under a classical floor, and an X-Wing floor
+/// refuses the stripped descriptor rather than being silently downgraded. This
+/// is the exact decision the SDK dial consumes to pick the `/v2` vs classical
+/// `/v1` session.
 #[test]
 fn pq_advertising_exit_negotiates_pq_and_classical_falls_back() {
     let v = load();
@@ -251,24 +252,24 @@ fn pq_advertising_exit_negotiates_pq_and_classical_falls_back() {
 
     verify_exit_descriptor_pq(&op, &descriptor).expect("pq descriptor verifies");
     assert_eq!(
-        negotiate_pq(&op, &descriptor, false).expect("negotiate"),
-        PqAvailability::Available,
+        negotiate_seal_suite(&op, &descriptor, KemSuite::Dhkem).expect("negotiate"),
+        KemSuite::XWing768,
         "a signed ML-KEM key must select the PQ seal",
     );
 
     let mut classical = descriptor.clone();
     classical.exit_mlkem768_pubkey = None;
     assert_eq!(
-        negotiate_pq(&op, &classical, false).expect("negotiate"),
-        PqAvailability::ClassicalFallback,
-        "no signed ML-KEM key must fall back to the classical seal",
+        negotiate_seal_suite(&op, &classical, KemSuite::Dhkem).expect("negotiate"),
+        KemSuite::Dhkem,
+        "no signed ML-KEM key must fall back to the classical seal under a classical floor",
     );
     assert!(
         matches!(
-            negotiate_pq(&op, &classical, true),
+            negotiate_seal_suite(&op, &classical, KemSuite::XWing768),
             Err(ExitPkiError::PqDowngrade)
         ),
-        "require_pq must refuse a stripped descriptor, never downgrade",
+        "an X-Wing floor must refuse a stripped descriptor, never downgrade",
     );
 }
 

@@ -9,6 +9,21 @@ the pre-release `0.0.x` line.
 
 ### Security
 
+- Every multihop session is sealed with the post-quantum X-Wing seal by
+  default. `WarrenClientBuilder::min_suite(KemSuite)` (and
+  `MultihopClientTunnel::with_min_suite`, `FfiClientOptions::min_suite`) sets
+  the seal floor, `KemSuite::XWing768` unless set: a dial to an exit whose
+  verified descriptor carries no ML-KEM key is refused before any packet with
+  `MultihopError::PostQuantumUnavailable` (reselects; fatal
+  `FatalCause::UpdateRequired` on a build without `pq-hpke`), where it used to
+  seal classically. `KemSuite::Dhkem` restores the classical seal for an exit
+  that publishes no key. `SdkError::is_below_seal_floor` and
+  `SdkError::is_update_required` classify the refusal, including an exit's
+  `seal-suite-below-floor` setup refusal; the FFI carries them as
+  `FfiError::PostQuantumUnavailable`, `FfiError::UpdateRequired` and
+  `FfiFatalCause::UpdateRequired`. The engine is pinned at `ac10681`, the
+  contract at `eabbad5`, the vectors at `680a4d8`.
+
 - The route KEM key of the token directory's route admission block is used
   only under the API server key's signature (warren-core doc 107 section 6.5,
   `warren_contract::route_kem`). `TokenManager::with_server_pubkey_pins` sets

@@ -422,6 +422,9 @@ pub(crate) struct DialAuth {
     /// Where this client's sessions were placed, named on its next token
     /// dial to the same exit.
     pub(crate) placement: Arc<crate::placement::SessionPlacement>,
+    /// The seal floor every tunnel of the client dials with
+    /// ([`crate::WarrenClientBuilder::min_suite`]).
+    pub(crate) min_suite: warren_transport::KemSuite,
 }
 
 impl DialAuth {
@@ -434,6 +437,8 @@ impl DialAuth {
             admission: SessionAdmission::default(),
             setup_clock: None,
             placement: Arc::default(),
+            // The in-process fake exits publish no ML-KEM key.
+            min_suite: warren_transport::KemSuite::Dhkem,
         }
     }
 
@@ -448,7 +453,8 @@ impl DialAuth {
     /// A tunnel dialer carrying this admission.
     pub(crate) async fn tunnel(&self) -> MultihopClientTunnel {
         let mut tunnel = MultihopClientTunnel::new(self.signing.clone())
-            .with_session_admission(self.admission.clone());
+            .with_session_admission(self.admission.clone())
+            .with_min_suite(self.min_suite);
         if let Some(clock) = &self.setup_clock {
             tunnel = tunnel.with_setup_clock(Arc::clone(clock));
         }

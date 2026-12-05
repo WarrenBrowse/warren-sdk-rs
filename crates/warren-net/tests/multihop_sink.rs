@@ -14,6 +14,7 @@ async fn sink_round_trips_a_sealed_packet_and_reserves_mtu() {
     let (exit_addr, keys) = spawn_fake_multihop_exit(exit_key).await;
 
     let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[2u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
         .connect(
             keys.ed25519_pubkey,
             keys.x25519_pubkey,

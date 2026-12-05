@@ -139,9 +139,24 @@ pub struct WarrenClientBuilder {
     pub(crate) token_rotation: Option<u64>,
     pub(crate) session_placement: Option<std::path::PathBuf>,
     pub(crate) device: Option<(std::path::PathBuf, warren_api::DevicePlatform, String)>,
+    pub(crate) min_suite: warren_transport::KemSuite,
 }
 
 impl WarrenClientBuilder {
+    /// Sets the weakest suite a multihop session is sealed with (the seal
+    /// floor). The default, [`KemSuite::XWing768`](warren_transport::KemSuite::XWing768),
+    /// seals every session with the post-quantum hybrid seal and refuses an
+    /// exit whose verified descriptor carries no ML-KEM key
+    /// ([`MultihopError::PostQuantumUnavailable`](warren_transport::MultihopError::PostQuantumUnavailable)),
+    /// rather than sealing it classically. Lower it to
+    /// [`KemSuite::Dhkem`](warren_transport::KemSuite::Dhkem) only to reach an
+    /// exit that publishes no ML-KEM key, such as a self-hosted one.
+    #[must_use]
+    pub fn min_suite(mut self, min_suite: warren_transport::KemSuite) -> Self {
+        self.min_suite = min_suite;
+        self
+    }
+
     /// Registers this install as a device of the account (warren-core doc
     /// 115), on `platform`, running `app_version`. Its identity, a random
     /// identifier and a generated name, is kept at `path`
@@ -539,6 +554,7 @@ impl WarrenClientBuilder {
                         .map(crate::placement::SessionPlacement::kept_at)
                         .unwrap_or_default(),
                 ),
+                min_suite: self.min_suite,
             },
             server_pubkey_pins: pins,
             multihop_root_pubkey_pins: self.multihop_root_pubkey_pins,
@@ -649,6 +665,7 @@ impl WarrenClient<()> {
             device: None,
             session_blinding_key: None,
             port_entitlement_blinding_key: None,
+            min_suite: warren_transport::KemSuite::XWing768,
         }
     }
 }
@@ -1119,13 +1136,10 @@ impl<T: HttpTransport> WarrenClient<T> {
         // one: on a network with no IPv4 route it is the only address that can
         // work, and on every other network it is ignored.
         tunnel = tunnel.with_alt_endpoint(exit.endpoint_v6);
-        // Prefer the post-quantum X-Wing seal when the verified directory bound a
-        // signed ML-KEM key to this exit; `None` keeps the classical seal
-        // (byte-identical) and the dial never fails over a missing PQ key.
-        #[cfg(feature = "pq-hpke")]
-        {
-            tunnel = tunnel.with_exit_mlkem768(exit.exit_mlkem768_pubkey.clone());
-        }
+        // The ML-KEM key the verified directory bound to this exit, if any: the
+        // dial seals X-Wing to it, and without it the client's seal floor
+        // decides between a refusal and the classical seal.
+        tunnel = tunnel.with_exit_mlkem768(exit.exit_mlkem768_pubkey.clone());
         if let Some(bypass) = socket_bypass {
             tunnel = tunnel.with_socket_bypass(bypass);
         }

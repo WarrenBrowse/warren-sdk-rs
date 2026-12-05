@@ -746,6 +746,7 @@ mod tests {
         let exit_key = SigningKey::from_bytes(&[6u8; 32]);
         let (exit_addr, keys) = spawn_fake_multihop_exit(exit_key).await;
         MultihopClientTunnel::new(SigningKey::from_bytes(&[3u8; 32]))
+            .with_min_suite(warren_transport::KemSuite::Dhkem)
             .connect(
                 keys.ed25519_pubkey,
                 keys.x25519_pubkey,

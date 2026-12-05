@@ -33,7 +33,7 @@ tokio = { workspace = true }
 
 [features]
 # PQ-by-default across the FFI: forwards the post-quantum X-Wing multihop seal
-# preference to the SDK (inert until an exit advertises a signed ML-KEM key).
+# to the SDK, which the default seal floor requires.
 default = ["pq-hpke"]
 pq-hpke = ["warren-sdk/pq-hpke"]
 

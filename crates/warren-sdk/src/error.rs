@@ -126,6 +126,25 @@ impl SdkError {
         matches!(self, SdkError::Multihop(e) if e.is_drain_refusal())
     }
 
+    /// Whether this client and the exit share no seal suite at the client's
+    /// floor. See
+    /// [`MultihopError::is_below_seal_floor`](warren_transport::MultihopError::is_below_seal_floor).
+    #[must_use]
+    pub fn is_below_seal_floor(&self) -> bool {
+        matches!(self, SdkError::Multihop(e) if e.is_below_seal_floor())
+    }
+
+    /// Whether only an update of the app ends this failure: the engine's
+    /// verdict is [`FatalCause::UpdateRequired`](warren_transport::FatalCause::UpdateRequired),
+    /// which a build without the post-quantum seal meets on every exit whose
+    /// floor or whose client's floor asks for it. A binding renders it as
+    /// "update required".
+    #[must_use]
+    pub fn is_update_required(&self) -> bool {
+        self.retryability()
+            == warren_transport::Retryability::Fatal(warren_transport::FatalCause::UpdateRequired)
+    }
+
     /// The engine's reconnect verdict for a (re)connect failure, mapped (never
     /// re-decided) from the transport error the engine classified. A supervisor
     /// consults it to STOP on a fatal business rejection, reselect a different

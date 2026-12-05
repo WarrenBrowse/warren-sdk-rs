@@ -18,16 +18,20 @@ pub use warrenguard_multihop::{
     pop_signing_message, sign_pop, verify_pop,
 };
 
-/// Hybrid post-quantum (`/v2` X-Wing: X25519 + ML-KEM-768) multihop seal, when
-/// the exit advertises a signed ML-KEM key. Additive and inert until then: the
-/// classical `/v1` types above stay the production seal. `negotiate_pq` /
-/// `PqAvailability` carry the anti-downgrade decision, the frozen bytes are
-/// pinned by `tests/pq_hpke_vectors.rs` against the shared `vectors/`.
+/// The seal suites a session can be sealed with, and the floor a client sets
+/// on them ([`KemSuite::XWing768`] by default in the SDK).
+pub use warrenguard_multihop::{KemSuite, KemSuiteError};
+
+/// Hybrid post-quantum (`/v2` X-Wing: X25519 + ML-KEM-768) multihop seal, used
+/// when the exit's descriptor carries a signed ML-KEM key.
+/// `negotiate_seal_suite` carries the anti-downgrade decision against a
+/// [`KemSuite`] floor; the frozen bytes are pinned by `tests/pq_hpke_vectors.rs`
+/// against the shared `vectors/`.
 #[cfg(feature = "pq-hpke")]
 pub use warrenguard_multihop::{
-    ExitDescriptorSigned, ExitPkiError, MLKEM768_ENCAPS_KEY_LEN, PqAvailability, PqClientSession,
-    PqExitSession, WarrenMultihopFrameV2, XWingRecipientPublicKey, XWingRecipientSecretKey,
-    decode_frame_v2, encode_frame_v2, exit_descriptor_signing_payload_pq, negotiate_pq,
+    ExitDescriptorSigned, ExitPkiError, MLKEM768_ENCAPS_KEY_LEN, PqClientSession, PqExitSession,
+    WarrenMultihopFrameV2, XWingRecipientPublicKey, XWingRecipientSecretKey, decode_frame_v2,
+    encode_frame_v2, exit_descriptor_signing_payload_pq, negotiate_seal_suite,
     verify_exit_descriptor_pq, xwing_combiner,
 };
 

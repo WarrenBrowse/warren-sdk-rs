@@ -21,6 +21,7 @@ async fn exit() -> (SocketAddr, MultihopExitKeys, TokenExit) {
 
 fn tunnel() -> MultihopClientTunnel {
     MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
 }
 
 async fn dial(

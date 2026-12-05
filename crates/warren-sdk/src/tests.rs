@@ -504,6 +504,7 @@ async fn unsupervised_datapath(
     let session = warren_transport::MultihopClientTunnel::new(
         ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]),
     )
+    .with_min_suite(warren_transport::KemSuite::Dhkem)
     .connect(keys.ed25519_pubkey, keys.x25519_pubkey, keys.exit_id, addr)
     .await
     .expect("loopback multihop connect");
@@ -2325,14 +2326,82 @@ fn fake_verified_exit(
     }
 }
 
+/// A client that reaches the in-process fake exits, which publish no ML-KEM
+/// key: its seal floor is the classical suite.
 fn test_client() -> DefaultClient {
     let (id, _m) = WarrenIdentity::generate();
     WarrenClient::builder()
         .identity(id)
         .api_base("https://api.example.test")
         .allow_any_server_key()
+        .min_suite(warren_transport::KemSuite::Dhkem)
         .build()
         .expect("build")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sdk_default_refuses_an_exit_without_mlkem_key() {
+    let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
+    let exit = fake_verified_exit(addr, &keys);
+    let (id, _m) = WarrenIdentity::generate();
+    let client = WarrenClient::builder()
+        .identity(id)
+        .api_base("https://api.example.test")
+        .allow_any_server_key()
+        .build()
+        .expect("build");
+
+    let err = match client.connect_multihop(&exit).await {
+        Ok(_) => panic!("a default client sealed a session with an exit that offers no ML-KEM key"),
+        Err(e) => e,
+    };
+
+    assert!(
+        matches!(
+            err,
+            SdkError::Multihop(warren_transport::MultihopError::PostQuantumUnavailable)
+        ),
+        "expected the post-quantum refusal, got {err:?}"
+    );
+}
+
+/// The update verdict is the engine's: a build with the post-quantum seal
+/// reselects on a seal-floor refusal, since another exit may offer a key.
+#[cfg(feature = "pq-hpke")]
+#[test]
+fn a_seal_floor_refusal_on_a_build_with_the_seal_is_no_update() {
+    let refused = SdkError::Multihop(warren_transport::MultihopError::PostQuantumUnavailable);
+
+    assert!(refused.is_below_seal_floor());
+    assert!(!refused.is_update_required());
+    assert!(!SdkError::NoMultihopExit.is_below_seal_floor());
+    assert!(!SdkError::NoMultihopExit.is_update_required());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_dhkem_floor_connects_to_a_classical_only_exit() {
+    let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
+    let exit = fake_verified_exit(addr, &keys);
+    let (id, _m) = WarrenIdentity::generate();
+    let client = WarrenClient::builder()
+        .identity(id)
+        .api_base("https://api.example.test")
+        .allow_any_server_key()
+        .min_suite(warren_transport::KemSuite::Dhkem)
+        .build()
+        .expect("build");
+
+    let sink = client
+        .connect_multihop(&exit)
+        .await
+        .expect("a classical floor seals with the classical suite the exit offers");
+
+    assert_eq!(
+        sink.session().assigned_ipv4(),
+        std::net::Ipv4Addr::new(10, 66, 0, 2)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2427,6 +2496,7 @@ async fn connect_multihop_with_daita_pads_the_uplink() {
 
     let (id, _m) = WarrenIdentity::generate();
     let client = WarrenClient::builder()
+        .min_suite(warren_transport::KemSuite::Dhkem)
         .identity(id)
         .api_base("https://api.example.test")
         .allow_any_server_key()
@@ -2468,6 +2538,7 @@ async fn connect_multihop_with_an_unknown_daita_machine_is_rejected() {
 
     let (id, _m) = WarrenIdentity::generate();
     let client = WarrenClient::builder()
+        .min_suite(warren_transport::KemSuite::Dhkem)
         .identity(id)
         .api_base("https://api.example.test")
         .allow_any_server_key()
@@ -4191,6 +4262,7 @@ mod session_token_dials {
         admission: SessionAdmission,
     ) -> WarrenClient<FakeEntitlementIssuer> {
         WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
             .identity(WarrenIdentity::from_seed(&[seed; 32]))
             .api_base("https://api.example.test")
             .allow_any_server_key()
@@ -4416,6 +4488,7 @@ mod session_token_dials {
         // the session key over instead of the seed.
         let (exit, seen) = exit().await;
         let client = WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
             .identity(WarrenIdentity::from_signing_key(
                 warren_identity::derive_node_key(&[0x7a; 32]),
             ))
@@ -4496,6 +4569,7 @@ mod session_token_dials {
         // No seed, no blinding key: nothing to mint the wallet's batch with.
         let (exit, seen) = exit().await;
         let client = WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
             .identity(WarrenIdentity::from_signing_key(
                 warren_identity::derive_node_key(&[0x78; 32]),
             ))
@@ -5132,6 +5206,7 @@ mod pinned_proxy {
         ));
         let (id, _m) = WarrenIdentity::generate();
         let client = WarrenClient::builder()
+            .min_suite(warren_transport::KemSuite::Dhkem)
             .identity(id)
             .api_base("https://api.example.test")
             .allow_any_server_key()
@@ -5303,6 +5378,7 @@ mod pinned_proxy {
         let (id, _m) = WarrenIdentity::generate();
         std::sync::Arc::new(
             WarrenClient::builder()
+                .min_suite(warren_transport::KemSuite::Dhkem)
                 .identity(id)
                 .api_base("https://api.example.test")
                 .allow_any_server_key()

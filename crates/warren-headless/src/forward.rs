@@ -399,6 +399,11 @@ pub fn fatal_line(cause: Option<FatalCause>) -> String {
                 is wrong. Not retrying: set the date and time to automatic, then start again"
             .to_owned();
     }
+    if cause == Some(FatalCause::UpdateRequired) {
+        return "this build cannot seal a session with a suite the exits accept. Not retrying: \
+                update to a build with the post-quantum seal, then start again"
+            .to_owned();
+    }
     let detail = match cause {
         Some(FatalCause::NotAuthorized) => {
             "the account is not authorized (no active subscription, or not enrolled at this exit)"
@@ -859,6 +864,22 @@ mod tests {
         let line = fatal_line(Some(FatalCause::ClockSkew));
         assert!(
             line.contains("set the date and time to automatic"),
+            "the fix must be readable, got: {line}"
+        );
+        assert!(
+            !line.contains("account") && !line.contains("subscription"),
+            "the account is not at fault, got: {line}"
+        );
+    }
+
+    /// A build that cannot seal the suite the exits require is fixed by an
+    /// update alone: the line says so and blames neither the account nor
+    /// the network.
+    #[test]
+    fn an_update_required_verdict_tells_the_operator_to_update() {
+        let line = fatal_line(Some(FatalCause::UpdateRequired));
+        assert!(
+            line.contains("update"),
             "the fix must be readable, got: {line}"
         );
         assert!(

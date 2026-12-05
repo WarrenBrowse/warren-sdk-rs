@@ -22,7 +22,9 @@ async fn start_proxy_routes_socks5_through_a_sealed_tunnel() {
     let (exit_addr, keys) = spawn_netstack_multihop_exit(SigningKey::from_bytes(&[9u8; 32])).await;
 
     let (identity, _m) = WarrenIdentity::generate();
+    // The netstack fake exit publishes no ML-KEM key.
     let client = WarrenClient::builder()
+        .min_suite(warren_sdk::KemSuite::Dhkem)
         .identity(identity)
         .api_base("https://api.example.test")
         .allow_any_server_key()

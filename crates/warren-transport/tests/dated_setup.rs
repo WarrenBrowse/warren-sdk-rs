@@ -26,6 +26,7 @@ async fn exit_tagged(tag: u8) -> (SocketAddr, MultihopExitKeys, TokenExit) {
 /// A tunnel with its own clock refusal tally, so no other test's exits count.
 fn tunnel() -> MultihopClientTunnel {
     MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
         .with_clock_skew_watch(ClockSkewWatch::new())
 }
 

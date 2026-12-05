@@ -2949,13 +2949,10 @@ pub(crate) fn multihop_dial(
     // on a network with no IPv4 route it is the only address that can work, and
     // on every other network it is ignored.
     tunnel = tunnel.with_alt_endpoint(exit.endpoint_v6);
-    // Prefer the post-quantum X-Wing seal when the verified directory bound a
-    // signed ML-KEM key to this exit; `None` keeps the classical seal
-    // (byte-identical) and the dial never fails over a missing PQ key.
-    #[cfg(feature = "pq-hpke")]
-    {
-        tunnel = tunnel.with_exit_mlkem768(exit.exit_mlkem768_pubkey.clone());
-    }
+    // The ML-KEM key the verified directory bound to this exit, if any: the
+    // dial seals X-Wing to it, and without it the client's seal floor
+    // decides between a refusal and the classical seal.
+    tunnel = tunnel.with_exit_mlkem768(exit.exit_mlkem768_pubkey.clone());
     tunnel
 }
 
