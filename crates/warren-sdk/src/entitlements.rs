@@ -743,6 +743,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_network_failure_answer_keeps_the_rules_entitlement() {
+        // An exit answers NetworkFailure when it could not reach the issuer:
+        // the envelope was not judged, and moving the rule to another place of
+        // the batch would burn it for nothing.
+        let clock = at_epoch(EPOCH);
+        let (entitlements, _api) = wallet(FakeEntitlementIssuer::new(&[EPOCH], 5), &clock);
+        let (credential, lease) = RuleSlot::default()
+            .provider(Some(&entitlements))
+            .await
+            .expect("slot");
+        let presented = credential().expect("the rule's entitlement");
+
+        let err = forward_error(
+            PortForwardError::Gateway(warren_net::ResultCode::NetworkFailure),
+            Some(&entitlements),
+            Some(&lease),
+        );
+
+        assert!(matches!(err, SdkError::PortForward(_)), "{err:?}");
+        assert_eq!(credential(), Some(presented));
+    }
+
+    #[tokio::test]
     async fn a_rule_gone_leaves_its_entitlement_to_a_refused_one() {
         // Held by a rule that is gone, the place would leave the refused rule
         // only places further up the batch, or none at all once the others
