@@ -125,7 +125,7 @@ break and requires a schema version bump.
 | TLS | Raw public keys (RFC 7250), ALPN `h3`, TLS 1.3 only, 0-RTT off |
 | NAT-PMP | RFC 6886 plus Warren rate-limit extensions |
 | Multihop | HPKE (X25519 + HKDF-SHA256 + ChaCha20Poly1305), frame v1 (postcard) |
-| Network constants | tunnel 10.66.0.0/16, gateway 10.66.0.1, initial MTU 1280, idle 180s, keepalive 20s |
+| Network constants | tunnel 10.66.0.0/16, gateway 10.66.0.1, QUIC start MTU 1200 for a carrier that follows the routing table and 1280 for a pinned one, idle 180s, keepalive 20s |
 
 ## FFI boundary
 
@@ -182,12 +182,13 @@ stays `quinn`, so `use quinn` is unchanged). It is the same QUIC backend that
 `warren-core` and `warrenguard` use, so the SDK is fork-aligned, not on upstream
 quinn.
 
-Obfuscation is **on by default**. `warren_transport_config()` in
-`warren-transport` sets the fork's two Initial-fragmentation knobs alongside the
-buffers, keep-alive, MTU and idle timeout:
+Obfuscation is **on by default**. The engine client profile that
+`carrier_transport_config()` in `warren-transport` gives every dial sets the
+fork's two Initial-fragmentation knobs alongside the buffers, keep-alive, MTU
+and idle timeout:
 
-- `initial_datagram_min_size(INITIAL_MTU)` pads the obfuscated client Initial so
-  the first datagram is full-MTU sized.
+- `initial_datagram_min_size(1200)` pads the obfuscated client Initial to the
+  RFC 9000 floor, the size every path carries.
 - `initial_crypto_first_fragment_size(Some(64))` splits the ClientHello across
   several Initial packets so a DPI box cannot read the obfuscation SNI (which
   encodes the exit pubkey) out of a single packet.

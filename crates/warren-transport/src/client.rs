@@ -110,25 +110,25 @@ pub(crate) enum QuicDialError {
 
 /// Builds the inner QUIC client config shared by the UDP dial and the
 /// TLS-over-TCP carrier: RPK TLS 1.3 pinning the exit pubkey via the SNI, the
-/// `h3` ALPN, and the effective (obfuscated) transport config. Keeping it in one
+/// `h3` ALPN, and the dial's transport config. Keeping it in one
 /// place is what makes the carrier's QUIC handshake byte-for-byte the UDP one.
 pub(crate) fn build_inner_rpk_client_config(
-    transport_config: Option<Arc<quinn::TransportConfig>>,
+    transport_config: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig, QuicDialError> {
     let mut client_cfg = tls::make_client_config(tls::default_crypto_provider(), &[ALPN_H3])
         .map_err(QuicDialError::Tls)?;
-    client_cfg.transport_config(effective_transport_config(transport_config));
+    client_cfg.transport_config(transport_config);
     Ok(client_cfg)
 }
 
 /// WebPKI (X.509 cover-domain) analogue of [`build_inner_rpk_client_config`]: the
 /// inner QUIC config for the cover-posture dial, validating the exit's real
 /// certificate chain against Mozilla roots with the cover domain as SNI, the `h3`
-/// ALPN, and the effective transport config. Keeping it here is what makes the
+/// ALPN, and the dial's transport config. Keeping it here is what makes the
 /// carrier's inner QUIC handshake byte-for-byte the [`dial_quic_webpki`] UDP one,
 /// so the only thing that changes over the carrier is the socket underneath.
 pub(crate) fn build_inner_webpki_client_config(
-    transport_config: Option<Arc<quinn::TransportConfig>>,
+    transport_config: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig, QuicDialError> {
     let mut client_cfg = tls::make_client_config_webpki(
         tls::mozilla_root_store(),
@@ -136,7 +136,7 @@ pub(crate) fn build_inner_webpki_client_config(
         &[ALPN_H3],
     )
     .map_err(QuicDialError::Tls)?;
-    client_cfg.transport_config(effective_transport_config(transport_config));
+    client_cfg.transport_config(transport_config);
     Ok(client_cfg)
 }
 
@@ -192,7 +192,7 @@ pub(crate) async fn dial_quic(
     exit_pubkey: [u8; 32],
     exit_addr: SocketAddr,
     bind_local_ip: Option<SocketAddr>,
-    transport_config: Option<Arc<quinn::TransportConfig>>,
+    transport_config: Arc<quinn::TransportConfig>,
     socket_bypass: Option<SocketBypass>,
 ) -> Result<(quinn::Endpoint, quinn::Connection), QuicDialError> {
     // v5: the client is anonymous at the TLS layer (no client cert). The exit
@@ -233,7 +233,7 @@ pub(crate) async fn dial_quic_webpki(
     server_name: &str,
     exit_addr: SocketAddr,
     bind_local_ip: Option<SocketAddr>,
-    transport_config: Option<Arc<quinn::TransportConfig>>,
+    transport_config: Arc<quinn::TransportConfig>,
     socket_bypass: Option<SocketBypass>,
 ) -> Result<(quinn::Endpoint, quinn::Connection), QuicDialError> {
     let mut client_cfg = tls::make_client_config_webpki(
@@ -242,7 +242,7 @@ pub(crate) async fn dial_quic_webpki(
         &[ALPN_H3],
     )
     .map_err(QuicDialError::Tls)?;
-    client_cfg.transport_config(effective_transport_config(transport_config));
+    client_cfg.transport_config(transport_config);
 
     let bind = bind_local_ip.unwrap_or_else(|| {
         if exit_addr.is_ipv6() {
@@ -263,44 +263,34 @@ pub(crate) async fn dial_quic_webpki(
     Ok((endpoint, conn))
 }
 
-/// The Warren userland **client** QUIC transport profile: the single,
-/// production-proven engine profile
-/// ([`warrenguard_transport_core::warren_transport_config_client`]), shared with
-/// warren-app and warren-core. The SDK builds on the same warren-quinn fork, so
-/// it consumes this directly rather than keeping a private, drifting copy. It
-/// carries fast dead-exit detection (5 s keep-alive / 25 s idle), the RFC 9312
-/// spin-bit fingerprint defense (`allow_spin(false)`), BBR with tuned windows
-/// and DPLPMTUD from a 1200-byte floor, and the Initial-obfuscation knobs
-/// (ClientHello split + first-datagram padding) every consumer, proxy mode
-/// included, presents.
-pub(crate) fn warren_transport_config() -> Arc<quinn::TransportConfig> {
-    warrenguard_transport_core::warren_transport_config_client()
-}
-
-/// Transport config for ADR-0006 idle cover. When `idle_cover` is true the
-/// keep-alive PING is DISABLED: the idle cover driver
-/// ([`warrenguard_pump::idle_cover::IdleCoverDriver`]) refreshes the NAT mapping and resets
-/// the idle timeout with jittered, size-varied dummies instead, removing the
-/// fixed keep-alive beacon. The idle timeout still detects a dead exit. The
-/// caller MUST run the cover driver when this is set, or the connection has no
-/// liveness mechanism beyond the idle timeout. With `idle_cover` false this is
-/// identical to [`warren_transport_config`].
+/// The QUIC transport profile of a dial with no caller override: the single,
+/// production-proven engine client profile, shared with warren-app and
+/// warren-core rather than kept as a private, drifting copy (fast dead-exit
+/// detection, the RFC 9312 spin-bit defense, BBR with tuned windows, DPLPMTUD,
+/// and the Initial-obfuscation knobs every consumer presents).
+///
+/// How the carrier socket is routed picks where the path MTU search starts. A
+/// socket a bypass pins to the physical link starts where the engine starts
+/// every pinned client. A socket with no bypass follows the host routing table
+/// (the userland proxy, mobile), so a system VPN on the host carries it inside
+/// its own tunnel from one dial to the next: it starts at the QUIC floor, which
+/// that tunnel carries, where the pinned start completed the handshake and then
+/// lost every full-size packet to the tunnel interface's MTU.
+///
+/// With `idle_cover` the keep-alive PING is off and the caller MUST run
+/// [`warrenguard_pump::idle_cover::IdleCoverDriver`], whose jittered,
+/// size-varied dummies replace it; the idle timeout still detects a dead exit.
 #[must_use]
-pub(crate) fn warren_transport_config_with_idle_cover(
+pub(crate) fn carrier_transport_config(
+    socket_bypass: Option<SocketBypass>,
     idle_cover: bool,
 ) -> Arc<quinn::TransportConfig> {
-    warrenguard_transport_core::warren_transport_config_client_with_idle_cover(true, idle_cover)
-}
-
-/// Picks the transport config for a dial: an explicit caller override wins, else
-/// the shared engine client profile ([`warren_transport_config`]). The override
-/// seam is kept for a caller that needs a bespoke `quinn::TransportConfig` (a
-/// custom bench or a differently-tuned datapath); it is not needed to obtain the
-/// obfuscation or liveness profile any more, since that is now the default.
-pub(crate) fn effective_transport_config(
-    override_cfg: Option<Arc<quinn::TransportConfig>>,
-) -> Arc<quinn::TransportConfig> {
-    override_cfg.unwrap_or_else(warren_transport_config)
+    match socket_bypass {
+        Some(_) => warrenguard_transport_core::warren_transport_config_client_with_idle_cover(
+            true, idle_cover,
+        ),
+        None => warrenguard_transport_core::warren_transport_config_client_routed(true, idle_cover),
+    }
 }
 
 /// Errors from establishing or driving a tunnel.
@@ -523,26 +513,42 @@ mod tests {
     }
 
     #[test]
-    fn effective_transport_config_prefers_the_caller_override() {
-        // The override is the seam a fork-patched system-VPN workspace uses to
-        // inject the engine's obfuscated config; when present it is used verbatim.
-        let custom = warren_transport_config();
-        let chosen = effective_transport_config(Some(Arc::clone(&custom)));
-        assert!(
-            Arc::ptr_eq(&custom, &chosen),
-            "an explicit transport config override must be used as-is"
+    fn a_carrier_that_follows_the_routing_table_starts_at_the_quic_floor() {
+        // The host routes an unpinned socket wherever it likes, a system VPN's
+        // tunnel included, and that interface refuses any datagram above its
+        // own MTU: measured on a real nested dial, the handshake completed and
+        // no client packet above 1200 bytes ever left the host.
+        for idle_cover in [false, true] {
+            let rendered = format!("{:?}", carrier_transport_config(None, idle_cover));
+            assert!(
+                rendered.contains("initial_mtu: 1200"),
+                "an unpinned carrier must start at the size every path carries, got: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_carrier_pinned_to_the_physical_link_keeps_the_engine_client_start() {
+        let pinned = carrier_transport_config(Some(SocketBypass::Fwmark(0x7761_7272)), false);
+        assert_eq!(
+            format!("{pinned:?}"),
+            format!(
+                "{:?}",
+                warrenguard_transport_core::warren_transport_config_client()
+            ),
+            "a pinned carrier never sits inside another tunnel: it keeps the engine's own start"
         );
     }
 
     #[test]
-    fn effective_transport_config_falls_back_to_the_default() {
-        // No override: a fresh default (the shared engine client profile) is built.
-        let a = effective_transport_config(None);
-        let b = effective_transport_config(None);
-        assert!(
-            !Arc::ptr_eq(&a, &b),
-            "the default path builds a fresh config each call (no shared override)"
-        );
+    fn idle_cover_turns_the_keep_alive_off_on_either_carrier() {
+        for bypass in [None, Some(SocketBypass::Fwmark(0x7761_7272))] {
+            let covered = format!("{:?}", carrier_transport_config(bypass, true));
+            assert!(
+                covered.contains("keep_alive_interval: None"),
+                "the cover driver replaces the keep-alive beacon, got: {covered}"
+            );
+        }
     }
 
     #[test]
@@ -554,7 +560,7 @@ mod tests {
         // detection (5 s keep-alive / 25 s idle, not 20 s / 180 s), the RFC 9312
         // spin-bit fingerprint defense (allow_spin off), the 1200-byte min-MTU
         // floor, and the Initial-obfuscation knobs.
-        let rendered = format!("{:?}", warren_transport_config());
+        let rendered = format!("{:?}", carrier_transport_config(None, false));
         assert!(
             rendered.contains("keep_alive_interval: Some(5s)"),
             "keep-alive must be 5 s (engine client profile), got: {rendered}"
