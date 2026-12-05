@@ -157,4 +157,9 @@ untouched. `reset-peer` rebuilds one peer's session and clears its handshake
 timestamp guard, which is the escape for a device whose clock jumped.
 
 Exit codes: `0` clean signal shutdown, `1` configuration or startup failure,
-`2` a terminal control-plane refusal. Restart on `1`, stop on `2`.
+`2` a terminal control-plane refusal. Restart on `1`, stop on `2`. An
+account with no active subscription gets `2` at once, before any session, and
+the gateway never contacts an exit for it: sessions are admitted on the
+wallet's anonymous tokens only, so a start without a token sends no request
+that names the wallet (since 0.2.0; 0.1.0 predates tokens and named the wallet
+on every dial).

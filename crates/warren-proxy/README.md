@@ -95,7 +95,12 @@ Exit codes: `0` clean signal shutdown, `1` configuration or startup failure,
 account, device cap, suspension, opaque policy refusal). There is no code for
 "every candidate exit failed": a transient failure never stops the supervisor,
 which keeps rotating exits and retrying, so `2` always means a refusal that no
-restart and no other exit resolves. Restart on `1`, stop on `2`.
+restart and no other exit resolves. Restart on `1`, stop on `2`. An account
+with no active subscription gets `2` at once, before any session, and the
+daemon never contacts an exit for it: sessions are admitted on the wallet's
+anonymous tokens only, so a start without a token sends no request that names
+the wallet (since 0.3.0; 0.2.0 sent the wallet-signed request in that case,
+which the exits refuse).
 
 ## Pointing clients at it
 
