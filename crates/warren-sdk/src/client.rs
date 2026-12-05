@@ -1665,9 +1665,9 @@ impl<T: HttpTransport> WarrenClient<T> {
     ///
     /// Several circuits may leave by the same exit (the same exit through two
     /// entry relays). They are judged one by one, so a relay that does not
-    /// answer costs its own circuit and no other, and the circuit the list
-    /// prefers for an exit is tried again first once its failure is old
-    /// enough. A drain takes every circuit of the draining exit out together.
+    /// answer costs its own circuit and no other, and a session that ends is
+    /// rebuilt on the circuit that carried it. A drain takes every circuit of
+    /// the draining exit out together, and they are dialed in turn from there.
     ///
     /// # Errors
     ///

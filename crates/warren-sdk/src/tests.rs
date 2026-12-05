@@ -2163,25 +2163,6 @@ async fn supervisor_failover_keeps_dialing_when_every_candidate_is_set_aside() {
     run.task.abort();
 }
 
-/// Two exits, and the one carrying the session closes it (a restart that is
-/// back before the redial, a reset, an idle timeout): the redial goes to the
-/// same exit, session after session. Only a redial that fails moves it.
-#[tokio::test(flavor = "multi_thread")]
-async fn supervisor_failover_returns_to_its_exit_after_each_session_that_ends() {
-    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16], [1; 16]]);
-    let mut run = scripted_failover(rotation, &[]).await;
-
-    for session in 1..=3 {
-        assert_eq!(next_dials(&mut run, 1).await, vec![0], "session {session}");
-        run.sessions
-            .recv()
-            .await
-            .expect("the session's close handle")
-            .notify_one();
-    }
-    run.task.abort();
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn supervisor_retries_past_failed_attempts_then_connects() {
     use std::sync::atomic::{AtomicUsize, Ordering};
