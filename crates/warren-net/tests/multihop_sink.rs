@@ -15,6 +15,7 @@ async fn sink_round_trips_a_sealed_packet_and_reserves_mtu() {
 
     let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[2u8; 32]))
         .with_min_suite(warren_transport::KemSuite::Dhkem)
+        .with_session_admission(warren_transport::SessionAdmission::TokensOrWallet)
         .connect(
             keys.ed25519_pubkey,
             keys.x25519_pubkey,

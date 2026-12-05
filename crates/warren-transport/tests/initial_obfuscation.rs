@@ -39,8 +39,11 @@ async fn sdk_default_client_initial_is_padded_and_split() {
     // Public default path: no `with_transport_config`, so the connect applies
     // `warren_transport_config()` (the obfuscated default). The x25519 / exit_id
     // are dummies: the tap never speaks QUIC, so only the first flight is emitted.
+    // The wallet fallback is opted into so the dial reaches the wire without a
+    // token; admission is not what this test observes.
     let tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
-        .with_min_suite(warren_transport::KemSuite::Dhkem);
+        .with_min_suite(warren_transport::KemSuite::Dhkem)
+        .with_session_admission(warren_transport::SessionAdmission::TokensOrWallet);
     let driver = tokio::spawn(async move {
         // Never resolves (the tap is silent); we want the Initial emission only.
         let _ = tunnel

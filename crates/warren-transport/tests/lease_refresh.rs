@@ -13,7 +13,9 @@ use warren_test_support::{
     MultihopExitKeys, StaticTokens, TokenExit, fake_session_token as token,
     spawn_token_multihop_exit,
 };
-use warren_transport::{LeaseRefreshSchedule, MultihopClientTunnel, MultihopSession};
+use warren_transport::{
+    LeaseRefreshSchedule, MultihopClientTunnel, MultihopSession, SessionAdmission,
+};
 use warren_wire::WarrenControlMessage;
 
 const REGISTERED: u8 = 0;
@@ -41,9 +43,20 @@ async fn live_session(
     keys: &MultihopExitKeys,
     tokens: &StaticTokens,
 ) -> (Arc<MultihopSession>, tokio::task::JoinHandle<()>) {
+    live_session_under(addr, keys, tokens, SessionAdmission::TokensOnly).await
+}
+
+/// [`live_session`] admitted under `admission`.
+async fn live_session_under(
+    addr: SocketAddr,
+    keys: &MultihopExitKeys,
+    tokens: &StaticTokens,
+    admission: SessionAdmission,
+) -> (Arc<MultihopSession>, tokio::task::JoinHandle<()>) {
     let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
         .with_min_suite(warren_transport::KemSuite::Dhkem)
         .with_session_tokens(Arc::new(tokens.clone()))
+        .with_session_admission(admission)
         .with_lease_refresh_schedule(FAST)
         .connect(keys.ed25519_pubkey, keys.x25519_pubkey, keys.exit_id, addr)
         .await
@@ -137,9 +150,11 @@ async fn an_exit_that_never_answers_the_announcement_is_never_sent_a_token() {
 async fn a_wallet_session_never_announces_a_lease_refresh() {
     let (addr, keys, exit) = exit().await;
     exit.answer_lease_requests([Some(REGISTERED)]);
-    // A source with nothing to lead with: the dial falls back to the wallet.
+    // A source with nothing to lead with: the dial falls back to the wallet,
+    // which its caller opted into.
     let tokens = StaticTokens::new(Vec::new());
-    let (session, downlink) = live_session(addr, &keys, &tokens).await;
+    let (session, downlink) =
+        live_session_under(addr, &keys, &tokens, SessionAdmission::TokensOrWallet).await;
     assert!(!session.admission().is_anonymous());
 
     tokio::time::sleep(Duration::from_millis(300)).await;

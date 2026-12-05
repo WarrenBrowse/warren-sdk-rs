@@ -513,6 +513,18 @@ the pre-release `0.0.x` line.
 
 ### Changed
 
+- **Behaviour change** for direct users of `warren-transport`: a
+  `MultihopClientTunnel` admits on `SessionAdmission::TokensOnly` by
+  default. Without a token it admits, a dial fails with
+  `MultihopError::NoSessionToken` and the exit receives no setup naming the
+  wallet; before, it sent the wallet-signed request, which tells the exit the
+  session's account. A caller that wants that fallback opts in with
+  `with_session_admission(SessionAdmission::TokensOrWallet)`. The engine's
+  `SessionAdmission` default turned tokens-only at warrenguard `4a47dd8`, and
+  `WarrenClientBuilder` has been tokens-only since `73f44df`; every
+  `WarrenClient` dial and every `live_*` example already set the admission
+  explicitly, so neither changes.
+
 - **Breaking**: `PinState` reports a session, not a pick, and gains
   `Connecting`. `OnPin` and `OutsidePin` mean a session is up;
   `Connecting` means the proxy dials within a pin the list serves (the first

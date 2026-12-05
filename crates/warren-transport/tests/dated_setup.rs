@@ -13,7 +13,7 @@ use warren_test_support::{
 };
 use warren_transport::{
     ClockSkewWatch, FatalCause, MultihopClientTunnel, MultihopError, MultihopSession, Retryability,
-    SetupError,
+    SessionAdmission, SetupError,
 };
 
 const CLOCK_SKEW: u8 = 1;
@@ -23,11 +23,13 @@ async fn exit_tagged(tag: u8) -> (SocketAddr, MultihopExitKeys, TokenExit) {
     spawn_token_multihop_exit_with_id(SigningKey::from_bytes(&[9u8; 32]), [tag; 16]).await
 }
 
-/// A tunnel with its own clock refusal tally, so no other test's exits count.
+/// A tunnel with its own clock refusal tally, so no other test's exits count,
+/// that falls back to the wallet-signed setup these clock cases dial with.
 fn tunnel() -> MultihopClientTunnel {
     MultihopClientTunnel::new(SigningKey::from_bytes(&[1u8; 32]))
         .with_min_suite(warren_transport::KemSuite::Dhkem)
         .with_clock_skew_watch(ClockSkewWatch::new())
+        .with_session_admission(SessionAdmission::TokensOrWallet)
 }
 
 async fn dial(

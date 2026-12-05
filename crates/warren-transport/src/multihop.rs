@@ -684,7 +684,9 @@ pub struct MultihopClientTunnel {
     /// [`Self::with_min_suite`].
     min_suite: KemSuite,
     /// Where the anonymous tokens this tunnel presents come from. `None`
-    /// presents the wallet-signed request. Set via
+    /// presents no token: the dial fails under the default admission and
+    /// sends the wallet-signed request only under an opted-in
+    /// [`SessionAdmission::TokensOrWallet`]. Set via
     /// [`Self::with_session_tokens`].
     session_tokens: Option<Arc<dyn SessionTokenSource>>,
     /// Whether the wallet-signed request may be sent at all. Set via
@@ -745,7 +747,10 @@ impl MultihopClientTunnel {
             exit_mlkem768: None,
             min_suite: KemSuite::XWing768,
             session_tokens: None,
-            admission: SessionAdmission::default(),
+            // Never the wallet by default: a request that names the wallet
+            // tells the exit which account the session belongs to, so a
+            // caller sends one only by opting in.
+            admission: SessionAdmission::TokensOnly,
             join: None,
             resume: None,
             lease_schedule: LeaseRefreshSchedule::PRODUCTION,
@@ -792,10 +797,11 @@ impl MultihopClientTunnel {
     /// it does not verify), redials leading with the next one: one dial per
     /// token, at most [`MAX_SESSION_TOKENS`](warren_wire::MAX_SESSION_TOKENS).
     /// With every token refused or none to claim,
-    /// [`SessionAdmission::TokensOrWallet`] (the default) sends the
-    /// wallet-signed request, where the engine's own supervisor stops on the
-    /// refusal, and [`SessionAdmission::TokensOnly`] fails with
-    /// [`MultihopError::NoSessionToken`].
+    /// [`SessionAdmission::TokensOnly`] (the default) fails with
+    /// [`MultihopError::NoSessionToken`], and
+    /// [`SessionAdmission::TokensOrWallet`], when the caller opted into it,
+    /// sends the wallet-signed request, where the engine's own supervisor
+    /// stops on the refusal.
     ///
     /// An exit renews a serial leased on itself, so a second session leading
     /// with the same token on the SAME exit is admitted rather than refused;
@@ -808,9 +814,14 @@ impl MultihopClientTunnel {
     }
 
     /// Admits the session under `admission` instead of the default
-    /// [`SessionAdmission::TokensOrWallet`]. Under
-    /// [`SessionAdmission::TokensOnly`] no request naming the wallet is ever
-    /// built.
+    /// [`SessionAdmission::TokensOnly`], under which no request naming the
+    /// wallet is ever built.
+    ///
+    /// [`SessionAdmission::TokensOrWallet`] opts into the wallet-signed
+    /// setup: when no token is admitted, the dial sends the exit a request
+    /// signed by the wallet, carrying its public key, so that exit learns
+    /// which account the session belongs to and can link it to the account's
+    /// other sessions.
     #[must_use]
     pub fn with_session_admission(mut self, admission: SessionAdmission) -> Self {
         self.admission = admission;
@@ -2808,6 +2819,7 @@ mod path_quality_tests {
         let (exit_addr, keys) = spawn_fake_multihop_exit(exit_key).await;
         MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]))
             .with_min_suite(crate::KemSuite::Dhkem)
+            .with_session_admission(SessionAdmission::TokensOrWallet)
             .connect(
                 keys.ed25519_pubkey,
                 keys.x25519_pubkey,
@@ -2826,6 +2838,7 @@ mod path_quality_tests {
         let (exit_addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
         let session = MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]))
             .with_min_suite(crate::KemSuite::Dhkem)
+            .with_session_admission(SessionAdmission::TokensOrWallet)
             .connect(
                 keys.ed25519_pubkey,
                 keys.x25519_pubkey,
@@ -2934,7 +2947,8 @@ mod rotation_tests {
         let exit_key = SigningKey::from_bytes(&[9u8; 32]);
         let (exit_addr, keys) = warren_test_support::spawn_fake_multihop_exit(exit_key).await;
         let mut tunnel = MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]))
-            .with_min_suite(crate::KemSuite::Dhkem);
+            .with_min_suite(crate::KemSuite::Dhkem)
+            .with_session_admission(SessionAdmission::TokensOrWallet);
         if let Some(policy) = policy {
             tunnel = tunnel.with_rekey_policy_for_test(policy);
         }
@@ -3017,6 +3031,22 @@ mod rotation_tests {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn a_tunnel_admits_on_tokens_only_unless_its_caller_opts_into_the_wallet() {
+        let key = SigningKey::from_bytes(&[1u8; 32]);
+        assert_eq!(
+            MultihopClientTunnel::new(key.clone()).admission,
+            SessionAdmission::TokensOnly,
+            "a request naming the wallet tells the exit the session's account: never by default"
+        );
+        assert_eq!(
+            MultihopClientTunnel::new(key)
+                .with_session_admission(SessionAdmission::TokensOrWallet)
+                .admission,
+            SessionAdmission::TokensOrWallet
+        );
+    }
 
     fn drain_close() -> quinn::ConnectionError {
         quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
@@ -3235,6 +3265,7 @@ mod migration_tests {
         let (exit_addr, keys, _observed) = spawn_migratable_multihop_exit(exit_key, true).await;
         MultihopClientTunnel::new(SigningKey::from_bytes(&[4u8; 32]))
             .with_min_suite(crate::KemSuite::Dhkem)
+            .with_session_admission(SessionAdmission::TokensOrWallet)
             .connect(
                 keys.ed25519_pubkey,
                 keys.x25519_pubkey,

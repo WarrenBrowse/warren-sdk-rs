@@ -24,6 +24,12 @@ fn tunnel() -> MultihopClientTunnel {
         .with_min_suite(warren_transport::KemSuite::Dhkem)
 }
 
+/// A tunnel whose caller opted into the wallet-signed request as the
+/// fallback, which no tunnel sends by default.
+fn wallet_tunnel() -> MultihopClientTunnel {
+    tunnel().with_session_admission(SessionAdmission::TokensOrWallet)
+}
+
 async fn dial(
     tunnel: &MultihopClientTunnel,
     addr: SocketAddr,
@@ -82,14 +88,15 @@ async fn a_refused_token_is_followed_by_the_next_one_on_a_fresh_dial() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_token_refused_falls_back_to_the_wallet_by_default() {
-    // A wallet shared by more people than it has tokens keeps its service: the
-    // wallet-signed request is what admitted every one of them before.
+async fn every_token_refused_falls_back_to_the_wallet_once_opted_in() {
+    // A wallet shared by more people than it has tokens keeps its service when
+    // its caller opted in: the wallet-signed request is what admitted every
+    // one of them before.
     let (addr, keys, exit) = exit().await;
     exit.hold_elsewhere(token(1));
     exit.hold_elsewhere(token(2));
     let tokens = StaticTokens::new(vec![token(1), token(2)]);
-    let tunnel = tunnel().with_session_tokens(Arc::new(tokens.clone()));
+    let tunnel = wallet_tunnel().with_session_tokens(Arc::new(tokens.clone()));
 
     let session = dial(&tunnel, addr, &keys)
         .await
@@ -104,6 +111,32 @@ async fn every_token_refused_falls_back_to_the_wallet_by_default() {
         ]
     );
     assert!(!session.admission().is_anonymous());
+    assert!(tokens.held().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_token_refused_ends_without_the_wallet_by_default() {
+    let (addr, keys, exit) = exit().await;
+    exit.hold_elsewhere(token(1));
+    exit.hold_elsewhere(token(2));
+    let tokens = StaticTokens::new(vec![token(1), token(2)]);
+    let tunnel = tunnel().with_session_tokens(Arc::new(tokens.clone()));
+
+    let result = dial(&tunnel, addr, &keys).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(MultihopError::NoSessionToken(NoSessionTokenCause::AllInUse))
+        ),
+        "got {:?}",
+        result.map(|_| ())
+    );
+    assert_eq!(
+        exit.seen(),
+        [tokens_led_by(1), tokens_led_by(2)],
+        "the exit receives the two tokens and never a request naming the wallet"
+    );
     assert!(tokens.held().is_empty());
 }
 
@@ -186,8 +219,8 @@ async fn an_exit_that_predates_the_detailed_request_gets_the_same_token_plainly(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exit_that_predates_the_detailed_request_keeps_the_generic_walk() {
-    // Its refusals do not say why, so the walk ends as it always did: on the
-    // wallet by default.
+    // Its refusals do not say why, so the walk ends as it always did: here
+    // without the wallet, under tokens only.
     let (addr, keys, exit) = exit().await;
     exit.predate_token_detail();
     exit.hold_elsewhere(token(1));
@@ -257,10 +290,30 @@ async fn tokens_only_without_a_token_source_fails_before_any_dial() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tunnel_without_tokens_keeps_the_wallet_request() {
+async fn a_default_tunnel_without_tokens_sends_no_setup_naming_the_wallet() {
     let (addr, keys, exit) = exit().await;
 
-    let session = dial(&tunnel(), addr, &keys)
+    let result = dial(&tunnel(), addr, &keys).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(MultihopError::NoSessionToken(NoSessionTokenCause::Empty))
+        ),
+        "got {:?}",
+        result.map(|_| ())
+    );
+    assert!(
+        exit.seen().is_empty(),
+        "the exit receives no setup at all, so none that names the wallet"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnel_opted_into_the_wallet_without_tokens_sends_the_wallet_request() {
+    let (addr, keys, exit) = exit().await;
+
+    let session = dial(&wallet_tunnel(), addr, &keys)
         .await
         .expect("admitted on the wallet");
 
@@ -317,8 +370,10 @@ async fn a_leg_joining_a_wallet_session_presents_the_wallet() {
     // The leg joins what its session got, even when it could claim a token of
     // its own: a token would land it on another serial and another address.
     let (addr, keys, exit) = exit().await;
-    let first = dial(&tunnel(), addr, &keys).await.expect("first leg");
-    let joining = tunnel()
+    let first = dial(&wallet_tunnel(), addr, &keys)
+        .await
+        .expect("first leg");
+    let joining = wallet_tunnel()
         .with_session_tokens(Arc::new(StaticTokens::new(vec![token(1)])))
         .joining(&first);
 
@@ -371,7 +426,7 @@ async fn the_live_snapshot_says_whether_the_exit_learned_the_wallet() {
     )
     .await
     .expect("admitted on a token");
-    let named = dial(&tunnel(), addr, &keys)
+    let named = dial(&wallet_tunnel(), addr, &keys)
         .await
         .expect("admitted on the wallet");
 
@@ -397,7 +452,7 @@ async fn an_independent_dial_asks_for_an_address_no_other_session_holds() {
     )
     .await
     .expect("admitted on a token");
-    dial(&tunnel(), addr, &keys)
+    dial(&wallet_tunnel(), addr, &keys)
         .await
         .expect("admitted on the wallet");
 
@@ -423,7 +478,7 @@ async fn a_resuming_token_dial_names_the_address_its_predecessor_held_and_the_wa
     )
     .await
     .expect("admitted on a token");
-    dial(&tunnel().resuming(held), addr, &keys)
+    dial(&wallet_tunnel().resuming(held), addr, &keys)
         .await
         .expect("admitted on the wallet");
 

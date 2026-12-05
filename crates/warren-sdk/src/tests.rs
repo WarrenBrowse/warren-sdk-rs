@@ -505,6 +505,7 @@ async fn unsupervised_datapath(
         ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]),
     )
     .with_min_suite(warren_transport::KemSuite::Dhkem)
+    .with_session_admission(warren_transport::SessionAdmission::TokensOrWallet)
     .connect(keys.ed25519_pubkey, keys.x25519_pubkey, keys.exit_id, addr)
     .await
     .expect("loopback multihop connect");

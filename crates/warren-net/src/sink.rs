@@ -747,6 +747,9 @@ mod tests {
         let (exit_addr, keys) = spawn_fake_multihop_exit(exit_key).await;
         MultihopClientTunnel::new(SigningKey::from_bytes(&[3u8; 32]))
             .with_min_suite(warren_transport::KemSuite::Dhkem)
+            // The fake exit admits a wallet-signed setup and the helper holds no
+            // token, so it opts into the wallet path no tunnel takes by default.
+            .with_session_admission(warren_transport::SessionAdmission::TokensOrWallet)
             .connect(
                 keys.ed25519_pubkey,
                 keys.x25519_pubkey,
