@@ -459,6 +459,18 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- `warren-iroh`: a connection outlives a gap of the tunnel that silences
+  every path (the relay rides the same tunnel) for up to five minutes
+  (`CONNECTION_IDLE_TIMEOUT`, held only when both peers run it), where QUIC's
+  default 30 s ended the listener's side and left the dialer with a
+  connection no path could carry (on real exits, 5 of 5 runs of a 75 s
+  squeeze). The keeper holds a lost Warren path 8 s, and the side that
+  accepted the connection calls in to its peer over Warren, so the
+  connection comes back on Warren once both tunnels carry QUIC (within
+  14.5 s in process; 0.1 to 3.5 s after the tunnel's budget returned in 40
+  real-exit runs). A peer of an earlier version, which never calls in, still
+  needs the application cycle (`warren_regainable`, `restart_peer`).
+
 - A pinned proxy treats an exit the signed exit list marks `stale` (it
   stopped reporting to the API, and stays listed active) like a withdrawn
   one, on its first dial as on a redial: `Prefer` runs through another exit
