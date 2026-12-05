@@ -1656,17 +1656,24 @@ impl<T: HttpTransport> WarrenClient<T> {
 
     /// Self-healing multihop proxy with exit FAILOVER: same stable-listener,
     /// self-rebuilding datapath as [`Self::start_proxy_supervised`], but
-    /// over a prioritized list of candidate `exits`. It sticks with the first exit
-    /// that connects (stable egress), and only rotates to the next candidate when
-    /// the current one fails to (re)establish, wrapping around the list. The app
-    /// chooses the candidate set (for example every exit in the desired country),
-    /// so egress stays within its constraints while a single broken or
-    /// unreachable exit no longer wedges the datapath.
+    /// over a list of candidate `circuits` in priority order. It sticks with
+    /// the first circuit that connects (stable egress), and moves to another
+    /// only when that one fails to (re)establish or its exit is leaving. The
+    /// app chooses the candidate set (for example every exit in the desired
+    /// country), so egress stays within its constraints while a single broken
+    /// or unreachable exit no longer wedges the datapath.
+    ///
+    /// Several circuits may leave by the same exit (the same exit through two
+    /// entry relays). They are judged one by one, so a relay that does not
+    /// answer costs its own circuit and no other, and the circuit the list
+    /// prefers for an exit is tried again first once its failure is old
+    /// enough. A drain takes every circuit of the draining exit out together.
     ///
     /// # Errors
     ///
-    /// [`SdkError::NoMultihopExit`] if `exits` is empty; [`SdkError::Proxy`] if a
-    /// local listener cannot bind. Connect failures surface as state, not here.
+    /// [`SdkError::NoMultihopExit`] if `circuits` is empty; [`SdkError::Proxy`]
+    /// if a local listener cannot bind. Connect failures surface as state, not
+    /// here.
     pub async fn start_proxy_supervised_failover(
         &self,
         circuits: &[Circuit],
@@ -1688,20 +1695,13 @@ impl<T: HttpTransport> WarrenClient<T> {
         let auto_local_ip = self.auto_local_ip;
         let wants_ipv6 = self.wants_ipv6;
         let transport_config = self.transport_config.clone();
-        // Shared cursor: advanced on a failed attempt (so a working exit is kept
-        // and a broken one is rotated past) AND on a drain advisory (ADR 36: the
-        // current exit is healthy but leaving, so rotate past it directly instead
-        // of waiting for its hard-close to produce the `Err` that rotates).
-        let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let drain_cursor = Arc::clone(&cursor);
-        // Durable avoidance on top of the cursor: an exit that failed to
-        // establish (and, once the reserve-then-switch gate is live, one that
-        // conflicted with a pinned port) stays out of rotation for the TTL,
-        // instead of being retried after one full cursor wrap.
-        let avoid = Arc::new(std::sync::Mutex::new(
-            // Keyed by the raw exit id bytes (`VerifiedExit::exit_id`).
-            crate::portfollow::AvoidSet::<[u8; 16]>::default(),
-        ));
+        // The dial order: a candidate that connects is kept, one that fails is
+        // set aside, and a drain advisory (ADR 36: the current exit is healthy
+        // but leaving) sets every candidate of that exit aside at once, without
+        // waiting for its hard-close to produce the `Err` that would.
+        let rotation =
+            crate::rotation::SharedRotation::new(exits.iter().map(|e| e.exit_id).collect());
+        let leaving = rotation.clone();
         let rtt_cache = Arc::clone(&self.rtt_cache);
         let listeners = crate::proxy::ProxyListeners::bind(cfg).await?;
         self.spawn_supervised(
@@ -1710,48 +1710,26 @@ impl<T: HttpTransport> WarrenClient<T> {
             move || {
                 let auth = auth.clone();
                 let exits = exits.clone();
-                let cursor = Arc::clone(&cursor);
-                let avoid = Arc::clone(&avoid);
+                let rotation = rotation.clone();
                 let transport_config = transport_config.clone();
                 let rtt_cache = Arc::clone(&rtt_cache);
                 async move {
-                    let idx = {
-                        let avoid = avoid.lock().expect("avoid-set lock poisoned");
-                        let ids: Vec<_> = exits.iter().map(|e| e.exit_id).collect();
-                        crate::portfollow::next_candidate(
-                            cursor.load(Ordering::Relaxed),
-                            &ids,
-                            &*avoid,
-                        )
-                    };
-                    match establish_multihop(
-                        auth,
-                        &exits[idx],
-                        auto_local_ip,
-                        wants_ipv6,
-                        transport_config,
-                        rtt_cache,
-                    )
-                    .await
-                    {
-                        Ok(tunnel) => {
-                            cursor.store(idx, Ordering::Relaxed);
-                            Ok(tunnel)
-                        }
-                        Err(e) => {
-                            avoid
-                                .lock()
-                                .expect("avoid-set lock poisoned")
-                                .insert(exits[idx].exit_id);
-                            cursor.store(idx.wrapping_add(1), Ordering::Relaxed);
-                            Err(e)
-                        }
-                    }
+                    rotation
+                        .dial(|idx| async move {
+                            establish_multihop(
+                                auth,
+                                &exits[idx],
+                                auto_local_ip,
+                                wants_ipv6,
+                                transport_config,
+                                rtt_cache,
+                            )
+                            .await
+                        })
+                        .await
                 }
             },
-            move || {
-                drain_cursor.fetch_add(1, Ordering::Relaxed);
-            },
+            move || leaving.leave_exit(),
             crate::supervisor::EgressProbeArm::Spawn,
         )
         .await
@@ -1812,8 +1790,10 @@ impl<T: HttpTransport> WarrenClient<T> {
     }
 
     /// [`Self::start_packet_datapath_supervised`] with exit FAILOVER over a
-    /// prioritized candidate list: it sticks with the first exit that connects
-    /// and rotates to the next only when the current one fails to (re)establish.
+    /// candidate list in priority order, with the dial order of
+    /// [`Self::start_proxy_supervised_failover`]: it sticks with the first
+    /// circuit that connects and moves to another only when that one fails to
+    /// (re)establish or its exit is leaving.
     ///
     /// # Errors
     ///
@@ -1842,11 +1822,9 @@ impl<T: HttpTransport> WarrenClient<T> {
         let wants_ipv6 = self.wants_ipv6;
         let transport_config = self.transport_config.clone();
         let socket_bypass = cfg.socket_bypass;
-        let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let drain_cursor = Arc::clone(&cursor);
-        let avoid = Arc::new(std::sync::Mutex::new(
-            crate::portfollow::AvoidSet::<[u8; 16]>::default(),
-        ));
+        let rotation =
+            crate::rotation::SharedRotation::new(exits.iter().map(|e| e.exit_id).collect());
+        let leaving = rotation.clone();
         let rtt_cache = Arc::clone(&self.rtt_cache);
         self.spawn_supervised_packet(
             device,
@@ -1854,49 +1832,27 @@ impl<T: HttpTransport> WarrenClient<T> {
             move || {
                 let auth = auth.clone();
                 let exits = exits.clone();
-                let cursor = Arc::clone(&cursor);
-                let avoid = Arc::clone(&avoid);
+                let rotation = rotation.clone();
                 let transport_config = transport_config.clone();
                 let rtt_cache = Arc::clone(&rtt_cache);
                 async move {
-                    let idx = {
-                        let avoid = avoid.lock().expect("avoid-set lock poisoned");
-                        let ids: Vec<_> = exits.iter().map(|e| e.exit_id).collect();
-                        crate::portfollow::next_candidate(
-                            cursor.load(Ordering::Relaxed),
-                            &ids,
-                            &*avoid,
-                        )
-                    };
-                    match establish_multihop_with_bypass(
-                        auth,
-                        &exits[idx],
-                        auto_local_ip,
-                        wants_ipv6,
-                        transport_config,
-                        rtt_cache,
-                        socket_bypass,
-                    )
-                    .await
-                    {
-                        Ok(tunnel) => {
-                            cursor.store(idx, Ordering::Relaxed);
-                            Ok(tunnel)
-                        }
-                        Err(e) => {
-                            avoid
-                                .lock()
-                                .expect("avoid-set lock poisoned")
-                                .insert(exits[idx].exit_id);
-                            cursor.store(idx.wrapping_add(1), Ordering::Relaxed);
-                            Err(e)
-                        }
-                    }
+                    rotation
+                        .dial(|idx| async move {
+                            establish_multihop_with_bypass(
+                                auth,
+                                &exits[idx],
+                                auto_local_ip,
+                                wants_ipv6,
+                                transport_config,
+                                rtt_cache,
+                                socket_bypass,
+                            )
+                            .await
+                        })
+                        .await
                 }
             },
-            move || {
-                drain_cursor.fetch_add(1, Ordering::Relaxed);
-            },
+            move || leaving.leave_exit(),
         )
         .await
     }

@@ -2456,10 +2456,12 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
     P: EpochDatapath<S>,
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<EstablishedTunnel<S>, SdkError>>,
-    // Invoked once per drain advisory, BEFORE the proactive reconnect (ADR 36).
-    // The failover datapath wires this to advance its rotation cursor so the
-    // reconnect rotates PAST the draining exit instead of re-dialing it; the
-    // single-exit datapath passes a no-op (one pinned exit, nothing to rotate).
+    // Invoked when the exit of the last dial is to be left, BEFORE the redial:
+    // once per drain advisory (ADR 36), on an egress-dead conviction, and on a
+    // refusal that asks for another exit. The failover datapath wires this to
+    // its rotation, which sets every circuit of that exit aside so the redial
+    // goes elsewhere; the single-exit datapath passes a no-op (one pinned
+    // exit, nowhere else to go).
     D: Fn(),
 {
     let EpochGuards {
@@ -2610,9 +2612,10 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                 // Serve until the tunnel dies OR (ADR 36) the exit signals a
                 // maintenance drain. A drain wins the race so we reconnect
                 // proactively before the exit's hard close, and `on_drain`
-                // (below) advances the failover cursor so the reconnect rotates
-                // PAST the draining exit directly (no waiting for its hard-close
-                // `Err`). Single-exit `on_drain` is a no-op (one pinned exit).
+                // (below) sets the draining exit aside in the failover rotation
+                // so the reconnect goes PAST it directly (no waiting for its
+                // hard-close `Err`). Single-exit `on_drain` is a no-op (one
+                // pinned exit).
                 // With a pre-migrate gate wired, the drain first consults it: a
                 // refusal (all candidates conflicted with a pinned port) CANCELS
                 // the migration and the current session keeps serving; the exit
@@ -2672,9 +2675,9 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                                 }
                                 () = host_reconnect.notified() => {
                                     // The host's own verdict. It says nothing
-                                    // about the exit, so the failover cursor is
-                                    // left where it is and the rebuild retries
-                                    // the same circuit.
+                                    // about the exit, so the failover rotation
+                                    // is left as it is and the rebuild stays on
+                                    // the same exit.
                                     cause = EpochEndCause::HostRequested;
                                     break None;
                                 }
@@ -2714,8 +2717,8 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                                 cause = EpochEndCause::EgressDead;
                             }
                             () = host_reconnect.notified() => {
-                                // The host's own verdict: rebuild this circuit,
-                                // and leave the failover cursor alone.
+                                // The host's own verdict: rebuild on this exit,
+                                // and leave the failover rotation alone.
                                 cause = EpochEndCause::HostRequested;
                             }
                         }
@@ -2758,8 +2761,9 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                 let _ = outputs.metrics_tx.send(None);
                 datapath.end_epoch();
                 if let Some(advisory) = drained {
-                    // Rotate the failover cursor PAST the draining exit so the
-                    // reconnect lands on a different one (no-op for single-exit).
+                    // Set the draining exit aside in the failover rotation so
+                    // the reconnect lands on a different one (no-op for
+                    // single-exit).
                     on_drain();
                     // Surface the maintenance migration to the host right away
                     // with a DISTINCT `Draining` state (ADR 36) so the app can
@@ -2809,9 +2813,10 @@ pub(crate) async fn supervise_datapath<S, P, F, Fut, D>(
                     }
                     Retryability::RetryReselect => {
                         // A drain / pool-exhaustion refusal is not the account's
-                        // fault, but redialing THIS exit re-hits it: advance the
-                        // failover cursor (no-op for a single pinned exit) so the
-                        // next attempt reselects a different exit, then back off.
+                        // fault, but redialing THIS exit re-hits it: set it aside
+                        // in the failover rotation (no-op for a single pinned
+                        // exit) so the next attempt reselects a different exit,
+                        // then back off.
                         on_drain();
                         if sleep_unless_woken(backoff.next_delay(), &outputs.wake).await {
                             backoff.reset();
