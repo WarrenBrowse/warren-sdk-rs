@@ -157,12 +157,27 @@ impl SdkError {
         match self {
             SdkError::Multihop(e) => e.retryability(),
             SdkError::Tunnel(e) => e.retryability(),
-            // A tokens-only dial left without a token because the issuer
-            // found no subscription: no exit was contacted, and no redial
-            // helps until the user subscribes. The supervisor stops, and
-            // `first_session` reports it at once.
-            SdkError::Api(warren_api::ClientError::NotSubscribed) => {
-                warren_transport::Retryability::Fatal(warren_transport::FatalCause::NotAuthorized)
+            // A tokens-only dial left without a token by the account's own
+            // standing, which the token refresh latched (the issuer or the
+            // device registry said so): no exit was contacted, and no redial
+            // helps until the user acts (subscribes, frees a device, fixes
+            // the clock, or the ban lapses). The supervisor stops, and
+            // `first_session` reports the cause at once; the consumer starts a
+            // new datapath once the user acted. A revoked device has no cause
+            // of its own in the engine's verdicts: it stops as not authorized,
+            // and `WarrenClient::device_revoked` tells it apart.
+            SdkError::Api(
+                warren_api::ClientError::NotSubscribed
+                | warren_api::ClientError::DeviceRevoked { .. },
+            ) => warren_transport::Retryability::Fatal(warren_transport::FatalCause::NotAuthorized),
+            SdkError::Api(warren_api::ClientError::DeviceLimitReached) => {
+                warren_transport::Retryability::Fatal(warren_transport::FatalCause::DeviceLimit)
+            }
+            SdkError::Api(warren_api::ClientError::ClockSkew { .. }) => {
+                warren_transport::Retryability::Fatal(warren_transport::FatalCause::ClockSkew)
+            }
+            SdkError::Api(warren_api::ClientError::Banned { .. }) => {
+                warren_transport::Retryability::Fatal(warren_transport::FatalCause::Banned)
             }
             _ => warren_transport::Retryability::RetrySameTarget,
         }
