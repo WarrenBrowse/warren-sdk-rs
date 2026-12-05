@@ -1,0 +1,11 @@
+# Crypto ratchet of warren-sdk-rs: the identifiers that carry an algorithm name and
+# the literal key, signature and ciphertext lengths in shipped code (plan rules
+# R11 and R12, warren-privacy-plans/PLAN-crypto-agility-post-quantum.md).
+# The shared pre-commit hook counts every commit against these lines
+# (workspace scripts/crypto-inventory-check.sh --gate). A line only goes down:
+# lower it in the commit that lowers the count. An `open` line is an overrun
+# that existed when it was written, with its cause and its fix; it may only
+# shrink, and the workspace check stays red while one exists.
+ratchet warren-sdk-rs algorithm-names 18 fixed-lengths 43
+open    warren-sdk-rs algorithm-names 1  KemSuite::XWing768 at warren-sdk/src/client.rs:668 and warren-transport/src/multihop.rs:746,1079; fix: KemSuite::DEFAULT_FLOOR (warrenguard 385afb8) at the SDK's engine pin wave, the third through negotiate_seal_suite
+open    warren-sdk-rs fixed-lengths 1  warren-sdk/src/placement.rs hand-parses an exit id as 32 hex digits; fix: ExitId::from_hex (warrenguard-wire)
