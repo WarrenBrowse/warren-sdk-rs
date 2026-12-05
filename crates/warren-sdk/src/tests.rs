@@ -1704,15 +1704,13 @@ async fn supervisor_serves_both_socks_and_http_listeners() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn supervisor_failover_rotates_past_a_broken_exit() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     // Two candidate "exits": index 0 always fails to connect (a broken exit
-    // like prod SG), index 1 connects. This mirrors the rotating closure of
-    // start_proxy_supervised_failover: the cursor advances only on
-    // failure, so the supervisor must rotate past 0 and succeed on 1.
+    // like prod SG), index 1 connects. The closure is the one of
+    // start_proxy_supervised_failover, over the same rotation: a candidate
+    // that fails is set aside, so the supervisor must pass 0 and succeed on 1.
     let socks_listener = socks_only_listeners().await;
     let (state_tx, _state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
-    let cursor = Arc::new(AtomicUsize::new(0));
+    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16], [1; 16]]);
     let (ok_tx, mut ok_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let keep_open = Arc::new(tokio::sync::Notify::new());
 
@@ -1738,23 +1736,25 @@ async fn supervisor_failover_rotates_past_a_broken_exit() {
                 ..Default::default()
             },
             move || {
-                let cursor = Arc::clone(&cursor);
+                let rotation = rotation.clone();
                 let ok_tx = ok_tx.clone();
                 let keep_open = Arc::clone(&keep_open);
                 async move {
-                    let idx = cursor.load(Ordering::Relaxed) % 2;
-                    if idx == 0 {
-                        cursor.fetch_add(1, Ordering::Relaxed); // rotate past the broken exit
-                        return Err(SdkError::NoMultihopExit);
-                    }
-                    let _ = ok_tx.send(idx);
-                    Ok(EstablishedTunnel {
-                        sink: ClosableSink { close: keep_open },
-                        local_ip: "10.66.0.2".parse().unwrap(),
-                        prefix: 24,
-                        gateway: "10.66.0.1".parse().unwrap(),
-                        ipv6: None,
-                    })
+                    rotation
+                        .dial(|idx| async move {
+                            if idx == 0 {
+                                return Err(SdkError::NoMultihopExit);
+                            }
+                            let _ = ok_tx.send(idx);
+                            Ok(EstablishedTunnel {
+                                sink: ClosableSink { close: keep_open },
+                                local_ip: "10.66.0.2".parse().unwrap(),
+                                prefix: 24,
+                                gateway: "10.66.0.1".parse().unwrap(),
+                                ipv6: None,
+                            })
+                        })
+                        .await
                 }
             },
             || {},
@@ -1775,17 +1775,15 @@ async fn supervisor_failover_rotates_past_a_broken_exit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn supervisor_failover_rotates_on_drain() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     // Two candidate exits, BOTH connect fine. Exit 0 signals a maintenance
-    // DRAIN; exit 1 does not. The failover `on_drain` must advance the cursor so
-    // the proactive reconnect rotates 0 -> 1 directly, instead of waiting for the
-    // draining exit's hard-close to produce the `Err` that the broken-exit path
-    // relies on.
+    // DRAIN; exit 1 does not. The failover `on_drain` must set the draining
+    // exit aside so the proactive reconnect goes 0 -> 1 directly, instead of
+    // waiting for the draining exit's hard-close to produce the `Err` that the
+    // broken-exit path relies on.
     let socks_listener = socks_only_listeners().await;
     let (state_tx, _state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
-    let cursor = Arc::new(AtomicUsize::new(0));
-    let drain_cursor = Arc::clone(&cursor);
+    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16], [1; 16]]);
+    let leaving = rotation.clone();
     let (used_tx, mut used_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let keep_open = Arc::new(tokio::sync::Notify::new());
 
@@ -1811,29 +1809,30 @@ async fn supervisor_failover_rotates_on_drain() {
                 ..Default::default()
             },
             move || {
-                let cursor = Arc::clone(&cursor);
+                let rotation = rotation.clone();
                 let used_tx = used_tx.clone();
                 let keep_open = Arc::clone(&keep_open);
                 async move {
-                    let idx = cursor.load(Ordering::Relaxed) % 2;
-                    let _ = used_tx.send(idx);
-                    Ok::<_, SdkError>(EstablishedTunnel {
-                        // Exit 0 drains immediately; exit 1 never drains.
-                        sink: DrainingSink {
-                            close: Arc::clone(&keep_open),
-                            drain_rx: make_drain_rx(idx == 0),
-                        },
-                        local_ip: "10.66.0.2".parse().unwrap(),
-                        prefix: 24,
-                        gateway: "10.66.0.1".parse().unwrap(),
-                        ipv6: None,
-                    })
+                    rotation
+                        .dial(|idx| async move {
+                            let _ = used_tx.send(idx);
+                            Ok::<_, SdkError>(EstablishedTunnel {
+                                // Exit 0 drains immediately; exit 1 never drains.
+                                sink: DrainingSink {
+                                    close: Arc::clone(&keep_open),
+                                    drain_rx: make_drain_rx(idx == 0),
+                                },
+                                local_ip: "10.66.0.2".parse().unwrap(),
+                                prefix: 24,
+                                gateway: "10.66.0.1".parse().unwrap(),
+                                ipv6: None,
+                            })
+                        })
+                        .await
                 }
             },
-            // The failover datapath's on_drain: rotate past the draining exit.
-            move || {
-                drain_cursor.fetch_add(1, Ordering::Relaxed);
-            },
+            // The failover datapath's on_drain: leave the draining exit.
+            move || leaving.leave_exit(),
         )
         .await;
     });
@@ -1849,8 +1848,8 @@ async fn supervisor_failover_rotates_on_drain() {
         .expect("second idx");
     assert_eq!(
         second, 1,
-        "the drain advisory must rotate the failover cursor 0 -> 1 (both exits connect; \
-         only the drain, via on_drain, moves the cursor)"
+        "the drain advisory must move the failover 0 -> 1 (both exits connect; \
+         only the drain, via on_drain, sets exit 0 aside)"
     );
 
     task.abort();
@@ -1858,15 +1857,13 @@ async fn supervisor_failover_rotates_on_drain() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn supervisor_failover_sticks_with_a_working_exit_across_a_drop() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    // Same rotate-only-on-failure cursor as the failover closure, but exit 0
-    // always works. After a healthy session drops, the supervisor must
-    // reconnect on the SAME exit 0 (stable egress), not rotate away: the
-    // cursor advances on connect failure, never on a mere drop.
+    // The failover closure over its rotation, and exit 0 always works. After
+    // a healthy session drops, the supervisor must reconnect on the SAME exit
+    // 0 (stable egress), not move away: a candidate is set aside when its
+    // connect fails, never on a mere drop.
     let socks_listener = socks_only_listeners().await;
     let (state_tx, _state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
-    let cursor = Arc::new(AtomicUsize::new(0));
+    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16], [1; 16]]);
     let (used_tx, mut used_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let (close_tx, mut close_rx) =
         tokio::sync::mpsc::unbounded_channel::<Arc<tokio::sync::Notify>>();
@@ -1893,27 +1890,30 @@ async fn supervisor_failover_sticks_with_a_working_exit_across_a_drop() {
                 ..Default::default()
             },
             move || {
-                let cursor = Arc::clone(&cursor);
+                let rotation = rotation.clone();
                 let used_tx = used_tx.clone();
                 let close_tx = close_tx.clone();
                 async move {
-                    let idx = cursor.load(Ordering::Relaxed) % 2;
-                    if idx != 0 {
-                        cursor.fetch_add(1, Ordering::Relaxed);
-                        return Err(SdkError::NoMultihopExit);
-                    }
-                    // Exit 0 works: hand the test a fresh close handle for this
-                    // session so it can drop it, and report the idx used.
-                    let close = Arc::new(tokio::sync::Notify::new());
-                    let _ = close_tx.send(Arc::clone(&close));
-                    let _ = used_tx.send(idx);
-                    Ok(EstablishedTunnel {
-                        sink: ClosableSink { close },
-                        local_ip: "10.66.0.2".parse().unwrap(),
-                        prefix: 24,
-                        gateway: "10.66.0.1".parse().unwrap(),
-                        ipv6: None,
-                    })
+                    rotation
+                        .dial(|idx| async move {
+                            if idx != 0 {
+                                return Err(SdkError::NoMultihopExit);
+                            }
+                            // Exit 0 works: hand the test a fresh close handle
+                            // for this session so it can drop it, and report
+                            // the idx used.
+                            let close = Arc::new(tokio::sync::Notify::new());
+                            let _ = close_tx.send(Arc::clone(&close));
+                            let _ = used_tx.send(idx);
+                            Ok(EstablishedTunnel {
+                                sink: ClosableSink { close },
+                                local_ip: "10.66.0.2".parse().unwrap(),
+                                prefix: 24,
+                                gateway: "10.66.0.1".parse().unwrap(),
+                                ipv6: None,
+                            })
+                        })
+                        .await
                 }
             },
             || {},
@@ -1940,6 +1940,246 @@ async fn supervisor_failover_sticks_with_a_working_exit_across_a_drop() {
         "a healthy drop reconnects on the SAME exit (stable egress), no rotation"
     );
     task.abort();
+}
+
+/// An exhaustion refusal reaches the rotation twice: the dial failed, and the
+/// supervisor then asks to leave that exit. The two signals must cost one
+/// candidate: the next exit of the list is dialed, never the one after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_failover_moves_to_the_next_exit_on_an_exhaustion_refusal() {
+    use warren_transport::{MultihopError, SetupError};
+
+    let socks_listener = socks_only_listeners().await;
+    let (state_tx, _state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16], [1; 16], [2; 16]]);
+    let leaving = rotation.clone();
+    let (ok_tx, mut ok_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let keep_open = Arc::new(tokio::sync::Notify::new());
+
+    let task = tokio::spawn(async move {
+        supervise_proxy(
+            socks_listener,
+            None,
+            None,
+            crate::supervisor::SupervisorOutputs {
+                wake: Default::default(),
+                egress_probe: crate::supervisor::EgressProbeArm::Off,
+                reconnect_request: std::sync::Arc::new(tokio::sync::Notify::new()),
+                epoch_end_tx: tokio::sync::watch::channel(None).0,
+                state_tx,
+                forwarder_tx: tokio::sync::watch::channel(None).0,
+                metrics_tx: tokio::sync::watch::channel(None).0,
+                migration_tx: tokio::sync::watch::channel(None).0,
+                fatal_tx: tokio::sync::watch::channel(None).0,
+            },
+            crate::supervisor::EpochGuards {
+                pre_migrate: None,
+                network_watch: None,
+                ..Default::default()
+            },
+            move || {
+                let rotation = rotation.clone();
+                let ok_tx = ok_tx.clone();
+                let keep_open = Arc::clone(&keep_open);
+                async move {
+                    rotation
+                        .dial(|idx| async move {
+                            if idx == 0 {
+                                return Err(SdkError::Multihop(MultihopError::Setup(
+                                    SetupError::IpExhausted,
+                                )));
+                            }
+                            let _ = ok_tx.send(idx);
+                            Ok(EstablishedTunnel {
+                                sink: ClosableSink { close: keep_open },
+                                local_ip: "10.66.0.2".parse().unwrap(),
+                                prefix: 24,
+                                gateway: "10.66.0.1".parse().unwrap(),
+                                ipv6: None,
+                            })
+                        })
+                        .await
+                }
+            },
+            move || leaving.leave_exit(),
+        )
+        .await;
+    });
+
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(5), ok_rx.recv())
+        .await
+        .expect("the failover reached a working exit in time")
+        .expect("a connect succeeded");
+    assert_eq!(
+        reached, 1,
+        "the exit after the refusing one, none passed over"
+    );
+    task.abort();
+}
+
+/// A supervised failover whose dials follow a script, for the tests that read
+/// the order of its dials.
+struct ScriptedFailover {
+    task: tokio::task::JoinHandle<()>,
+    /// The candidate of each dial, in order.
+    dialed: tokio::sync::mpsc::UnboundedReceiver<usize>,
+    /// The close handle of each session that came up.
+    sessions: tokio::sync::mpsc::UnboundedReceiver<Arc<tokio::sync::Notify>>,
+    _state: tokio::sync::watch::Receiver<ConnectionState>,
+}
+
+/// The closure of `start_proxy_supervised_failover` over `rotation`, where
+/// dial number `n` (from 0) connects when `script[n]` says so, as does every
+/// dial past the end of the script.
+async fn scripted_failover(
+    rotation: crate::rotation::SharedRotation,
+    script: &'static [bool],
+) -> ScriptedFailover {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let socks_listener = socks_only_listeners().await;
+    let (state_tx, state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
+    let (dialed_tx, dialed) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let (sessions_tx, sessions) =
+        tokio::sync::mpsc::unbounded_channel::<Arc<tokio::sync::Notify>>();
+    let dials = Arc::new(AtomicUsize::new(0));
+    let leaving = rotation.clone();
+
+    let task = tokio::spawn(async move {
+        supervise_proxy(
+            socks_listener,
+            None,
+            None,
+            crate::supervisor::SupervisorOutputs {
+                wake: Default::default(),
+                egress_probe: crate::supervisor::EgressProbeArm::Off,
+                reconnect_request: std::sync::Arc::new(tokio::sync::Notify::new()),
+                epoch_end_tx: tokio::sync::watch::channel(None).0,
+                state_tx,
+                forwarder_tx: tokio::sync::watch::channel(None).0,
+                metrics_tx: tokio::sync::watch::channel(None).0,
+                migration_tx: tokio::sync::watch::channel(None).0,
+                fatal_tx: tokio::sync::watch::channel(None).0,
+            },
+            crate::supervisor::EpochGuards {
+                pre_migrate: None,
+                network_watch: None,
+                ..Default::default()
+            },
+            move || {
+                let rotation = rotation.clone();
+                let dialed_tx = dialed_tx.clone();
+                let sessions_tx = sessions_tx.clone();
+                let dials = Arc::clone(&dials);
+                async move {
+                    rotation
+                        .dial(|idx| async move {
+                            let n = dials.fetch_add(1, Ordering::SeqCst);
+                            let _ = dialed_tx.send(idx);
+                            if !script.get(n).copied().unwrap_or(true) {
+                                return Err(SdkError::NoMultihopExit);
+                            }
+                            let close = Arc::new(tokio::sync::Notify::new());
+                            let _ = sessions_tx.send(Arc::clone(&close));
+                            Ok(EstablishedTunnel {
+                                sink: ClosableSink { close },
+                                local_ip: "10.66.0.2".parse().unwrap(),
+                                prefix: 24,
+                                gateway: "10.66.0.1".parse().unwrap(),
+                                ipv6: None,
+                            })
+                        })
+                        .await
+                }
+            },
+            move || leaving.leave_exit(),
+        )
+        .await;
+    });
+    ScriptedFailover {
+        task,
+        dialed,
+        sessions,
+        _state: state_rx,
+    }
+}
+
+/// The candidates of the next `count` dials. Ten seconds bound each one: the
+/// redial schedule spaces attempts by seconds, and a dial that waited for a
+/// candidate's five minutes aside would never arrive.
+async fn next_dials(run: &mut ScriptedFailover, count: usize) -> Vec<usize> {
+    let mut order = Vec::new();
+    for _ in 0..count {
+        let idx = tokio::time::timeout(std::time::Duration::from_secs(10), run.dialed.recv())
+            .await
+            .expect("the next dial came at the redial pace")
+            .expect("the supervisor is running");
+        order.push(idx);
+    }
+    order
+}
+
+/// The list holds one candidate (one exit asked for) and its exit restarts:
+/// the session drops and the node refuses two redials while it is down. The
+/// candidate is set aside and stays the one dialed, at the supervisor's redial
+/// pace: being set aside orders candidates, it never delays a dial.
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_failover_redials_its_only_candidate_while_its_exit_restarts() {
+    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16]]);
+    let mut run = scripted_failover(rotation, &[true, false, false, true]).await;
+
+    assert_eq!(next_dials(&mut run, 1).await, vec![0]);
+    let session = run.sessions.recv().await.expect("the first session");
+    session.notify_one();
+    assert_eq!(
+        next_dials(&mut run, 3).await,
+        vec![0, 0, 0],
+        "two refused redials, then the one that connects, all on the only candidate"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), run.sessions.recv())
+        .await
+        .expect("the session came back in time")
+        .expect("the second session");
+    run.task.abort();
+}
+
+/// Every candidate failed inside the time a candidate stays set aside: the
+/// walk keeps turning over the list at the redial pace, the candidate that
+/// has waited longest first, until one answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_failover_keeps_dialing_when_every_candidate_is_set_aside() {
+    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16], [1; 16]]);
+    let mut run = scripted_failover(rotation, &[false, false, false, true]).await;
+
+    assert_eq!(
+        next_dials(&mut run, 4).await,
+        vec![0, 1, 0, 1],
+        "both exits refused, and each is dialed again in turn"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), run.sessions.recv())
+        .await
+        .expect("a session came up in time")
+        .expect("the session");
+    run.task.abort();
+}
+
+/// Two exits, and the one carrying the session closes it (a restart that is
+/// back before the redial, a reset, an idle timeout): the redial goes to the
+/// same exit, session after session. Only a redial that fails moves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_failover_returns_to_its_exit_after_each_session_that_ends() {
+    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16], [1; 16]]);
+    let mut run = scripted_failover(rotation, &[]).await;
+
+    for session in 1..=3 {
+        assert_eq!(next_dials(&mut run, 1).await, vec![0], "session {session}");
+        run.sessions
+            .recv()
+            .await
+            .expect("the session's close handle")
+            .notify_one();
+    }
+    run.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

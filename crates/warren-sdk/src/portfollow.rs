@@ -135,9 +135,9 @@ impl PortFollowOutcome {
     }
 }
 
-/// A TTL set of candidate exits to keep out of rotation after a port conflict,
-/// durable across rotation-cursor wraps (the cursor alone forgets a bad
-/// candidate after one full turn).
+/// A TTL set of candidate exits to keep out of a migration plan after a port
+/// conflict: [`plan_migration`] passes over a candidate that conflicted until
+/// its TTL lapses.
 #[derive(Debug)]
 pub struct AvoidSet<K> {
     ttl: Duration,
@@ -243,23 +243,6 @@ where
     MigrationDecision::Stay
 }
 
-/// Rotation with durable avoidance: the first index at or after `start`
-/// (wrapping) whose key is not avoided. When every candidate is avoided it
-/// fails OPEN to `start % keys.len()` (staying offline would be worse than
-/// dialing a recently-conflicted exit).
-///
-/// # Panics
-///
-/// Panics if `keys` is empty (the failover datapath rejects an empty candidate
-/// list up front).
-pub(crate) fn next_candidate<K: PartialEq>(start: usize, keys: &[K], avoid: &AvoidSet<K>) -> usize {
-    let len = keys.len();
-    (0..len)
-        .map(|step| (start + step) % len)
-        .find(|i| !avoid.contains(&keys[*i]))
-        .unwrap_or(start % len)
-}
-
 /// A maintenance-migration lifecycle event, exposing the drain advisory's
 /// fields plus the outcome, so a host app can render more than the bare
 /// `Draining` connection state.
@@ -321,33 +304,6 @@ mod tests {
         assert!(
             avoid.contains_at(&"exit-a", t0 + Duration::from_secs(400)),
             "re-inserting must restart the avoidance window from the new instant"
-        );
-    }
-
-    #[test]
-    fn next_candidate_skips_avoided_exits_and_fails_open() {
-        let keys = ["a", "b", "c"];
-        let mut avoid = AvoidSet::default();
-        assert_eq!(next_candidate(0, &keys, &avoid), 0, "nothing avoided");
-
-        avoid.insert("a");
-        assert_eq!(
-            next_candidate(0, &keys, &avoid),
-            1,
-            "a conflicted exit is skipped even though the cursor points at it"
-        );
-        assert_eq!(
-            next_candidate(2, &keys, &avoid),
-            2,
-            "the cursor position is honoured when it is not avoided"
-        );
-
-        avoid.insert("b");
-        avoid.insert("c");
-        assert_eq!(
-            next_candidate(1, &keys, &avoid),
-            1,
-            "all avoided: fail open to the cursor instead of wedging"
         );
     }
 

@@ -55,6 +55,21 @@ the pre-release `0.0.x` line.
   An account whose subscription ended still registers and is read from the
   mint, as before.
 
+- A failover datapath (`start_proxy_supervised_failover` and its packet
+  twin) now judges each candidate circuit on its own. The avoidance was
+  keyed by exit: one circuit that failed took every circuit of its exit out
+  of the walk for five minutes, which a list holding the same exit through
+  two entry relays cannot afford, and with every exit avoided the walk
+  dialed the candidate under its cursor again and again. A circuit that
+  fails is now set aside alone; a drain, an egress conviction or a refusal
+  that asks for another exit sets aside every circuit of that exit; with all
+  of them set aside the one that has waited longest is dialed, at the
+  supervisor's redial pace, so being set aside orders the candidates and
+  never delays a dial. A list of one circuit per exit keeps the order it
+  had, which the supervisor tests pin: a list of one is redialed while its
+  exit restarts, a session that ends is redialed on the exit that carried
+  it, and a list where every candidate failed keeps turning.
+
 ### Security
 
 - `WARREN_CIRCUIT=multi` now dials an entry relay. The headless daemons

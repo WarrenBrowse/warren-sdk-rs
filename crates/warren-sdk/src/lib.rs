@@ -102,6 +102,7 @@ mod portfollow;
 /// downstream consumers read one source of truth instead of local literals.
 pub mod product;
 mod proxy;
+mod rotation;
 mod session_tokens;
 pub mod socks_egress;
 mod store;
