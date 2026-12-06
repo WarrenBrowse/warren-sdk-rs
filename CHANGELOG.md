@@ -47,6 +47,12 @@ the pre-release `0.0.x` line.
   dial); a loopback, private or link-local destination never is. Measured
   2026-12-06 on macOS, the app on Paris: a `single` proxy on Paris came up and
   egressed in France, where the previous build held `/healthz` at 503 for 60 s.
+  The network-change rebind of every userland proxy now nests the same way,
+  standing aside or not: a proxy whose exit became the app's own (the app
+  switched to it) lost its traffic until the watchdog redialed. Measured the
+  same day, the app moved Paris to Falkenstein and back under two live
+  proxies: 0 failed probes of 65 on each, where the first-dial fix alone
+  lost the Falkenstein proxy for 20 to 45 s.
 - `SupervisedProxyHandle::shutdown` and `SupervisedPacketHandle::shutdown`
   now end the session at its exit before they return: on a multi-thread
   tokio runtime they run the graceful end of `close()` in place (bounded as

@@ -2967,6 +2967,18 @@ impl DialNesting {
         }
         (self.system_tunnel)()
     }
+
+    /// The migration policy of the same proxy: a network-change rebind goes
+    /// where the dial went, inside the system tunnel while the host routes
+    /// through one, read at rebind time. The rebind does not know its
+    /// destination, so a proxy on a local relay is nested too; that rebind
+    /// fails and the watchdog redials, which the dial's own check gets right.
+    pub(crate) fn migration_policy(self) -> MigrationPolicy {
+        MigrationPolicy {
+            nest: Some(self.system_tunnel),
+            ..MigrationPolicy::default()
+        }
+    }
 }
 
 /// Loopback, private, link-local and unique-local addresses.
@@ -3308,6 +3320,28 @@ mod dial_nesting_tests {
                 "{local} must not be dialed through the system tunnel"
             );
         }
+    }
+
+    /// A proxy whose exit becomes the app's own (the app switched to it)
+    /// rebinds on that network change: following the routing table, the fresh
+    /// socket meets the app's root-only pass and the session stays dead until
+    /// the watchdog redials (measured 2026-12-06 on macOS: 45 s without
+    /// traffic, the app moved onto the proxy's exit). Every userland proxy
+    /// rebinds where it dials, standing aside or not.
+    #[test]
+    fn a_rebind_nests_where_the_dial_does() {
+        assert!(matches!(
+            DialNesting::new(system_tunnel)
+                .migration_policy()
+                .rebind_policy(),
+            warren_transport::RebindPolicy::Bypass(warren_transport::SocketBypass::BoundIf(14))
+        ));
+        assert!(matches!(
+            DialNesting::new(no_system_tunnel)
+                .migration_policy()
+                .rebind_policy(),
+            warren_transport::RebindPolicy::Plain
+        ));
     }
 }
 

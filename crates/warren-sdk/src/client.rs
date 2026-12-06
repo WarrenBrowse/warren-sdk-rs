@@ -1983,7 +1983,6 @@ impl<T: HttpTransport> WarrenClient<T> {
         let supervisor_reconnect = std::sync::Arc::clone(&reconnect_request);
         let entitlements = self.port_entitlements.clone();
         let stand_aside_api_base = self.stand_aside_api_base.clone();
-        let stand_aside_nests = stand_aside_api_base.is_some();
         let (system_exit_tx, system_exit_rx) = tokio::sync::watch::channel(None);
         let task = tokio::spawn(async move {
             // The verdict stays `None` for a proxy not built to stand aside, which
@@ -2038,19 +2037,14 @@ impl<T: HttpTransport> WarrenClient<T> {
                     // the dead session into idle timeout.
                     network_watch: Some(crate::supervisor::NetworkWatch::system()),
                     // The userland proxy captures no host route, so the fresh
-                    // migration socket needs no escape: it is an ordinary
-                    // application socket following the system routing table.
-                    // A proxy that stands aside keeps its own tunnel's live
-                    // connections when the system tunnel comes up: the
-                    // session migrates inside that tunnel instead of dying
-                    // behind its kill switch.
-                    migration: crate::supervisor::MigrationPolicy {
-                        nest: stand_aside_nests.then_some(
-                            crate::host_route::system_tunnel_bypass
-                                as fn() -> Option<warren_transport::SocketBypass>,
-                        ),
-                        ..crate::supervisor::MigrationPolicy::default()
-                    },
+                    // migration socket needs no escape; it may have to go INTO
+                    // the system tunnel, as its dial does. A proxy that stands
+                    // aside keeps its own tunnel's live connections when the
+                    // system tunnel comes up, and a proxy whose exit becomes
+                    // the app's own keeps reaching it: the session migrates
+                    // inside that tunnel instead of dying behind its kill
+                    // switch.
+                    migration: crate::supervisor::DialNesting::system().migration_policy(),
                     drain_fraction,
                 },
                 connect,

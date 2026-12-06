@@ -117,15 +117,16 @@ password gets the same refusal as any other, and nothing is forwarded for it.
   the QUIC handshake black-holes and connects fall back slowly, if at all
   (validated 2026-08-15).
 - While the host's own route goes through a Warren system tunnel (the Warren
-  app connected), every dial to a public address is carried inside that
-  tunnel, bound to its interface (`IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on
+  app connected), every dial to a public address, and every rebind after a
+  network change, is carried inside that tunnel, bound to its interface (`IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on
   Windows; Linux routing does it alone). So the proxy reaches every exit, the
   app's own included: the app keeps its node's address for its own daemon,
   routing it outside its tunnel with a firewall pass for root alone, and a
   dial that followed that route got no answer and stayed in `Connecting`
   (measured 2026-12-06 on macOS, the app on Paris: a `single` proxy on Paris
   came up and egressed in France, where the previous build held `/healthz` at
-  503 for 60 s).
+  503 for 60 s). A live proxy survives the app switching exits, onto the
+  proxy's own exit included, without redialing.
 - A node that answers nothing (a host that is down) holds
   a dial until the system gives up its TCP connect (75 s measured on macOS,
   about 130 s on Linux), and only then is the next candidate of the list
