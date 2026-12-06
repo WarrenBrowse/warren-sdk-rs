@@ -22,6 +22,11 @@ pub use warrenguard_multihop::{
 /// on them ([`KemSuite::XWing768`] by default in the SDK).
 pub use warrenguard_multihop::{KemSuite, KemSuiteError};
 
+/// The seal suites an exit offers, strongest first, read from its verified
+/// ML-KEM key: the engine's single rule, which every SDK reader of that key
+/// calls so none of them names a suite of its own.
+pub use warrenguard_multihop::exit_seal_offer;
+
 /// Hybrid post-quantum (`/v2` X-Wing: X25519 + ML-KEM-768) multihop seal, used
 /// when the exit's descriptor carries a signed ML-KEM key.
 /// `negotiate_seal_suite` carries the anti-downgrade decision against a

@@ -1152,11 +1152,8 @@ impl MultihopClientTunnel {
     }
 
     /// Refuses, before any packet is sent, a dial whose exit offers no suite
-    /// this build can seal at or above the floor: the rule of the engine's
-    /// `negotiate_seal_suite`, over the key the verified directory carried for
-    /// this exit. Stricter than the engine's own dialler, which counts any
-    /// non-empty key as offered and refuses a malformed one only after the
-    /// QUIC handshake: a key of the wrong length is refused here, unsent.
+    /// this build can seal at or above the floor ([`exit_offers_seal_at`]),
+    /// over the key the verified directory carried for this exit.
     fn check_seal_floor(&self) -> Result<(), MultihopError> {
         if exit_offers_seal_at(self.min_suite, self.exit_mlkem768.as_deref()) {
             Ok(())
@@ -1499,15 +1496,15 @@ impl MultihopClientTunnel {
             .then(|| tls::WarrenPubkey::from_bytes(exit_pubkey));
 
         // The engine seals with X-Wing when the exit's signed ML-KEM key
-        // parses, and falls back to the classical `/v1` session only under a
-        // `Dhkem` floor; above it a key that does not parse refuses the dial.
+        // decodes, and with the classical `/v1` session only when the exit
+        // publishes no key and the floor is `Dhkem`.
         #[cfg(feature = "pq-hpke")]
         let inner = MultiHopClient::from_established_connection_pq(
             endpoint.clone(),
             conn.clone(),
             ExitId::from_bytes(exit_id),
             &exit_x25519,
-            self.exit_mlkem768.as_deref().unwrap_or(&[]),
+            self.exit_mlkem768.as_deref(),
             self.min_suite,
             relay_auth_pubkey,
         )
@@ -1600,29 +1597,17 @@ impl MultihopClientTunnel {
 
 /// Whether this build can seal at or above `floor` to an exit whose verified
 /// directory entry carries `exit_mlkem768` (the post-quantum seal key, present
-/// only under the operational signature that covers it): the rule of the
-/// engine's `negotiate_seal_suite`, over the key alone. A key of the wrong
-/// length is no offer. Selection leaves out the exits this refuses, and a
-/// dial refuses them before any packet is sent.
+/// only under the operational signature that covers it). The offer is the
+/// engine's single reading of that key ([`warren_multihop::exit_seal_offer`]):
+/// a key that is present and does not decode offers nothing, so every floor
+/// refuses it. Selection leaves out the exits this refuses, and a dial refuses
+/// them before any packet is sent.
 #[must_use]
 pub fn exit_offers_seal_at(floor: KemSuite, exit_mlkem768: Option<&[u8]>) -> bool {
-    let offered = [
-        Some(KemSuite::Dhkem),
-        exit_offers_xwing(exit_mlkem768).then_some(KemSuite::XWing768),
-    ];
-    KemSuite::strongest_offered_at_or_above(floor, offered.into_iter().flatten()).is_some()
-}
-
-/// Whether this build can seal X-Wing to an exit with `exit_mlkem768`: it
-/// holds the post-quantum seal and the key has the ML-KEM-768 length.
-#[cfg(feature = "pq-hpke")]
-fn exit_offers_xwing(exit_mlkem768: Option<&[u8]>) -> bool {
-    exit_mlkem768.is_some_and(|key| key.len() == warren_multihop::MLKEM768_ENCAPS_KEY_LEN)
-}
-
-#[cfg(not(feature = "pq-hpke"))]
-fn exit_offers_xwing(_seal_key: Option<&[u8]>) -> bool {
-    false
+    let sealable = warren_multihop::exit_seal_offer(exit_mlkem768)
+        .into_iter()
+        .filter(|suite| cfg!(feature = "pq-hpke") || *suite == KemSuite::Dhkem);
+    KemSuite::strongest_offered_at_or_above(floor, sealable).is_some()
 }
 
 /// Live data-plane counters for a multihop session, cheaply shareable (`Arc`):
@@ -3586,6 +3571,18 @@ mod seal_floor_tests {
 
         assert!(matches!(
             tunnel(KemSuite::XWing768, Some(short)).check_seal_floor(),
+            Err(MultihopError::PostQuantumUnavailable)
+        ));
+    }
+
+    /// A key that is present and does not decode is never read as an absent
+    /// one: the classical floor refuses it too.
+    #[test]
+    fn a_dhkem_floor_refuses_a_key_of_the_wrong_length() {
+        let short = vec![7u8; warren_multihop::MLKEM768_ENCAPS_KEY_LEN - 1];
+
+        assert!(matches!(
+            tunnel(KemSuite::Dhkem, Some(short)).check_seal_floor(),
             Err(MultihopError::PostQuantumUnavailable)
         ));
     }

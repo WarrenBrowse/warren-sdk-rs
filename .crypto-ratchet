@@ -7,5 +7,4 @@
 # that existed when it was written, with its cause and its fix; it may only
 # shrink, and the workspace check stays red while one exists.
 ratchet warren-sdk-rs algorithm-names 18 fixed-lengths 43
-open    warren-sdk-rs algorithm-names 1  KemSuite::XWing768 at warren-transport/src/multihop.rs:1538, exit_offers_seal_at, the SDK's one home of the seal offer read from a signed key; fix: an engine function that reads the offer from the signed key, which negotiate_seal_suite then calls, taken at the SDK's next engine pin
 open    warren-sdk-rs fixed-lengths 1  warren-sdk/src/placement.rs hand-parses an exit id as 32 hex digits; fix: ExitId::from_hex (warrenguard-wire)
