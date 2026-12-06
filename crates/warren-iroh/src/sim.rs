@@ -66,6 +66,11 @@ impl Net {
 
     fn attach(&mut self, id: u64, exit_ip: Ipv4Addr, forwarded: bool) {
         let port = forwarded.then(|| self.port());
+        self.attach_on(id, exit_ip, port);
+    }
+
+    /// Attaches the socket to `exit_ip` with the forwarded `port`, if any.
+    fn attach_on(&mut self, id: u64, exit_ip: Ipv4Addr, port: Option<u16>) {
         let exit = self.exits.entry(exit_ip).or_default();
         if let Some(port) = port {
             exit.forwards.insert(port, id);
@@ -403,6 +408,22 @@ impl SimHandle {
     /// The tunnel's budget moves to `budget` on the same exit.
     pub(crate) fn set_budget(&self, budget: usize) {
         let net = self.net.lock().unwrap();
+        if let Some(sock) = net.socks.get(&self.id) {
+            sock.max_tx.send_replace(Some(budget));
+        }
+    }
+
+    /// The socket's forwarded public port now, if it has one.
+    pub(crate) fn forwarded_port(&self) -> Option<u16> {
+        let net = self.net.lock().unwrap();
+        net.socks.get(&self.id).and_then(|sock| sock.forward)
+    }
+
+    /// The tunnel comes back on `exit` carrying `budget` bytes per datagram,
+    /// its forward on `port` again: a new session given the same port back.
+    pub(crate) fn up_on_port(&self, exit: Ipv4Addr, port: u16, budget: usize) {
+        let mut net = self.net.lock().unwrap();
+        net.attach_on(self.id, exit, Some(port));
         if let Some(sock) = net.socks.get(&self.id) {
             sock.max_tx.send_replace(Some(budget));
         }

@@ -67,6 +67,54 @@ the pre-release `0.0.x` line.
   crosses every standing with the direct dial, the supervised proxy and the
   packet datapath against a recording exit.
 
+- A tunnel that comes back after a silence no longer stays on the
+  TLS-over-TCP carrier when the network passes UDP. The dial races UDP
+  against the carrier, and the UDP arm gives up after 5 s while the
+  carrier's TCP connect retries its SYN on the kernel's schedule, so a dial
+  that spans the end of an outage (a gap of the path, or of the exit) is won
+  by that SYN. A session on the carrier never returns to UDP, and its
+  datagrams stay at the profile's fixed start size, under the 1200 bytes a
+  QUIC connection inside the tunnel needs: on the third bench every SDK
+  session redialed after a 40 s or 75 s silence ran on the carrier (budget
+  1048 or 1128 bytes) for as long as it was watched, and an iroh connection
+  through it stayed on the relay. A dial whose race the carrier won only
+  after the UDP arm had run out now tries one more UDP handshake within
+  1.5 s and keeps it when it answers, dropping the carrier connection before
+  any setup is sent on it; a carrier that wins while the UDP arm still runs
+  (a network that blocks UDP) is kept as it is, at no added cost
+  (`warren-transport` `race_then_udp_again`). On the third bench (exits
+  on `v0.6.108`, both peers behind one exit or two, n = 5 per cell), every
+  session redialed after a 40 s or 75 s silence now came back on UDP (40 of
+  40, against 20 of 20 on the carrier before), its forward on the same port
+  after 40 s in 17 of 20 runs and on another after 75 s in all, and the iroh
+  connection through it was on Warren 5.4 to 6.6 s after a 40 s silence
+  ended (three runs 21.4 to 44.3 s, two of them with the forward mapped
+  late, the third the case of the next entry) and 21.3 to 24.3 s after a
+  75 s one, where it never came back before. The tunnel itself still comes back only when the
+  carrier's TCP connect lands: about 5 s after a 40 s silence, about 19 s
+  after a 75 s one.
+- `warren-iroh`: a peer let go onto the relay whose call-in opened a Warren
+  path that iroh left unselected (the path validated after iroh ran its
+  selection, and iroh 1.5 selects again only on a path event or a new
+  connection) gets a control connection by id at once, the new connection
+  that makes iroh select that path. On the bench such a connection stayed on
+  the relay until this side's next poke, 38.9 s after its forward was mapped
+  again (1 of 20 runs). The control connection goes where iroh routes the
+  peer's id, never to an address the peer chose, and is paced by the regain
+  backoff.
+- `warren-iroh`: the regain bound is stated for a squeeze and for a silence
+  apart, and tested for a silence that replaces either tunnel session, or
+  both, with the forward back on another port (`gap_tests`); the crate
+  documentation says how long the tunnels take to carry QUIC again in each
+  case on real exits, and that an application restarted by
+  `restart_after_gap` keeps its endpoint open for the reconnect: the one
+  failed first reconnect seen on the bench ("Unable to connect to remote")
+  was the harness shutting its router down when the old connection's
+  streams ended, under its own connect. Still open: a silence of about 20 s
+  that ends the session a few seconds after it is over (3 of 30 runs) comes
+  back on Warren 22.7 to 23.4 s after the forward is mapped again (see the
+  crate documentation).
+
 - A client that registers a device (the browser helper, wclaude, the apps)
   is now told at once that an account which never subscribed has no
   subscription. warren-api refuses such a wallet's device registration with

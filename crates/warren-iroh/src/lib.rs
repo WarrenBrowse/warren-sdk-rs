@@ -165,7 +165,9 @@
 //!   keeper's 8 s hold, whoever's tunnel lost it) comes back on Warren on the
 //!   live connection only when it calls in, once both tunnels carry QUIC:
 //!   iroh 1.5 does not reselect a direct path on a live connection by
-//!   itself. A peer of an earlier version, or one whose application turned
+//!   itself, and a Warren path the call-in opens on a connection this side
+//!   dialed, left unselected because it validated after iroh's selection,
+//!   gets a control connection by id that makes iroh select it. A peer of an earlier version, or one whose application turned
 //!   the call-in off, never calls in, and stays on the relay for the life of
 //!   its connections:
 //!   [`WarrenEndpoint::warren_regainable`] says when the path is obtainable
@@ -179,7 +181,8 @@
 //!   timeouts, so with a peer of an earlier version a gap of 30 s ends the
 //!   connection;
 //! - after such a gap the connection is back on Warren within the regain
-//!   bound and a stream opened then carries at once, but a stream that had
+//!   bound (see "Back on the Warren path after a gap" below) and a stream
+//!   opened then carries at once, but a stream that had
 //!   bytes in flight on the Warren path when the gap began waits for them:
 //!   the path idles out (6 s, [`PATH_IDLE_TIMEOUT`]) and noq 1.5 resends what
 //!   was in flight on it only once the peer's abandonment of the path has
@@ -212,6 +215,50 @@
 //!   peer able to spoof its source and our forwarded port can make an address
 //!   look seen from it, which only withholds probes and call-ins from that
 //!   address.
+//!
+//! # Back on the Warren path after a gap
+//!
+//! Once both tunnels carry QUIC again (a datagram budget of at least
+//! [`QUIC_MIN_DATAGRAM`] and the forward mapped), a live connection is back on
+//! the Warren path within 14.5 s: the keeper's worst case for a connection
+//! this side dialed (a tick, three dials and one backoff, 13.5 s) and one
+//! second for iroh's path validation, and within 13.5 s for one the peer
+//! dialed (its call-in, 12.5 s, and the validation). That holds in process
+//! after a silence of any length up to [`CONNECTION_IDLE_TIMEOUT`], whether
+//! the forward came back on the same port or on another, which the peer then
+//! proves by a handshake before it calls in there. On real exits (third
+//! bench, both peers behind one exit or two, the dialer's tunnel silenced
+//! during an upload) the connection was on Warren 0.4 to 4.9 s after the
+//! forward was mapped again, but see the last case below. What the tunnels
+//! take to carry QUIC again depends on the gap, and is the SDK's tunnel
+//! supervisor's part:
+//!
+//! - a squeeze (only datagrams above a size are lost, the session lives):
+//!   the budget comes back with the engine's path MTU search, about 50 s
+//!   after the squeeze ends, and the connection is on Warren 0.1 to 6.1 s
+//!   later;
+//! - a silence shorter than the exit's 25 s idle timeout: the session
+//!   usually lives, and the connection is on Warren 0.6 to 2.1 s after the
+//!   silence ends;
+//! - a longer silence: the exit ends the session and the SDK dials a new
+//!   one, about 5 s after a 40 s silence ends and about 19 s after a 75 s one
+//!   (the carrier's next connect attempt lands, then the dial moves to UDP),
+//!   its forward back on the same port after 40 s in 17 of 20 runs and on
+//!   another after 75 s in every run, and the connection is on Warren 5.8 to
+//!   6.6 s after a 40 s silence ends (one run 21.4 s, its forward mapped
+//!   17.1 s after the silence) and 21.4 to 24.3 s after a 75 s one. Until
+//!   2026-12-06 that dial landed on the TLS-over-TCP carrier whenever the
+//!   silence ended while it waited, whose datagrams stay under QUIC's
+//!   1200 bytes, and the connection stayed on the relay for the life of that
+//!   session (0 of 20 runs back on Warren);
+//! - a silence of about 20 s can end the session some 5 s after it is over
+//!   (3 of 30 runs at 20 s): the new session gets the same address and port
+//!   back, and the peer's call-ins to that port did not reach for 23 s,
+//!   which the exit delivered to the session that had ended (assumption,
+//!   from the call-ins that failed and the one that reached), while this
+//!   side, which let the peer go when its own tunnel still looked alive,
+//!   sent nothing over Warren: the connection was on Warren 22.7 to 23.4 s
+//!   after the forward was mapped. Open.
 //!
 //! # A stream stalled after a silent gap
 //!
@@ -246,7 +293,15 @@
 //!   budget. The policy is off by default, a connection that
 //!   carried nothing at the gap's start is restarted too, and the
 //!   application must not use [`RESTART_AFTER_GAP`] as a close code of its
-//!   own;
+//!   own. It connects again on the same endpoint, and keeps that endpoint
+//!   and its router open until the new connection is up: the restart ends
+//!   every stream of the old connection, and an application that shuts its
+//!   router down when those end closes the endpoint under its own connect,
+//!   which iroh then refuses at once ("Unable to connect to remote", noq's
+//!   `EndpointStopping`). That is the one failed first connect seen on real
+//!   exits, in the bench harness; a connect on an open endpoint succeeded
+//!   at the first attempt right after the restart in every other run where
+//!   the harness kept its endpoint open (21 of 21, 0.2 to 5.6 s after it);
 //! - treats [`WarrenReturn::Restarted`] on a connection it accepted as the
 //!   peer's notice that a new connection follows.
 

@@ -59,7 +59,10 @@
 //!   minimum interval between two), which makes iroh select the relay. The
 //!   live connection comes back on Warren when the peer calls in (below); a
 //!   connection the peer is found direct on again ends the release, unless
-//!   the peer's latest announcement says it has no Warren address.
+//!   the peer's latest announcement says it has no Warren address. A Warren
+//!   path the call-in opened that iroh left unselected (it validated after
+//!   the selection ran) gets a control connection by id, the new connection
+//!   that makes iroh select again (see `wants_regain`).
 //! - **Call in.** Only the side that dialed a connection opens paths on it,
 //!   so a connection the peer dialed comes back on Warren only when the
 //!   peer's iroh selects Warren again, and nothing this side holds or selects
@@ -326,6 +329,28 @@ fn selected_warren(conn: &Connection) -> Option<PathId> {
             path.is_selected() && tier_of_transport_addr(path.remote_addr()) == Tier::Warren
         })
         .map(|path| path.id())
+}
+
+/// Whether `conn` lists a Warren path it has not selected.
+fn lists_unselected_warren(conn: &Connection) -> bool {
+    conn.paths().iter().any(|path| {
+        !path.is_selected() && tier_of_transport_addr(path.remote_addr()) == Tier::Warren
+    })
+}
+
+/// Whether a peer we dialed, whose connections are not all on a Warren path,
+/// is due a regain control connection by id: while its lost Warren selection
+/// is held, and, once it was released onto the relay, while one of them lists
+/// a Warren path it has not selected. That is a path the peer's call-in opened
+/// after iroh ran its selection (one that validates later than the call-in's
+/// handshake, on a slower path): iroh 1.5 selects again only on a path event
+/// or a new connection, so the path stays unselected until something else
+/// happens, and on real exits that was this side's next poke of the peer, up
+/// to 30 s later (third bench, 2026-12-06: 38.9 s after the forward came back).
+/// The control connection by id is that new connection; it goes where iroh
+/// routes the peer's id, never to an address the peer chose.
+fn wants_regain(released: bool, unselected_warren: bool) -> bool {
+    !released || unselected_warren
 }
 
 /// A Warren path a connection lost in a silent gap.
@@ -2232,10 +2257,15 @@ impl KeeperTask {
                         plan.push((*id, Job::Probe(announced)));
                     }
                 }
+                let unselected_warren = !direct
+                    && app
+                        .iter()
+                        .filter(|c| c.side().is_client())
+                        .any(lists_unselected_warren);
                 if !direct
                     && we_dialed
                     && can_dial
-                    && !peer.release
+                    && wants_regain(peer.release, unselected_warren)
                     && peer.name.is_some()
                     && peer.regain.due(now)
                 {
@@ -2594,6 +2624,20 @@ mod tests {
         assert_eq!(
             (clock.lost_for, clock.own_gap_for),
             (Duration::ZERO, Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn a_released_peer_with_an_unselected_warren_path_is_regained() {
+        assert!(wants_regain(false, false), "a held selection is regained");
+        assert!(
+            wants_regain(true, true),
+            "a Warren path the peer's call-in opened after iroh selected stays unselected \
+             until a new connection: a released peer is dialed by id for it"
+        );
+        assert!(
+            !wants_regain(true, false),
+            "a released peer with no Warren path listed waits for its call-in"
         );
     }
 

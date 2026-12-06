@@ -34,10 +34,13 @@ const SILENT_GAP: Duration = Duration::from_secs(40);
 const REGAIN_BOUND: Duration =
     crate::keeper::REGAIN_WORST_CASE.saturating_add(Duration::from_secs(1));
 
+/// A tunnel budget below QUIC's 1200 bytes, as a gap leaves it.
+const NARROW_BUDGET: usize = 1048;
+
 /// Narrows a peer's tunnel below QUIC and stalls its relay leg, as a tunnel
 /// gap does to both.
 fn gap_starts(handle: &SimHandle, leg: &RelayLeg) {
-    handle.set_budget(1048);
+    handle.set_budget(NARROW_BUDGET);
     leg.stall();
 }
 
@@ -65,6 +68,19 @@ enum Gapped {
     Both,
 }
 
+/// What the silence does to a tunnel.
+#[derive(Clone, Copy)]
+enum Silence {
+    /// The session lives through it, narrowed below QUIC: the same mapping
+    /// comes back.
+    Narrow,
+    /// It outlasts the exit's idle timeout, so the SDK dials a new session
+    /// whose forward comes back on the same exit, on the same port when
+    /// `same_port` and on another one otherwise, with `delay` each way
+    /// between the socket and its exit from then on.
+    Replaced { same_port: bool, delay: Duration },
+}
+
 /// What a gap test holds on to: the dialer `a`, the listener `b`, and the
 /// relay and relay legs they ride.
 struct Kept {
@@ -89,10 +105,27 @@ async fn through_a_gap(
     through_a_gap_with(which, gap, |builder| builder, true).await
 }
 
-/// [`through_a_gap`], with both peers' builders adjusted by `customize`, and
-/// returning at the gap's end unless `until_warren`.
+/// [`through_a_silence`] for a silence the sessions live through.
 async fn through_a_gap_with(
     which: Gapped,
+    gap: Duration,
+    customize: impl Fn(WarrenEndpointBuilder) -> WarrenEndpointBuilder,
+    until_warren: bool,
+) -> (
+    iroh::endpoint::Connection,
+    std::sync::Arc<AtomicU64>,
+    tokio::task::JoinHandle<Option<String>>,
+    Kept,
+) {
+    through_a_silence(which, Silence::Narrow, gap, customize, until_warren).await
+}
+
+/// [`through_a_gap`] for a silence of `kind`, with both peers' builders
+/// adjusted by `customize`, and returning at the gap's end unless
+/// `until_warren`.
+async fn through_a_silence(
+    which: Gapped,
+    kind: Silence,
     gap: Duration,
     customize: impl Fn(WarrenEndpointBuilder) -> WarrenEndpointBuilder,
     until_warren: bool,
@@ -121,18 +154,37 @@ async fn through_a_gap_with(
         Gapped::Listener => (false, true),
         Gapped::Both => (true, true),
     };
-    if dialer {
-        gap_starts(&a.handle, &a_leg);
-    }
-    if listener {
-        gap_starts(&b.handle, &b_leg);
+    let silenced = [
+        (dialer, &a.handle, &a_leg, EXIT_1),
+        (listener, &b.handle, &b_leg, EXIT_2),
+    ];
+    let ports = [a.handle.forwarded_port(), b.handle.forwarded_port()];
+    for (on, handle, leg, _) in silenced {
+        if on {
+            match kind {
+                Silence::Narrow => gap_starts(handle, leg),
+                Silence::Replaced { .. } => {
+                    handle.down();
+                    leg.stall();
+                }
+            }
+        }
     }
     tokio::time::sleep(gap).await;
-    if listener {
-        gap_ends(&b.handle, &b_leg);
-    }
-    if dialer {
-        gap_ends(&a.handle, &a_leg);
+    for ((on, handle, leg, exit), port) in silenced.into_iter().zip(ports).rev() {
+        if on {
+            match kind {
+                Silence::Narrow => gap_ends(handle, leg),
+                Silence::Replaced { same_port, delay } => {
+                    handle.set_delay(delay);
+                    match port.filter(|_| same_port) {
+                        Some(port) => handle.up_on_port(exit, port, FULL_BUDGET),
+                        None => handle.up(exit, FULL_BUDGET),
+                    }
+                    leg.wedge();
+                }
+            }
+        }
     }
 
     let back = !until_warren || wait_until(REGAIN_BOUND, || is_warren_direct(&conn)).await;
@@ -182,6 +234,63 @@ async fn a_connection_outlives_a_silent_gap_of_the_listeners_tunnel_and_regains_
 async fn a_connection_outlives_a_silent_gap_of_both_tunnels_and_regains_warren() {
     let (conn, _echoed, talker, _keep) = through_a_gap(Gapped::Both, SILENT_GAP).await;
     a_new_stream_carries_at_once(&conn, &talker).await;
+}
+
+/// A silence longer than the exit's idle timeout (25 s) ends the tunnel
+/// session at the exit: the SDK dials a new one, and its forward comes back
+/// on another port. The connection is back on Warren within the regain bound
+/// of the moment the new session carries QUIC, on the new address, which the
+/// peer proved by a handshake.
+async fn regains_warren_after_a_replaced_session(which: Gapped, same_port: bool, delay: Duration) {
+    let (conn, _echoed, talker, kept) = through_a_silence(
+        which,
+        Silence::Replaced { same_port, delay },
+        SILENT_GAP,
+        |builder| builder,
+        true,
+    )
+    .await;
+    let (moved, peer) = match which {
+        Gapped::Dialer | Gapped::Both => (&kept.a, &kept.b),
+        Gapped::Listener => (&kept.b, &kept.a),
+    };
+    let new = moved.ep.warren_addr().expect("the new session's forward");
+    assert!(
+        wait_until(REGAIN_BOUND, || peer.ep.proven_of(moved.ep.id())
+            == Some(new))
+        .await,
+        "the peer proved the new address"
+    );
+    a_new_stream_carries_at_once(&conn, &talker).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silence_that_replaces_the_dialers_session_regains_warren_on_its_new_port() {
+    regains_warren_after_a_replaced_session(Gapped::Dialer, false, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silence_that_replaces_the_listeners_session_regains_warren_on_its_new_port() {
+    regains_warren_after_a_replaced_session(Gapped::Listener, false, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silence_that_replaces_both_sessions_regains_warren_on_their_new_ports() {
+    regains_warren_after_a_replaced_session(Gapped::Both, false, Duration::ZERO).await;
+}
+
+/// The dialer's new session given its port back, on a slower path (150 ms
+/// each way):
+/// the peer's call-in opens a Warren path on the dialer's connection that
+/// validates after iroh ran its selection. iroh 1.5 selects again only on a
+/// path event or a new connection, so that path stays unselected until
+/// something else happens; on real exits that was the dialer's next poke, up
+/// to 30 s later (third bench, 2026-12-06: back on Warren 38.9 s after the
+/// forward was mapped).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warren_path_that_validates_after_the_selection_is_selected_within_the_bound() {
+    regains_warren_after_a_replaced_session(Gapped::Dialer, true, Duration::from_millis(150)).await;
 }
 
 /// A gap just past the path idle timeout: the Warren path idles out on both
