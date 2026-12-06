@@ -223,18 +223,29 @@ fn bypass_into(route: &HostRoute) -> Option<warren_transport::SocketBypass> {
     }
 }
 
-/// The binding that carries a socket inside the system Warren tunnel the host
-/// routes through right now, or `None` when it routes through none. Read at
-/// every dial and every migration rebind of a userland proxy: its relay may be
-/// one the system tunnel's kill switch admits only the system tunnel to, so a
-/// socket following the routing table would be refused, and one inside the
+/// A system Warren tunnel the host routes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SystemTunnel {
+    /// The binding that carries a socket inside it, where the routing table
+    /// alone does not ([`bypass_into`]).
+    pub(crate) binding: Option<warren_transport::SocketBypass>,
+}
+
+/// The system Warren tunnel the host routes through right now, or `None` when
+/// it routes through none. Read by a userland datapath at each dial and at
+/// each rebind after a network change: its node may be one the system
+/// tunnel's kill switch admits only the system tunnel to, so a socket
+/// following the routing table would be refused there, and one inside the
 /// system tunnel reaches it. The session is encrypted end to end whatever
 /// carries it, so the tunnel's exit is not checked here, unlike
 /// `watch_host_route`: a tunnel of another provider holding an address of
-/// the pool would carry the proxy's carrier too, showing its operator the
-/// relay addresses and timing, never the content.
-pub(crate) fn system_tunnel_bypass() -> Option<warren_transport::SocketBypass> {
-    bypass_into(&tunnel_route(route_source()?, interface_addresses())?)
+/// the pool would carry the datapath's carrier too, showing its operator the
+/// node addresses and timing, never the content.
+pub(crate) fn system_tunnel() -> Option<SystemTunnel> {
+    let route = tunnel_route(route_source()?, interface_addresses())?;
+    Some(SystemTunnel {
+        binding: bypass_into(&route),
+    })
 }
 
 /// Any global address: [`SystemHostRoute::route`] only asks the routing table

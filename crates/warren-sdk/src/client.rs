@@ -1118,24 +1118,24 @@ impl<T: HttpTransport> WarrenClient<T> {
         &self,
         exit: &VerifiedExit,
     ) -> Result<MultihopPacketSink, SdkError> {
-        // The userland proxy installs no OS tunnel, so its carrier socket is never
-        // marked/bound (no bypass): the privileged TUN datapath is the only caller
-        // that sets one, via `connect_multihop_with_bypass`.
-        self.connect_multihop_with_bypass(exit, None, None).await
+        self.connect_multihop_carried(exit, userland_carrier(exit), None)
+            .await
     }
 
-    /// [`Self::connect_multihop`] with an explicit carrier-socket bypass. The
-    /// privileged TUN datapath passes `Some(..)` so the QUIC socket is kept on the
-    /// physical link (`SO_MARK` / `IP_BOUND_IF`) BEFORE its first send, which is
-    /// what lets the split-default routing drop the `<exit_ip>/32` host route
-    /// (Port Fail / TunnelCrack ServerIP fix). `None` is the userland proxy path.
+    /// [`Self::connect_multihop`] with the carrier of its QUIC socket chosen by
+    /// the caller. The privileged TUN datapath passes its own escape, so the
+    /// socket is kept on the physical link (`SO_MARK` / `IP_BOUND_IF`) BEFORE its
+    /// first send, which is what lets the split-default routing drop the
+    /// `<exit_ip>/32` host route (Port Fail / TunnelCrack ServerIP fix); it is
+    /// never nested, the system tunnel of its host being its own. A userland
+    /// dial passes [`userland_carrier`].
     ///
     /// `join` bonds the dial onto that session (see
     /// [`MultihopClientTunnel::joining`](warren_transport::MultihopClientTunnel::joining)).
-    async fn connect_multihop_with_bypass(
+    async fn connect_multihop_carried(
         &self,
         exit: &VerifiedExit,
-        socket_bypass: Option<SocketBypass>,
+        carrier: crate::supervisor::DialCarrier,
         join: Option<&MultihopSession>,
     ) -> Result<MultihopPacketSink, SdkError> {
         // Resolve the coupled cover-defense switch from the engine knobs (idle
@@ -1151,9 +1151,7 @@ impl<T: HttpTransport> WarrenClient<T> {
         if daita == DaitaMode::Negotiated {
             tunnel = tunnel.with_daita(true);
         }
-        if self.auto_local_ip {
-            tunnel = tunnel.with_auto_local_ip();
-        }
+        tunnel = carrier.applied_to(tunnel, self.auto_local_ip);
         if self.wants_ipv6 {
             tunnel = tunnel.with_ipv6(true);
         }
@@ -1180,9 +1178,6 @@ impl<T: HttpTransport> WarrenClient<T> {
         // dial seals X-Wing to it, and without it the client's seal floor
         // decides between a refusal and the classical seal.
         tunnel = tunnel.with_exit_mlkem768(exit.exit_mlkem768_pubkey.clone());
-        if let Some(bypass) = socket_bypass {
-            tunnel = tunnel.with_socket_bypass(bypass);
-        }
         if daita == DaitaMode::Off && cover.idle_cover {
             // Disable the fixed keep-alive PING; the armed cover driver replaces
             // it with a jittered, size-varied idle footprint. DAITA runs its own
@@ -1333,8 +1328,12 @@ impl<T: HttpTransport> WarrenClient<T> {
             )));
         };
 
+        let own_escape = crate::supervisor::DialCarrier {
+            bypass: socket_bypass,
+            in_system_tunnel: false,
+        };
         let sink = self
-            .connect_multihop_with_bypass(exit, socket_bypass, None)
+            .connect_multihop_carried(exit, own_escape, None)
             .await?;
         let session = sink.session();
         let ipv4 = session.assigned_ipv4();
@@ -1503,7 +1502,7 @@ impl<T: HttpTransport> WarrenClient<T> {
         let mut joined = Vec::with_capacity(n.max(1));
         for _ in 1..n.max(1) {
             joined.push(
-                self.connect_multihop_with_bypass(exit, None, Some(first.session()))
+                self.connect_multihop_carried(exit, userland_carrier(exit), Some(first.session()))
                     .await?,
             );
         }
@@ -2337,27 +2336,34 @@ pub struct PacketDatapathConfig {
     /// Marks or binds the carrier socket so a client of this device, whose own
     /// default route points into it, cannot capture the datapath's own QUIC
     /// datagrams (`SO_MARK` on Linux, `IP_BOUND_IF` on macOS, `IP_UNICAST_IF`
-    /// on Windows). `None` for a device whose clients capture no route.
+    /// on Windows). `None` for a device whose clients capture no route: its
+    /// carrier then goes where the host goes, inside the system Warren tunnel
+    /// while the host routes through one, as a proxy's does.
     pub socket_bypass: Option<SocketBypass>,
 }
 
-/// The escape a raw-IP datapath's migration rebind must reapply.
+/// The carrier of a userland dial to `exit`: it installs no OS tunnel, so its
+/// QUIC socket has nothing to escape from and goes where the host goes, inside
+/// the system Warren tunnel while the host routes through one
+/// ([`DialNesting::carrier_for`](crate::supervisor::DialNesting::carrier_for)).
+fn userland_carrier(exit: &VerifiedExit) -> crate::supervisor::DialCarrier {
+    crate::supervisor::DialNesting::system().carrier_for(None, exit.endpoint.ip())
+}
+
+/// How a raw-IP datapath's migration rebind binds its fresh socket.
 ///
 /// The initial dial marks its carrier socket from the same configuration
 /// (`establish_multihop_with_bypass`); the rebind that follows a network change
 /// binds a FRESH socket, and a device whose clients point their default route
 /// into it captures anything unmarked, which is the hairpin
-/// [`PacketDatapathConfig::socket_bypass`] exists to prevent. No
-/// `<exit>/32` escape: the SDK installs no host route on this path, the device
-/// owns its own routing.
+/// [`PacketDatapathConfig::socket_bypass`] exists to prevent. A device with no
+/// bypass rebinds where its dial went, inside the system Warren tunnel while
+/// the host routes through one. No `<exit>/32` escape: the SDK installs no
+/// host route on this path, the device owns its own routing.
 pub(crate) fn packet_migration_policy(
     cfg: &PacketDatapathConfig,
 ) -> crate::supervisor::MigrationPolicy {
-    crate::supervisor::MigrationPolicy {
-        bypass: cfg.socket_bypass,
-        carrier_host_route: None,
-        nest: None,
-    }
+    crate::supervisor::DialNesting::system().migration_policy(cfg.socket_bypass)
 }
 
 /// The candidates this client can seal at or above `floor`

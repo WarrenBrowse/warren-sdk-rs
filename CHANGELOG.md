@@ -36,27 +36,58 @@ the pre-release `0.0.x` line.
   ended its session at the fake exit (red with the old abort-only end), and an
   ended datapath closes its own session and not the wallet's other one.
 
-- A userland proxy reaches the exit the Warren app is connected to. The app
+- A userland datapath comes up beside the connected Warren app, on the app's
+  own exit and on any other. Two things kept it down on macOS. The app
   routes its own node outside its tunnel and its firewall passes that address
-  for root alone, so a proxy whose first dial followed the routing table got
-  no answer from that node, as an exit or as an entry relay, and stayed in
-  `Connecting` (on macOS; Linux routing already carries the dial inside the
-  app's tunnel). While the host's route goes through a Warren system tunnel,
-  the first dial of a supervised proxy is now bound into it, as a migration
-  rebind of a proxy that stands aside already was, read at each dial, and
-  takes that tunnel's source address even when `auto_local_ip` asks for the
-  routing table's; a loopback, private or link-local destination is not
-  nested at the dial. Measured on macOS only. Measured
-  2026-12-06 on macOS, the app on Paris: a `single` proxy on Paris came up and
-  egressed in France, where the previous build held `/healthz` at 503 for 60 s.
-  The network-change rebind of every userland proxy now nests the same way,
-  standing aside or not, a local relay included, since the rebind does not
-  know its destination (that rebind fails and the redial gets it right): a
-  proxy whose exit became the app's own (the app
-  switched to it) lost its traffic until the watchdog redialed. Measured the
-  same day, the app moved Paris to Falkenstein and back under two live
-  proxies: 0 failed probes of 65 on each, where the first-dial fix alone
-  lost the Falkenstein proxy for 20 to 45 s.
+  for root alone, so a dial that followed the routing table got no answer
+  from that node, as an exit or as an entry relay, and stayed in
+  `Connecting`. And the app's tunnel interface has an MTU of 1280, which a
+  dial started at the default datagram size does not fit: its handshake
+  completed and every full-size packet was refused by the interface.
+  While the host's route goes through a Warren system tunnel, every dial and
+  every network-change rebind of a datapath with no carrier escape of its own
+  (the proxy, supervised or not, and a packet device with no
+  `socket_bypass`) is now carried inside that tunnel (`DialNesting`, read at
+  each dial and each rebind): bound to its interface on macOS
+  (`IP_BOUND_IF`) and on Windows (`IP_UNICAST_IF`), where Linux routing does
+  it alone. Such a dial starts its path MTU search at the QUIC floor of
+  1200 bytes on every system
+  (`MultihopClientTunnel::with_carrier_in_tunnel`), and does not arm the
+  TLS-over-TCP carrier, whose socket takes no binding and which answers a
+  network that blocks UDP, where the tunnel carries UDP. A socket bound into
+  the tunnel pins no source address, even when `auto_local_ip` asks for one:
+  the routing table's source toward the app's own node is the physical
+  card's, which no reply reaches from inside the tunnel. Wherever a source is
+  pinned, it is now read through the binding of the socket it is picked for.
+  A dial outside any tunnel keeps its transport profile to the last field, a
+  loopback, private, link-local or shared-range destination is never nested
+  at the dial, and a datapath with its own escape (the TUN datapath, a packet
+  device with a `socket_bypass`) keeps it at the dial and at every rebind.
+  The rebind does not know its destination, so it nests a datapath on a local
+  relay too: that rebind fails and the redial gets it right. Measured on
+  macOS only: Windows and a Linux host beside the app are not covered.
+  Measured 2026-12-06 in a macOS 26 guest beside the app (beta 1.1.65,
+  tunnel MTU 1280), default environment, two runs: with the binding alone a
+  cold start was not healthy after 45 s in eight of twelve cells (the app on
+  one node or in two hops, the proxy on the app's node or another) and took
+  14 to 24 s in the other four; with the floor start all twelve were healthy
+  in 1 s, as with the app off, and four `multi` circuits in 2 s at most. Two
+  live proxies, one on each of two exits, answered 183 probes of 184 over the
+  two runs while the app connected onto the first one's exit, moved to the
+  second's, moved back and disconnected, with no redial; the probe lost was
+  sent as the app connected onto that proxy's exit. A cold start to the app's
+  own node put 646 datagrams on the tunnel interface, the largest of
+  1200 bytes, and none on the physical one. `warren-bolthole` with no bypass,
+  on the app's node, proved egress in 1 to 3 s. Measured the same day on
+  another Mac (its tunnel MTU was not recorded), by a build that carried the
+  binding alone: the app on Paris, a `single` proxy on Paris came up and
+  egressed in France, where the previous build held `/healthz` at 503 for
+  60 s; the app moved Paris to Falkenstein and back under two live proxies,
+  0 failed probes of 65 on each, where the first-dial binding alone lost the
+  Falkenstein proxy for 20 to 45 s. Not changed by this: 42 downloads of
+  10 MB through a nested proxy ran at 0.21 to 2.4 MB/s, 29 of them under
+  1 MB/s, where the same proxy with the app off carried 1.9 to 2.8 MB/s and
+  the app's tunnel alone 2.6 to 2.8 MB/s.
 - `SupervisedProxyHandle::shutdown` and `SupervisedPacketHandle::shutdown`
   now end the session at its exit before they return: on a multi-thread
   tokio runtime they run the graceful end of `close()` in place (bounded as
