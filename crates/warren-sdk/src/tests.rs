@@ -1742,18 +1742,22 @@ async fn supervisor_failover_rotates_past_a_broken_exit() {
                 let keep_open = Arc::clone(&keep_open);
                 async move {
                     rotation
-                        .dial(|idx| async move {
-                            if idx == 0 {
-                                return Err(SdkError::NoMultihopExit);
+                        .dial(|idx| {
+                            let ok_tx = ok_tx.clone();
+                            let keep_open = Arc::clone(&keep_open);
+                            async move {
+                                if idx == 0 {
+                                    return Err(SdkError::NoMultihopExit);
+                                }
+                                let _ = ok_tx.send(idx);
+                                Ok(EstablishedTunnel {
+                                    sink: ClosableSink { close: keep_open },
+                                    local_ip: "10.66.0.2".parse().unwrap(),
+                                    prefix: 24,
+                                    gateway: "10.66.0.1".parse().unwrap(),
+                                    ipv6: None,
+                                })
                             }
-                            let _ = ok_tx.send(idx);
-                            Ok(EstablishedTunnel {
-                                sink: ClosableSink { close: keep_open },
-                                local_ip: "10.66.0.2".parse().unwrap(),
-                                prefix: 24,
-                                gateway: "10.66.0.1".parse().unwrap(),
-                                ipv6: None,
-                            })
                         })
                         .await
                 }
@@ -1815,19 +1819,22 @@ async fn supervisor_failover_rotates_on_drain() {
                 let keep_open = Arc::clone(&keep_open);
                 async move {
                     rotation
-                        .dial(|idx| async move {
+                        .dial(|idx| {
                             let _ = used_tx.send(idx);
-                            Ok::<_, SdkError>(EstablishedTunnel {
-                                // Exit 0 drains immediately; exit 1 never drains.
-                                sink: DrainingSink {
-                                    close: Arc::clone(&keep_open),
-                                    drain_rx: make_drain_rx(idx == 0),
-                                },
-                                local_ip: "10.66.0.2".parse().unwrap(),
-                                prefix: 24,
-                                gateway: "10.66.0.1".parse().unwrap(),
-                                ipv6: None,
-                            })
+                            let close = Arc::clone(&keep_open);
+                            async move {
+                                Ok(EstablishedTunnel {
+                                    // Exit 0 drains immediately; exit 1 never drains.
+                                    sink: DrainingSink {
+                                        close,
+                                        drain_rx: make_drain_rx(idx == 0),
+                                    },
+                                    local_ip: "10.66.0.2".parse().unwrap(),
+                                    prefix: 24,
+                                    gateway: "10.66.0.1".parse().unwrap(),
+                                    ipv6: None,
+                                })
+                            }
                         })
                         .await
                 }
@@ -1896,23 +1903,27 @@ async fn supervisor_failover_sticks_with_a_working_exit_across_a_drop() {
                 let close_tx = close_tx.clone();
                 async move {
                     rotation
-                        .dial(|idx| async move {
-                            if idx != 0 {
-                                return Err(SdkError::NoMultihopExit);
+                        .dial(|idx| {
+                            let used_tx = used_tx.clone();
+                            let close_tx = close_tx.clone();
+                            async move {
+                                if idx != 0 {
+                                    return Err(SdkError::NoMultihopExit);
+                                }
+                                // Exit 0 works: hand the test a fresh close
+                                // handle for this session so it can drop it,
+                                // and report the idx used.
+                                let close = Arc::new(tokio::sync::Notify::new());
+                                let _ = close_tx.send(Arc::clone(&close));
+                                let _ = used_tx.send(idx);
+                                Ok(EstablishedTunnel {
+                                    sink: ClosableSink { close },
+                                    local_ip: "10.66.0.2".parse().unwrap(),
+                                    prefix: 24,
+                                    gateway: "10.66.0.1".parse().unwrap(),
+                                    ipv6: None,
+                                })
                             }
-                            // Exit 0 works: hand the test a fresh close handle
-                            // for this session so it can drop it, and report
-                            // the idx used.
-                            let close = Arc::new(tokio::sync::Notify::new());
-                            let _ = close_tx.send(Arc::clone(&close));
-                            let _ = used_tx.send(idx);
-                            Ok(EstablishedTunnel {
-                                sink: ClosableSink { close },
-                                local_ip: "10.66.0.2".parse().unwrap(),
-                                prefix: 24,
-                                gateway: "10.66.0.1".parse().unwrap(),
-                                ipv6: None,
-                            })
                         })
                         .await
                 }
@@ -1984,20 +1995,24 @@ async fn supervisor_failover_moves_to_the_next_exit_on_an_exhaustion_refusal() {
                 let keep_open = Arc::clone(&keep_open);
                 async move {
                     rotation
-                        .dial(|idx| async move {
-                            if idx == 0 {
-                                return Err(SdkError::Multihop(MultihopError::Setup(
-                                    SetupError::IpExhausted,
-                                )));
+                        .dial(|idx| {
+                            let ok_tx = ok_tx.clone();
+                            let keep_open = Arc::clone(&keep_open);
+                            async move {
+                                if idx == 0 {
+                                    return Err(SdkError::Multihop(MultihopError::Setup(
+                                        SetupError::IpExhausted,
+                                    )));
+                                }
+                                let _ = ok_tx.send(idx);
+                                Ok(EstablishedTunnel {
+                                    sink: ClosableSink { close: keep_open },
+                                    local_ip: "10.66.0.2".parse().unwrap(),
+                                    prefix: 24,
+                                    gateway: "10.66.0.1".parse().unwrap(),
+                                    ipv6: None,
+                                })
                             }
-                            let _ = ok_tx.send(idx);
-                            Ok(EstablishedTunnel {
-                                sink: ClosableSink { close: keep_open },
-                                local_ip: "10.66.0.2".parse().unwrap(),
-                                prefix: 24,
-                                gateway: "10.66.0.1".parse().unwrap(),
-                                ipv6: None,
-                            })
                         })
                         .await
                 }
@@ -2022,8 +2037,8 @@ async fn supervisor_failover_moves_to_the_next_exit_on_an_exhaustion_refusal() {
 /// the order of its dials.
 struct ScriptedFailover {
     task: tokio::task::JoinHandle<()>,
-    /// The candidate of each dial, in order.
-    dialed: tokio::sync::mpsc::UnboundedReceiver<usize>,
+    /// The candidate of each dial and the instant it started, in order.
+    dialed: tokio::sync::mpsc::UnboundedReceiver<(usize, tokio::time::Instant)>,
     /// The close handle of each session that came up.
     sessions: tokio::sync::mpsc::UnboundedReceiver<Arc<tokio::sync::Notify>>,
     _state: tokio::sync::watch::Receiver<ConnectionState>,
@@ -2036,11 +2051,29 @@ async fn scripted_failover(
     rotation: crate::rotation::SharedRotation,
     script: &'static [bool],
 ) -> ScriptedFailover {
+    answering_failover(rotation, move |n, _| {
+        if script.get(n).copied().unwrap_or(true) {
+            Ok(())
+        } else {
+            Err(SdkError::NoMultihopExit)
+        }
+    })
+    .await
+}
+
+/// The closure of `start_proxy_supervised_failover` over `rotation`, where
+/// `answer` decides each dial from its rank (from 0) and its candidate.
+async fn answering_failover(
+    rotation: crate::rotation::SharedRotation,
+    answer: impl Fn(usize, usize) -> Result<(), SdkError> + Send + Sync + 'static,
+) -> ScriptedFailover {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let socks_listener = socks_only_listeners().await;
     let (state_tx, state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
-    let (dialed_tx, dialed) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let (dialed_tx, dialed) =
+        tokio::sync::mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+    let answer = Arc::new(answer);
     let (sessions_tx, sessions) =
         tokio::sync::mpsc::unbounded_channel::<Arc<tokio::sync::Notify>>();
     let dials = Arc::new(AtomicUsize::new(0));
@@ -2072,23 +2105,26 @@ async fn scripted_failover(
                 let dialed_tx = dialed_tx.clone();
                 let sessions_tx = sessions_tx.clone();
                 let dials = Arc::clone(&dials);
+                let answer = Arc::clone(&answer);
                 async move {
                     rotation
-                        .dial(|idx| async move {
+                        .dial(|idx| {
                             let n = dials.fetch_add(1, Ordering::SeqCst);
-                            let _ = dialed_tx.send(idx);
-                            if !script.get(n).copied().unwrap_or(true) {
-                                return Err(SdkError::NoMultihopExit);
+                            let _ = dialed_tx.send((idx, tokio::time::Instant::now()));
+                            let answered = answer(n, idx);
+                            let sessions_tx = sessions_tx.clone();
+                            async move {
+                                answered?;
+                                let close = Arc::new(tokio::sync::Notify::new());
+                                let _ = sessions_tx.send(Arc::clone(&close));
+                                Ok(EstablishedTunnel {
+                                    sink: ClosableSink { close },
+                                    local_ip: "10.66.0.2".parse().unwrap(),
+                                    prefix: 24,
+                                    gateway: "10.66.0.1".parse().unwrap(),
+                                    ipv6: None,
+                                })
                             }
-                            let close = Arc::new(tokio::sync::Notify::new());
-                            let _ = sessions_tx.send(Arc::clone(&close));
-                            Ok(EstablishedTunnel {
-                                sink: ClosableSink { close },
-                                local_ip: "10.66.0.2".parse().unwrap(),
-                                prefix: 24,
-                                gateway: "10.66.0.1".parse().unwrap(),
-                                ipv6: None,
-                            })
                         })
                         .await
                 }
@@ -2111,7 +2147,7 @@ async fn scripted_failover(
 async fn next_dials(run: &mut ScriptedFailover, count: usize) -> Vec<usize> {
     let mut order = Vec::new();
     for _ in 0..count {
-        let idx = tokio::time::timeout(std::time::Duration::from_secs(10), run.dialed.recv())
+        let (idx, _) = tokio::time::timeout(std::time::Duration::from_secs(10), run.dialed.recv())
             .await
             .expect("the next dial came at the redial pace")
             .expect("the supervisor is running");
@@ -2120,27 +2156,202 @@ async fn next_dials(run: &mut ScriptedFailover, count: usize) -> Vec<usize> {
     order
 }
 
-/// The list holds one candidate (one exit asked for) and its exit restarts:
-/// the session drops and the node refuses two redials while it is down. The
-/// candidate is set aside and stays the one dialed, at the supervisor's redial
-/// pace: being set aside orders candidates, it never delays a dial.
-#[tokio::test(flavor = "multi_thread")]
-async fn supervisor_failover_redials_its_only_candidate_while_its_exit_restarts() {
-    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16]]);
-    let mut run = scripted_failover(rotation, &[true, false, false, true]).await;
-
-    assert_eq!(next_dials(&mut run, 1).await, vec![0]);
-    let session = run.sessions.recv().await.expect("the first session");
-    session.notify_one();
-    assert_eq!(
-        next_dials(&mut run, 3).await,
-        vec![0, 0, 0],
-        "two refused redials, then the one that connects, all on the only candidate"
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(10), run.sessions.recv())
+/// Waits for the next session of `run`, and returns it with the dials made
+/// since the last read, each with the time it started after `since`. Twenty
+/// seconds bound the wait: four times the grace an exit that restarts gets.
+async fn dials_until_the_next_session(
+    run: &mut ScriptedFailover,
+    since: tokio::time::Instant,
+) -> (Arc<tokio::sync::Notify>, Vec<(usize, Duration)>) {
+    let session = tokio::time::timeout(Duration::from_secs(20), run.sessions.recv())
         .await
-        .expect("the session came back in time")
-        .expect("the second session");
+        .expect("a session came up in time")
+        .expect("the supervisor is running");
+    let mut dials = Vec::new();
+    while let Ok((idx, at)) = run.dialed.try_recv() {
+        dials.push((idx, at.saturating_duration_since(since)));
+    }
+    (session, dials)
+}
+
+/// A failover over `exits` where the first candidate refuses every dial until
+/// the instant the test writes in the handle returned with it, and the others
+/// always answer.
+async fn failover_whose_first_exit_can_be_down(
+    exits: Vec<[u8; 16]>,
+) -> (
+    ScriptedFailover,
+    Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+) {
+    let down_until = Arc::new(std::sync::Mutex::new(None::<tokio::time::Instant>));
+    let rotation = crate::rotation::SharedRotation::new(exits);
+    let run = answering_failover(rotation, {
+        let down_until = Arc::clone(&down_until);
+        move |_, idx| {
+            let down = idx == 0
+                && down_until
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|until| tokio::time::Instant::now() < until);
+            if down {
+                Err(SdkError::NoMultihopExit)
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await;
+    (run, down_until)
+}
+
+/// The exit that carries the session restarts: it closes the session and
+/// refuses every dial for a second and a half. Another exit of the list
+/// answers the whole time, and the client stays where it was: every redial
+/// goes to the exit that carried the session, and the session comes back on
+/// it. The fifth redial starts 1.75 s after the first at the earliest, so
+/// whatever the schedule draws, one of them finds the exit back.
+#[tokio::test(start_paused = true)]
+async fn supervisor_failover_stays_on_its_exit_across_a_restart_shorter_than_the_grace() {
+    let restart = Duration::from_millis(1500);
+    let (mut run, down_until) = failover_whose_first_exit_can_be_down(vec![[0; 16], [1; 16]]).await;
+    let started = tokio::time::Instant::now();
+    let (session, first) = dials_until_the_next_session(&mut run, started).await;
+    assert_eq!(first, vec![(0, Duration::ZERO)]);
+
+    let ended = tokio::time::Instant::now();
+    *down_until.lock().unwrap() = Some(ended + restart);
+    session.notify_one();
+    let (_session, redials) = dials_until_the_next_session(&mut run, ended).await;
+
+    assert!(
+        redials.iter().all(|&(idx, _)| idx == 0),
+        "the other exit was dialed while the first restarted: {redials:?}"
+    );
+    assert!(
+        redials.len() >= 2,
+        "a refused redial, then the one that connects: {redials:?}"
+    );
+    let (_, back) = redials[redials.len() - 1];
+    assert!(
+        back >= restart && back < crate::rotation::RESTART_GRACE,
+        "back on the exit once it answers again, {back:?} after the session ended"
+    );
+    run.task.abort();
+}
+
+/// The exit that carried the session is gone for good and refuses every dial.
+/// It is redialed for the grace an exit that restarts gets, and the next exit
+/// of the list is dialed when that grace is over, without a pause of its own
+/// beyond the first step of the redial schedule.
+#[tokio::test(start_paused = true)]
+async fn supervisor_failover_moves_to_the_next_exit_when_a_refusal_outlasts_the_grace() {
+    let grace = crate::rotation::RESTART_GRACE;
+    let (mut run, down_until) = failover_whose_first_exit_can_be_down(vec![[0; 16], [1; 16]]).await;
+    let started = tokio::time::Instant::now();
+    let (session, _) = dials_until_the_next_session(&mut run, started).await;
+
+    let ended = tokio::time::Instant::now();
+    *down_until.lock().unwrap() = Some(ended + Duration::from_secs(3600));
+    session.notify_one();
+    let (_session, redials) = dials_until_the_next_session(&mut run, ended).await;
+
+    let (moved, kept) = redials.split_last().expect("the session came from a dial");
+    assert!(
+        kept.len() >= 2 && kept.iter().all(|&(idx, _)| idx == 0),
+        "the exit that carried the session is redialed through the grace: {redials:?}"
+    );
+    assert!(
+        kept.iter().all(|&(_, at)| at <= grace),
+        "no redial of that exit starts past the grace: {redials:?}"
+    );
+    let &(idx, at) = moved;
+    assert_eq!(idx, 1, "then the next exit of the list: {redials:?}");
+    assert!(
+        at >= grace && at <= grace + warren_transport::redial_policy::REDIAL_BACKOFF.base,
+        "dialed when the grace is over, {at:?} after the session ended"
+    );
+    run.task.abort();
+}
+
+/// An exit that never carried a session of this client gets no grace: its
+/// first refusal sends the dial to the next exit of the list.
+#[tokio::test(start_paused = true)]
+async fn supervisor_failover_gives_no_grace_to_an_exit_that_carried_no_session() {
+    let (mut run, down_until) = failover_whose_first_exit_can_be_down(vec![[0; 16], [1; 16]]).await;
+    let started = tokio::time::Instant::now();
+    *down_until.lock().unwrap() = Some(started + Duration::from_secs(3600));
+    let (_session, dials) = dials_until_the_next_session(&mut run, started).await;
+    assert_eq!(dials, vec![(0, Duration::ZERO), (1, Duration::ZERO)]);
+    run.task.abort();
+}
+
+/// The exit that carried the session answers its redial with a refusal that
+/// asks for another exit (it drains, its address pool is exhausted). That is
+/// no restart: the next exit is dialed at once, with no grace.
+#[tokio::test(start_paused = true)]
+async fn supervisor_failover_gives_no_grace_to_a_refusal_that_asks_for_another_exit() {
+    use warren_transport::{MultihopError, SetupError};
+
+    let rotation = crate::rotation::SharedRotation::new(vec![[0; 16], [1; 16]]);
+    // Dial 0 carries the first session on exit 0; from then on exit 0 refuses.
+    let mut run = answering_failover(rotation, |n, idx| {
+        if n > 0 && idx == 0 {
+            Err(SdkError::Multihop(MultihopError::Setup(
+                SetupError::IpExhausted,
+            )))
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    let started = tokio::time::Instant::now();
+    let (session, _) = dials_until_the_next_session(&mut run, started).await;
+
+    let ended = tokio::time::Instant::now();
+    session.notify_one();
+    let (_session, redials) = dials_until_the_next_session(&mut run, ended).await;
+
+    let order: Vec<usize> = redials.iter().map(|&(idx, _)| idx).collect();
+    assert_eq!(order, vec![0, 1], "one refusal, then the next exit");
+    let (_, at) = redials[1];
+    assert!(
+        at <= warren_transport::redial_policy::REDIAL_BACKOFF.base,
+        "dialed at the redial pace, {at:?} after the session ended"
+    );
+    run.task.abort();
+}
+
+/// The list holds one candidate (one exit asked for) and its exit is down for
+/// eight seconds, longer than the grace. The candidate is then set aside and
+/// stays the one dialed, at the supervisor's redial pace: being set aside
+/// orders candidates, it never delays a dial.
+#[tokio::test(start_paused = true)]
+async fn supervisor_failover_redials_its_only_candidate_while_its_exit_is_down() {
+    let down = Duration::from_secs(8);
+    let grace = crate::rotation::RESTART_GRACE;
+    let (mut run, down_until) = failover_whose_first_exit_can_be_down(vec![[0; 16]]).await;
+    let started = tokio::time::Instant::now();
+    let (session, _) = dials_until_the_next_session(&mut run, started).await;
+
+    let ended = tokio::time::Instant::now();
+    *down_until.lock().unwrap() = Some(ended + down);
+    session.notify_one();
+    let (_session, redials) = dials_until_the_next_session(&mut run, ended).await;
+
+    assert!(
+        redials.iter().all(|&(idx, _)| idx == 0),
+        "the only candidate: {redials:?}"
+    );
+    let past_the_grace = redials.iter().filter(|&&(_, at)| at > grace).count();
+    assert!(
+        past_the_grace >= 2,
+        "set aside when the grace ended, and still dialed until it answers: {redials:?}"
+    );
+    let (_, back) = redials[redials.len() - 1];
+    assert!(
+        back >= down && back <= down + grace,
+        "back at the redial pace once the exit answers, {back:?} after the session ended"
+    );
     run.task.abort();
 }
 

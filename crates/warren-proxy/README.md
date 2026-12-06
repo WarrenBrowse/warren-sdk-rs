@@ -60,7 +60,7 @@ ignored while the operator believed it applied.
 | `WARREN_SOCKS_LISTEN` | `127.0.0.1:1080` | SOCKS5 listener. Anything that reaches the port and knows the password egresses as your account, and the password crosses the network in clear (RFC 1929 and Basic carry it that way), so keep a non-loopback bind on a network you control |
 | `WARREN_HTTP_LISTEN` | off | HTTP proxy listener: CONNECT tunnels, and plain `http://` requests forwarded one per connection |
 | `WARREN_HEALTH_LISTEN` | `127.0.0.1:9999` | liveness endpoint: `/healthz` (200 only when Connected AND egress verified for the CURRENT epoch: a reconnect clears the proof until a fresh probe passes), `/state`, `/port`; `off`, `none` or empty disables it, and `warren-proxy healthcheck` then exits 0, which also makes the image's `HEALTHCHECK` a no-op: the runtime can no longer tell a wedged daemon from a healthy one |
-| `WARREN_EXITS` | all exits | priority list of `cc` or `cc/city` (e.g. `de, se/stockholm`); failover tries them in order |
+| `WARREN_EXITS` | all exits | priority list of `cc` or `cc/city` (e.g. `de, se/stockholm`); failover tries them in order, and a session stays on its exit while that exit restarts (it moves to the next one when its exit still refuses after 5 s) |
 | `WARREN_CIRCUIT` | `single` | `single` (direct to exit) or `multi` (entry relay then exit, never a direct dial: each exit is offered through up to two entry relays of another country, picked in the whole fleet whatever `WARREN_EXITS` selects, and an exit no relay may front is left out) |
 | `WARREN_DNS_SERVER` | exit forwarder | IPv4 resolver queried over the tunnel (needed for `dns_disabled` exits) |
 | `WARREN_CONNECT_TIMEOUT` | `90` | seconds allowed for first Connected + verified egress |

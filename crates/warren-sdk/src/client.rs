@@ -1669,6 +1669,12 @@ impl<T: HttpTransport> WarrenClient<T> {
     /// rebuilt on the circuit that carried it. A drain takes every circuit of
     /// the draining exit out together, and they are dialed in turn from there.
     ///
+    /// An exit that restarts keeps its session: the circuit that carried the
+    /// last session is redialed for up to 5 s from its first redial, and only
+    /// then does a failed redial send the datapath to the next circuit. A
+    /// refusal that asks for another exit or carries the drain code moves on
+    /// at once.
+    ///
     /// # Errors
     ///
     /// [`SdkError::NoMultihopExit`] if `circuits` is empty; [`SdkError::Proxy`]
@@ -1723,16 +1729,15 @@ impl<T: HttpTransport> WarrenClient<T> {
                 let rtt_cache = Arc::clone(&rtt_cache);
                 async move {
                     rotation
-                        .dial(|idx| async move {
+                        .dial(|idx| {
                             establish_multihop(
-                                auth,
+                                auth.clone(),
                                 &exits[idx],
                                 auto_local_ip,
                                 wants_ipv6,
-                                transport_config,
-                                rtt_cache,
+                                transport_config.clone(),
+                                Arc::clone(&rtt_cache),
                             )
-                            .await
                         })
                         .await
                 }
@@ -1853,17 +1858,16 @@ impl<T: HttpTransport> WarrenClient<T> {
                 let rtt_cache = Arc::clone(&rtt_cache);
                 async move {
                     rotation
-                        .dial(|idx| async move {
+                        .dial(|idx| {
                             establish_multihop_with_bypass(
-                                auth,
+                                auth.clone(),
                                 &exits[idx],
                                 auto_local_ip,
                                 wants_ipv6,
-                                transport_config,
-                                rtt_cache,
+                                transport_config.clone(),
+                                Arc::clone(&rtt_cache),
                                 socket_bypass,
                             )
-                            .await
                         })
                         .await
                 }

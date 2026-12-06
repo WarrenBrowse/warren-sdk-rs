@@ -78,7 +78,7 @@ Shared with the other headless daemons:
 | variable | default | meaning |
 |---|---|---|
 | `WARREN_MNEMONIC` / `WARREN_MNEMONIC_FILE` | required by `run` | the account recovery phrase; the file variant wins and is what containers should use. The subcommands that only write files need no account |
-| `WARREN_EXITS` | all exits | priority list of `cc` or `cc/city` (e.g. `de, se/stockholm`); failover tries them in order |
+| `WARREN_EXITS` | all exits | priority list of `cc` or `cc/city` (e.g. `de, se/stockholm`); failover tries them in order, and a session stays on its exit while that exit restarts (it moves to the next one when its exit still refuses after 5 s) |
 | `WARREN_CIRCUIT` | `single` | `single` (direct to exit) or `multi` (entry relay then exit, never a direct dial: each exit is offered through up to two entry relays of another country, picked in the whole fleet whatever `WARREN_EXITS` selects, and an exit no relay may front is left out) |
 | `WARREN_DNS_SERVER` | `10.66.0.1` | the resolver written into client configurations. Any other value also keeps `dns_disabled` exits in the rotation; `off` writes no `DNS` line |
 | `WARREN_CONNECT_TIMEOUT` | `90` | seconds allowed for the first `Connected`, and the budget the first egress proof is retried within |

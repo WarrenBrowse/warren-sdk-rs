@@ -73,6 +73,27 @@ the pre-release `0.0.x` line.
   session that ends is redialed on the exit that carried it, and a list
   where every candidate failed keeps turning.
 
+- A failover datapath now stays on its exit while that exit restarts. An
+  exit that restarts closes its sessions and refuses dials until it listens
+  again, and the first refused redial sent a list of several exits to the
+  next one, where the session stayed. The circuit that carried the last
+  session is now redialed, at the redial pace, for 5 s from its first redial
+  (`RESTART_GRACE`) before a failed redial counts against it, and the next
+  candidate is dialed at once when that grace is over. A candidate that
+  never carried a session gets no grace, nor does a refusal that stops the
+  datapath, asks for another exit or carries the drain code, and a node that
+  answers nothing still gets one dial. Measured on the bench exits on
+  2026-12-06 with `WARREN_EXITS=de,fi`, `single`, this build beside `main`:
+  across 5 clean restarts of the DE exit the session is back on DE in 0.63
+  to 0.68 s, as a list of one exit is (`main`: on FI in 0.10 to 0.12 s, and
+  it stays there); across 5 stops of the DE exit's service with its host up
+  the session is on FI 5.4 to 8.2 s later and stays there (`main`: 0.05 to
+  0.11 s), the longer ones being the stops where the exit process took 2 s
+  to end and the redial then in flight held for its 5 s handshake timeout;
+  after a kill of the exit nothing changes (back on DE 0.10 to 0.16 s after
+  the loss is noticed). A `multi` circuit whose relay starts refusing is
+  back through its second relay 5.2 s after the loss is noticed, as before.
+
 ### Security
 
 - `WARREN_CIRCUIT=multi` now dials an entry relay. The headless daemons

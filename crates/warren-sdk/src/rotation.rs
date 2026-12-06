@@ -5,16 +5,50 @@
 //! for a reason of its own (a relay that does not answer this host, a system
 //! VPN that keeps its node's address for its own daemon) while another reaches
 //! the exit, so the candidates of one exit are judged one by one, and an exit
-//! that announces it is leaving takes all of them with it.
+//! that announces it is leaving takes all of them with it. An exit that
+//! restarts keeps its session: the candidate that carried it is redialed for
+//! [`RESTART_GRACE`] before anything counts against it.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// The clock of the redial pauses, so an instant read here and a pause slept
+// on it agree.
+use tokio::time::Instant;
+use warren_transport::Retryability;
+
+use crate::error::SdkError;
+
+/// How long the candidate that carried the last session keeps being redialed,
+/// counted from the first redial that follows that session, before a failed
+/// redial counts against it.
+///
+/// An exit that restarts closes its sessions and refuses dials until it
+/// listens again. A first refusal that counted would move the session to the
+/// next exit of the list, where it would stay. The price is paid when the
+/// exit stays down while its host keeps refusing: the next exit of the list
+/// is dialed when the grace ends, or when the redial then in flight returns
+/// (5.4 to 8.2 s after the session ended on the bench exits, 5 stops, where a
+/// first refusal that counted took 0.1 s).
+///
+/// Basis, measured on 2026-12-06: an exit of the build the fleets run listens
+/// again 0.6 to 1.8 s after its stop signal, 3.2 s when it cannot reach the
+/// API, and a session is back on a bench exit 0.6 to 0.8 s after its clean
+/// restart. A later exit build is ready 0.16 s after a kill: once the fleets
+/// run it, redo that measure and bring the grace down to about 2 s.
+///
+/// No longer than the default UDP handshake timeout of a dial (5 s): a node
+/// that answers nothing then fails its first redial at or past the grace, and
+/// is dialed once. Under a shorter timeout it is dialed again inside the
+/// grace.
+pub(crate) const RESTART_GRACE: Duration = Duration::from_secs(5);
 
 /// Which candidate a failover datapath dials next, and what it remembers of
 /// the ones that did not answer.
 ///
 /// - A candidate that carried a session is dialed again when that session
-///   ends, so the egress and the circuit stay where they are.
+///   ends, so the egress and the circuit stay where they are, and it keeps
+///   being redialed for [`RESTART_GRACE`] while its exit restarts.
 /// - A candidate that fails to connect is set aside for the TTL, and the
 ///   first candidate of the list not set aside is dialed.
 /// - With every candidate set aside, the one that has waited longest is
@@ -102,6 +136,16 @@ impl Rotation {
     }
 }
 
+/// Whether a failed redial is one an exit that restarts would cause.
+///
+/// A close with the drain code during setup keeps the verdict of a transient
+/// failure, so that an entry relay's word never chooses which exits are
+/// avoided. Here it only ends the grace of the circuit it was dialed on,
+/// which a relay that answers nothing ends just as well.
+fn may_be_a_restart(refusal: &SdkError) -> bool {
+    refusal.retryability() == Retryability::RetrySameTarget && !refusal.is_drain_refusal()
+}
+
 /// A [`Rotation`] shared between the connect closure of a supervised datapath
 /// and its drain hook.
 #[derive(Clone)]
@@ -113,20 +157,51 @@ impl SharedRotation {
         Self(Arc::new(Mutex::new(Rotation::new(exits))))
     }
 
-    /// One dial: runs `dial` on the candidate the rotation picks and records
-    /// whether it connected.
-    pub(crate) async fn dial<T, E, Fut>(&self, dial: impl FnOnce(usize) -> Fut) -> Result<T, E>
+    /// Runs `dial` on the candidate the rotation picks and records whether it
+    /// connected.
+    ///
+    /// The candidate that carried the last session is dialed again, at the
+    /// redial pace, while its dials fail inside [`RESTART_GRACE`]: an exit
+    /// that restarts refuses for less than that, and a node that answers
+    /// nothing holds its first dial as long. A refusal that stops the
+    /// datapath, asks for another exit or carries the drain code is no
+    /// restart, and is handed back at once. Any other candidate is dialed
+    /// once.
+    ///
+    /// The supervisor's wake does not cut a pause of the grace short: a
+    /// redial it asks for waits for the pause in progress, 4 s at most.
+    pub(crate) async fn dial<T, Fut>(
+        &self,
+        mut dial: impl FnMut(usize) -> Fut,
+    ) -> Result<T, SdkError>
     where
-        Fut: std::future::Future<Output = Result<T, E>>,
+        Fut: std::future::Future<Output = Result<T, SdkError>>,
     {
-        let idx = self.lock().pick_at(Instant::now());
-        let dialed = dial(idx).await;
-        let mut rotation = self.lock();
-        match dialed {
-            Ok(_) => rotation.connected(idx),
-            Err(_) => rotation.failed_at(idx, Instant::now()),
+        let started = Instant::now();
+        let (idx, carried) = {
+            let mut rotation = self.lock();
+            let idx = rotation.pick_at(started);
+            (idx, rotation.held == Some(idx))
+        };
+        let grace_ends = started + RESTART_GRACE;
+        let mut pace = warren_transport::redial_policy::REDIAL_BACKOFF.forever();
+        loop {
+            let dialed = dial(idx).await;
+            let now = Instant::now();
+            let restarting =
+                carried && now < grace_ends && matches!(&dialed, Err(e) if may_be_a_restart(e));
+            if restarting {
+                // The last redial starts when the grace ends, never later.
+                tokio::time::sleep(pace.next_delay().min(grace_ends - now)).await;
+                continue;
+            }
+            let mut rotation = self.lock();
+            match dialed {
+                Ok(_) => rotation.connected(idx),
+                Err(_) => rotation.failed_at(idx, now),
+            }
+            return dialed;
         }
-        dialed
     }
 
     /// The exit of the last dial is to be left (it drains, it refused the
@@ -335,16 +410,112 @@ mod tests {
     #[tokio::test]
     async fn a_shared_rotation_records_each_dial_and_hands_its_outcome_back() {
         let rotation = SharedRotation::new(vec![A, B]);
-        let refused: Result<(), &str> = rotation
-            .dial(|idx| async move { Err(["a", "b"][idx]) })
+        let refused: Result<usize, SdkError> = rotation
+            .dial(|idx| async move {
+                assert_eq!(idx, 0, "the first candidate of the list");
+                Err(SdkError::NoMultihopExit)
+            })
             .await;
-        assert_eq!(refused, Err("a"));
-        let carried: Result<usize, &str> = rotation.dial(|idx| async move { Ok(idx) }).await;
-        assert_eq!(carried, Ok(1), "the failed candidate is passed");
-        let again: Result<usize, &str> = rotation.dial(|idx| async move { Ok(idx) }).await;
-        assert_eq!(again, Ok(1), "the candidate that connected is kept");
+        assert!(matches!(refused, Err(SdkError::NoMultihopExit)));
+        let carried = rotation.dial(|idx| async move { Ok(idx) }).await;
+        assert!(
+            matches!(carried, Ok(1)),
+            "the failed candidate is passed: {carried:?}"
+        );
+        let again = rotation.dial(|idx| async move { Ok(idx) }).await;
+        assert!(
+            matches!(again, Ok(1)),
+            "the candidate that connected is kept: {again:?}"
+        );
         rotation.leave_exit();
-        let moved: Result<usize, &str> = rotation.dial(|idx| async move { Ok(idx) }).await;
-        assert_eq!(moved, Ok(0), "B is left, A has waited longest");
+        let moved = rotation.dial(|idx| async move { Ok(idx) }).await;
+        assert!(
+            matches!(moved, Ok(0)),
+            "B is left, A has waited longest: {moved:?}"
+        );
+    }
+
+    /// A rotation over A then B whose last session was carried by A.
+    async fn rotation_that_carried_a_session_on_a() -> SharedRotation {
+        let rotation = SharedRotation::new(vec![A, B]);
+        let carried = rotation.dial(|idx| async move { Ok(idx) }).await;
+        assert!(matches!(carried, Ok(0)), "{carried:?}");
+        rotation
+    }
+
+    /// What a node answers a dial it refuses.
+    type Refusal = fn() -> SdkError;
+
+    /// The candidates of each dial `rotation` makes in one call that every
+    /// candidate answers with `refusal`, after `held` of waiting.
+    async fn dials_refused_with(
+        rotation: &SharedRotation,
+        held: Duration,
+        refusal: Refusal,
+    ) -> Vec<usize> {
+        let dialed = Mutex::new(Vec::new());
+        let refused: Result<(), SdkError> = rotation
+            .dial(|idx| {
+                dialed.lock().unwrap().push(idx);
+                async move {
+                    tokio::time::sleep(held).await;
+                    Err(refusal())
+                }
+            })
+            .await;
+        assert!(refused.is_err());
+        dialed.into_inner().unwrap()
+    }
+
+    fn drain_close_during_setup() -> SdkError {
+        SdkError::Multihop(warren_transport::MultihopError::SetupClosed(
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: quinn::VarInt::from_u32(warrenguard_multihop::WARREN_MH_DRAINING),
+                reason: bytes::Bytes::new(),
+            }),
+        ))
+    }
+
+    /// Three refusals no restart causes, each answered at once by the exit
+    /// that carried the session: the account is refused, the exit asks for
+    /// another one, the node closes the setup with the drain code. None is
+    /// redialed, and the next dial goes to the next candidate.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_no_restart_causes_ends_the_grace_at_once() {
+        let refusals: [(&str, Refusal); 3] = [
+            ("the account is refused", || {
+                SdkError::Api(warren_api::ClientError::NotSubscribed)
+            }),
+            ("the exit asks for another one", || {
+                SdkError::Multihop(warren_transport::MultihopError::Setup(
+                    warren_transport::SetupError::IpExhausted,
+                ))
+            }),
+            ("a drain close during setup", drain_close_during_setup),
+        ];
+        for (case, refusal) in refusals {
+            let rotation = rotation_that_carried_a_session_on_a().await;
+            assert_eq!(
+                dials_refused_with(&rotation, Duration::ZERO, refusal).await,
+                vec![0],
+                "{case}"
+            );
+            let next = rotation.dial(|idx| async move { Ok(idx) }).await;
+            assert!(matches!(next, Ok(1)), "{case}: {next:?}");
+        }
+    }
+
+    /// The node that carried the session answers nothing: its redial holds
+    /// until the handshake times out, as long as the grace. It is dialed
+    /// once.
+    #[tokio::test(start_paused = true)]
+    async fn a_redial_that_holds_for_the_whole_grace_is_not_repeated() {
+        let rotation = rotation_that_carried_a_session_on_a().await;
+        assert_eq!(
+            dials_refused_with(&rotation, RESTART_GRACE, || SdkError::NoMultihopExit).await,
+            vec![0]
+        );
+        let next = rotation.dial(|idx| async move { Ok(idx) }).await;
+        assert!(matches!(next, Ok(1)), "{next:?}");
     }
 }
