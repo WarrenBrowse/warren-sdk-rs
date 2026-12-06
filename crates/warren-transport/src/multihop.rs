@@ -3041,6 +3041,11 @@ mod policy_tests {
             "a request naming the wallet tells the exit the session's account: never by default"
         );
         assert_eq!(
+            MultihopClientTunnel::new(key.clone()).admission,
+            SessionAdmission::default(),
+            "the tunnel's default is the engine's own, so the two cannot drift apart"
+        );
+        assert_eq!(
             MultihopClientTunnel::new(key)
                 .with_session_admission(SessionAdmission::TokensOrWallet)
                 .admission,
