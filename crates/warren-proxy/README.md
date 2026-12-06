@@ -120,11 +120,17 @@ password gets the same refusal as any other, and nothing is forwarded for it.
   it routes that node outside its tunnel and its firewall passes it for root
   alone, so another process on the host gets no answer from that node, as an
   exit or as an entry relay (measured 2026-12-05). A `single` proxy whose
-  `WARREN_EXITS` names only that exit stays in `Connecting`: leave the list
-  free (failover moves to an exit that answers), pick another exit, or use
-  `multi`, which reaches that exit through an entry relay and has a second
-  relay for an exit whose first relay is that node. On Linux the app carries
-  the dial inside its tunnel and the node answers.
+  `WARREN_EXITS` names only that exit stays in `Connecting`: pick another
+  exit, or use `multi`, which reaches that exit through an entry relay. On
+  Linux the app carries the dial inside its tunnel and the node answers.
+- A node that answers nothing (the one above, or a host that is down) holds
+  a dial until the system gives up its TCP connect (75 s measured on macOS,
+  about 130 s on Linux), and only then is the next candidate of the list
+  dialed: the next exit of a `single` list, the second relay of a `multi`
+  circuit. A daemon whose list starts on such a node spends its first-connect
+  budget there and exits 1 at the default `WARREN_CONNECT_TIMEOUT` of 90: set
+  it to 240 on such a host (measured 2026-12-06 on Linux). A node that
+  refuses the dial costs 5 s at most.
 
 ## Live validation record
 
