@@ -1255,7 +1255,8 @@ impl<T: HttpTransport> WarrenClient<T> {
     }
 
     /// Starts the PRIVILEGED TUN datapath over a multihop tunnel to `exit`: opens
-    /// a kernel TUN device named `tun_name`, installs the split-default routing,
+    /// a kernel TUN device named `tun_name` (an empty name lets macOS pick one,
+    /// and opens `warrensdk0` on Linux), installs the split-default routing,
     /// the OS killswitch and the DNS push, and forwards raw IP packets between the
     /// device and the sealed tunnel. This is the one-call entry for full-OS
     /// capture, the privileged analogue of [`Self::start_proxy`].
@@ -1340,6 +1341,10 @@ impl<T: HttpTransport> WarrenClient<T> {
         let ipv6 = session.assigned_ipv6();
         let mtu = u16::try_from(session.max_inner_payload())
             .unwrap_or(warrenguard_config::TUNNEL_INITIAL_MTU);
+        // Linux binds the device to the name asked for and never reads the
+        // kernel's pick back, so an empty name opens the SDK's default one.
+        #[cfg(target_os = "linux")]
+        let tun_name = crate::tun_setup::linux_tun_name(tun_name);
         let device = warren_tun::device::open_tun(tun_name).map_err(SdkError::Tun)?;
         // The kernel assigns the interface name on macOS (the requested `tun_name`
         // may be empty), so read it back; on Linux the name is what we asked for.

@@ -9,6 +9,14 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- `start_tun_multihop` on Linux opens the device as `warrensdk0` when it is
+  asked for no name. The system-VPN daemon asks for none so the OS picks
+  one, which macOS reads back; Linux binds the device to the name asked for
+  and the kernel's pick for an empty one was never read back, so the address,
+  the routes and the killswitch named no device and every Linux connect
+  failed with `ip exited with exit status: 1` (seen running warrend on a
+  bench client of the third Hetzner bench).
+
 - The system VPN's TUN datapath now has the graceful end of the supervised
   handles: `TunDatapathHandle::close()` (and `shutdown()` where the host
   cannot `.await`) stops the datapath's tasks, ends the session at its exit

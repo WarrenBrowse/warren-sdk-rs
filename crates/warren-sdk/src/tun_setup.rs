@@ -17,6 +17,24 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::net::IpAddr;
 use std::process::{Command, Stdio};
 
+/// The name a Linux TUN device is opened under when the caller names none.
+/// Linux binds the device to the name asked for, and the kernel's own pick for
+/// an empty one is never read back, so the address, the routes and the
+/// killswitch that follow would name no device.
+#[cfg(target_os = "linux")]
+pub(crate) const DEFAULT_LINUX_TUN_NAME: &str = "warrensdk0";
+
+/// The name to open a Linux TUN device under: `requested`, or
+/// [`DEFAULT_LINUX_TUN_NAME`] when it is empty.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_tun_name(requested: &str) -> &str {
+    if requested.is_empty() {
+        DEFAULT_LINUX_TUN_NAME
+    } else {
+        requested
+    }
+}
+
 /// Runs `argv`, mapping a non-zero exit to an error. The child's stdout/stderr
 /// are discarded: success is read from the exit status, and an inherited pipe
 /// that is no longer drained would kill the child with SIGPIPE when it writes.
@@ -222,8 +240,18 @@ pub(crate) fn del_carrier_host_route_macos(exit_ip: IpAddr) {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unnamed_linux_device_is_opened_under_the_name_every_later_step_uses() {
+        // A system-VPN daemon asks for no name and lets the OS pick, which
+        // macOS reads back; Linux does not, so the setup must name the device
+        // itself or `ip addr add ... dev ""` fails and no session comes up.
+        assert_eq!(linux_tun_name(""), DEFAULT_LINUX_TUN_NAME);
+        assert_eq!(linux_tun_name("wg7"), "wg7", "a name asked for is kept");
+    }
     #[cfg(target_os = "macos")]
     use std::net::Ipv4Addr;
 
