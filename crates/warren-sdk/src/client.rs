@@ -2024,29 +2024,10 @@ impl<T: HttpTransport> WarrenClient<T> {
                     reconnect_request: supervisor_reconnect,
                     wake,
                 },
-                crate::supervisor::EpochGuards {
-                    // Reserve-then-switch is OFF by default: the pre-migrate
-                    // gate needs the candidate pre-flight (NAT-PMP reservation
-                    // over the target exit) that activates with the
-                    // transactional-migration rollout; until then a drain
-                    // migrates unconditionally.
-                    pre_migrate: None,
-                    // Network-change migration: a moved default path
-                    // (handover, renumbering) migrates the live QUIC session
-                    // and, failing that, redials immediately instead of riding
-                    // the dead session into idle timeout.
-                    network_watch: Some(crate::supervisor::NetworkWatch::system()),
-                    // The userland proxy captures no host route, so the fresh
-                    // migration socket needs no escape; it may have to go INTO
-                    // the system tunnel, as its dial does. A proxy that stands
-                    // aside keeps its own tunnel's live connections when the
-                    // system tunnel comes up, and a proxy whose exit becomes
-                    // the app's own keeps reaching it: the session migrates
-                    // inside that tunnel instead of dying behind its kill
-                    // switch.
-                    migration: crate::supervisor::DialNesting::system().migration_policy(),
+                crate::supervisor::EpochGuards::userland_proxy(
+                    crate::supervisor::DialNesting::system(),
                     drain_fraction,
-                },
+                ),
                 connect,
                 on_drain,
             )

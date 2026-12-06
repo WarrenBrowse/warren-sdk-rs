@@ -224,12 +224,15 @@ fn bypass_into(route: &HostRoute) -> Option<warren_transport::SocketBypass> {
 }
 
 /// The binding that carries a socket inside the system Warren tunnel the host
-/// routes through right now, or `None` when it routes through none. Read by
-/// the proxy's own tunnel when it migrates: its relay is one the system
-/// tunnel's kill switch admits only the system tunnel to, so a fresh socket
-/// following the routing table would be refused, and one inside the system
-/// tunnel reaches it. The session is encrypted end to end whatever carries
-/// it, so no check of the tunnel's exit is needed for this.
+/// routes through right now, or `None` when it routes through none. Read at
+/// every dial and every migration rebind of a userland proxy: its relay may be
+/// one the system tunnel's kill switch admits only the system tunnel to, so a
+/// socket following the routing table would be refused, and one inside the
+/// system tunnel reaches it. The session is encrypted end to end whatever
+/// carries it, so the tunnel's exit is not checked here, unlike
+/// `watch_host_route`: a tunnel of another provider holding an address of
+/// the pool would carry the proxy's carrier too, showing its operator the
+/// relay addresses and timing, never the content.
 pub(crate) fn system_tunnel_bypass() -> Option<warren_transport::SocketBypass> {
     bypass_into(&tunnel_route(route_source()?, interface_addresses())?)
 }

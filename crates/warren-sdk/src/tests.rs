@@ -4270,6 +4270,79 @@ async fn a_supervised_packet_datapath_connects_and_renumbers_the_device_on_a_reb
     );
 }
 
+fn a_system_tunnel() -> Option<warren_transport::SocketBypass> {
+    Some(warren_transport::SocketBypass::BoundIf(14))
+}
+
+fn no_system_tunnel() -> Option<warren_transport::SocketBypass> {
+    None
+}
+
+/// The userland proxy's dial to a public node, as `establish_multihop` builds
+/// it, under a given view of the system tunnel.
+fn userland_dial_to_a_public_node(
+    system_tunnel: fn() -> Option<warren_transport::SocketBypass>,
+    auto_local_ip: bool,
+) -> warren_transport::MultihopClientTunnel {
+    let mut exit = exit_with_dns(false);
+    exit.endpoint = "198.51.100.7:443".parse().unwrap();
+    let (identity, _mnemonic) = WarrenIdentity::generate();
+    crate::supervisor::userland_multihop_dial(
+        crate::supervisor::DialNesting::new(system_tunnel),
+        warren_transport::MultihopClientTunnel::new(identity.signing_key()),
+        &exit,
+        auto_local_ip,
+        false,
+        None,
+    )
+}
+
+#[test]
+fn the_userland_proxy_dial_is_bound_into_the_system_tunnel_the_host_routes_through() {
+    let dial = userland_dial_to_a_public_node(a_system_tunnel, false);
+    assert_eq!(
+        dial.socket_bypass(),
+        Some(warren_transport::SocketBypass::BoundIf(14)),
+        "the app's node is reached inside its tunnel, not on its root-only route"
+    );
+    assert_eq!(
+        userland_dial_to_a_public_node(no_system_tunnel, false).socket_bypass(),
+        None
+    );
+}
+
+/// The routing table's source for the app's own node is the physical card's
+/// address: pinned on a socket bound into the tunnel, it would enter the
+/// tunnel with a LAN source no reply can reach.
+#[test]
+fn a_nested_dial_takes_the_tunnels_source_not_the_physical_one() {
+    assert!(!userland_dial_to_a_public_node(a_system_tunnel, true).auto_local_ip());
+    assert!(
+        userland_dial_to_a_public_node(no_system_tunnel, true).auto_local_ip(),
+        "with no system tunnel the source pin is the caller's to ask"
+    );
+}
+
+#[test]
+fn every_userland_proxy_epoch_rebinds_where_its_dial_goes() {
+    fn half() -> f64 {
+        0.5
+    }
+    let guards = crate::supervisor::EpochGuards::userland_proxy(
+        crate::supervisor::DialNesting::new(a_system_tunnel),
+        crate::supervisor::DrainFraction(half),
+    );
+    assert!(matches!(
+        guards.migration.rebind_policy(),
+        warren_transport::RebindPolicy::Bypass(warren_transport::SocketBypass::BoundIf(14))
+    ));
+    assert!(
+        guards.network_watch.is_some(),
+        "a moved default path rebinds"
+    );
+    assert!(guards.pre_migrate.is_none());
+}
+
 #[test]
 fn a_carrier_bypass_reaches_the_dial_the_datapath_will_make() {
     // A device whose own clients route everything into it can capture the
@@ -4288,7 +4361,7 @@ fn a_carrier_bypass_reaches_the_dial_the_datapath_will_make() {
     );
     assert!(
         plain.socket_bypass().is_none(),
-        "the userland proxy dial marks nothing"
+        "a dial given no bypass marks nothing"
     );
 
     let bypass = warren_transport::SocketBypass::Fwmark(0x7761_7272);

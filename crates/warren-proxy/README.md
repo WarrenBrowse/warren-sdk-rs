@@ -118,8 +118,9 @@ password gets the same refusal as any other, and nothing is forwarded for it.
   (validated 2026-08-15).
 - While the host's own route goes through a Warren system tunnel (the Warren
   app connected), every dial to a public address, and every rebind after a
-  network change, is carried inside that tunnel, bound to its interface (`IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on
-  Windows; Linux routing does it alone). So the proxy reaches every exit, the
+  network change, is carried inside that tunnel, bound to its interface
+  (`IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows, not measured there;
+  Linux routing does it alone). So the proxy reaches every exit, the
   app's own included: the app keeps its node's address for its own daemon,
   routing it outside its tunnel with a firewall pass for root alone, and a
   dial that followed that route got no answer and stayed in `Connecting`

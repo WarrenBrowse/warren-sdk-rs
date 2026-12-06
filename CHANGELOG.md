@@ -59,12 +59,16 @@ the pre-release `0.0.x` line.
   `Connecting` (on macOS; Linux routing already carries the dial inside the
   app's tunnel). While the host's route goes through a Warren system tunnel,
   the first dial of a supervised proxy is now bound into it, as a migration
-  rebind of a proxy that stands aside already was (`DialNesting`, read at each
-  dial); a loopback, private or link-local destination never is. Measured
+  rebind of a proxy that stands aside already was, read at each dial, and
+  takes that tunnel's source address even when `auto_local_ip` asks for the
+  routing table's; a loopback, private or link-local destination is not
+  nested at the dial. Measured on macOS only. Measured
   2026-12-06 on macOS, the app on Paris: a `single` proxy on Paris came up and
   egressed in France, where the previous build held `/healthz` at 503 for 60 s.
   The network-change rebind of every userland proxy now nests the same way,
-  standing aside or not: a proxy whose exit became the app's own (the app
+  standing aside or not, a local relay included, since the rebind does not
+  know its destination (that rebind fails and the redial gets it right): a
+  proxy whose exit became the app's own (the app
   switched to it) lost its traffic until the watchdog redialed. Measured the
   same day, the app moved Paris to Falkenstein and back under two live
   proxies: 0 failed probes of 65 on each, where the first-dial fix alone
