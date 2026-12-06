@@ -108,7 +108,7 @@ The gateway's own:
 | `WARREN_BOLTHOLE_PEER_ISOLATION` | `1` | drop peer-to-peer traffic |
 | `WARREN_BOLTHOLE_HANDSHAKE_RATE` | `200` | threshold of the shared cookie limiter |
 | `WARREN_BOLTHOLE_HEALTH_PEERS` | `1` | `0` removes the `/peers` route on a shared host |
-| `WARREN_BOLTHOLE_FWMARK` (Linux) / `WARREN_BOLTHOLE_BIND_IF` (macOS, Windows) | unset | carrier-socket bypass, the supported recipe for a peer on the gateway host itself |
+| `WARREN_BOLTHOLE_FWMARK` (Linux) / `WARREN_BOLTHOLE_BIND_IF` (macOS, Windows) | unset | carrier-socket bypass, the supported recipe for a peer on the gateway host itself. Unset, the gateway's own tunnel goes where the host goes: inside the Warren desktop app's tunnel while the host routes through it |
 | `WARREN_BOLTHOLE_NAT_UDP_TIMEOUT`, `_UDP_INITIAL_TIMEOUT`, `_TCP_TIMEOUT`, `_TCP_SYN_TIMEOUT`, `_TCP_CLOSING_TIMEOUT`, `_ICMP_TIMEOUT` | RFC-derived | NAT expiry, in seconds |
 | `WARREN_BOLTHOLE_NAT_PER_PEER_MAPPINGS`, `_PER_PEER_IDENTIFIERS` | | per-peer caps, so one peer cannot exhaust the shared table |
 

@@ -1689,24 +1689,26 @@ pub(crate) struct MigrationPolicy {
     /// installable route the rebind is refused and the cycle redials:
     /// fail-closed, never nested.
     pub(crate) carrier_host_route: Option<(std::net::IpAddr, String)>,
-    /// The userland proxy, standing aside or not: the socket binding that
-    /// carries a fresh migration socket inside the system Warren tunnel while
-    /// the host routes through it, read at rebind time. Unset, and answering
-    /// `None`, leaves the rebind to the other fields.
-    pub(crate) nest: Option<fn() -> Option<warren_transport::SocketBypass>>,
+    /// A userland datapath beside a system Warren tunnel: the tunnel the host
+    /// routes through, read at rebind time, whose binding carries a fresh
+    /// migration socket inside it. Unset, answering `None`, or a tunnel the
+    /// routing table already sends the socket into, leaves the rebind to the
+    /// other fields.
+    pub(crate) nest: Option<fn() -> Option<crate::host_route::SystemTunnel>>,
 }
 
 impl MigrationPolicy {
-    /// The rebind policy this datapath hands the engine: inside the system
-    /// Warren tunnel when the proxy nests and the host routes through one, a
-    /// per-socket bypass when the platform escapes by socket, the plain
-    /// wildcard bind otherwise.
+    /// The rebind policy this datapath hands the engine: its own escape when
+    /// it has one, which nothing replaces; else the binding into the system
+    /// Warren tunnel when the datapath nests and the host routes through one;
+    /// the plain wildcard bind otherwise.
     pub(crate) fn rebind_policy(&self) -> warren_transport::RebindPolicy {
-        if let Some(bypass) = self.nest.and_then(|nest| nest()) {
-            return warren_transport::RebindPolicy::Bypass(bypass);
+        if let Some(escape) = self.bypass {
+            return warren_transport::RebindPolicy::Bypass(escape);
         }
-        match self.bypass {
-            Some(bypass) => warren_transport::RebindPolicy::Bypass(bypass),
+        let nested = self.nest.and_then(|nest| nest());
+        match nested.and_then(|tunnel| tunnel.binding) {
+            Some(binding) => warren_transport::RebindPolicy::Bypass(binding),
             None => warren_transport::RebindPolicy::Plain,
         }
     }
@@ -2016,7 +2018,7 @@ impl EpochGuards {
         Self {
             pre_migrate: None,
             network_watch: Some(NetworkWatch::system()),
-            migration: nesting.migration_policy(),
+            migration: nesting.migration_policy(None),
             drain_fraction,
         }
     }
@@ -2972,57 +2974,124 @@ async fn wait_for_drain(
     }
 }
 
-/// Where a userland proxy's dial carries its QUIC socket.
+/// How the carrier socket of one dial leaves the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DialCarrier {
+    /// The mark or binding the socket takes before its first send, if any.
+    pub(crate) bypass: Option<warren_transport::SocketBypass>,
+    /// Whether the socket travels inside the system Warren tunnel, so the
+    /// dial starts at the size that tunnel carries.
+    pub(crate) in_system_tunnel: bool,
+}
+
+impl DialCarrier {
+    /// Puts this carrier on a dial, with the source pin its caller asked for
+    /// (`auto_local_ip`). A socket bound into the system tunnel takes no pin:
+    /// the routing table's source toward the node that tunnel's daemon keeps
+    /// for itself is the physical card's, which no reply reaches from inside
+    /// the tunnel, and the interface the socket is bound to gives it its own.
+    pub(crate) fn applied_to(
+        self,
+        mut tunnel: MultihopClientTunnel,
+        auto_local_ip: bool,
+    ) -> MultihopClientTunnel {
+        if let Some(bypass) = self.bypass {
+            tunnel = tunnel.with_socket_bypass(bypass);
+        }
+        tunnel = tunnel.with_carrier_in_tunnel(self.in_system_tunnel);
+        let bound_into_the_tunnel = self.in_system_tunnel && self.bypass.is_some();
+        if auto_local_ip && !bound_into_the_tunnel {
+            tunnel = tunnel.with_auto_local_ip();
+        }
+        tunnel
+    }
+}
+
+/// Where a userland datapath carries its QUIC socket while a system Warren
+/// tunnel (the desktop app, connected) carries the host.
 #[derive(Clone, Copy)]
 pub(crate) struct DialNesting {
-    /// The binding into the system Warren tunnel the host routes through
-    /// right now, or `None` when it routes through none.
-    system_tunnel: fn() -> Option<warren_transport::SocketBypass>,
+    /// The system Warren tunnel the host routes through right now, or `None`
+    /// when it routes through none.
+    system_tunnel: fn() -> Option<crate::host_route::SystemTunnel>,
 }
 
 impl DialNesting {
-    pub(crate) const fn new(system_tunnel: fn() -> Option<warren_transport::SocketBypass>) -> Self {
+    pub(crate) const fn new(
+        system_tunnel: fn() -> Option<crate::host_route::SystemTunnel>,
+    ) -> Self {
         Self { system_tunnel }
     }
 
     /// The host's own routes, read at each dial.
     pub(crate) const fn system() -> Self {
-        Self::new(crate::host_route::system_tunnel_bypass)
+        Self::new(crate::host_route::system_tunnel)
     }
 
-    /// The binding for a dial to `destination`: inside the system Warren
-    /// tunnel while the host routes through one, so the dial reaches the
-    /// node that tunnel's own daemon keeps for itself as it reaches any
-    /// other; the routing table otherwise. A node on this host or its own
-    /// network is never reached through a remote exit.
-    pub(crate) fn bypass_for(
+    /// The carrier of a dial to `destination` by a datapath whose own escape
+    /// is `escape`.
+    ///
+    /// A datapath with an escape keeps it: that socket is pinned to a
+    /// physical link, out of every tunnel. One without follows the host, and
+    /// goes inside the system Warren tunnel while the host routes through
+    /// one, so the dial reaches the node that tunnel's own daemon keeps for
+    /// itself as it reaches any other: bound to the tunnel where the routing
+    /// table would send it elsewhere, and started at the size the tunnel
+    /// carries. A node on this host or its own network is never reached
+    /// through a remote exit.
+    pub(crate) fn carrier_for(
         self,
+        escape: Option<warren_transport::SocketBypass>,
         destination: std::net::IpAddr,
-    ) -> Option<warren_transport::SocketBypass> {
-        if is_local(destination) {
-            return None;
+    ) -> DialCarrier {
+        if escape.is_some() {
+            return DialCarrier {
+                bypass: escape,
+                in_system_tunnel: false,
+            };
         }
-        (self.system_tunnel)()
+        if is_local(destination) {
+            return DialCarrier::default();
+        }
+        match (self.system_tunnel)() {
+            Some(tunnel) => DialCarrier {
+                bypass: tunnel.binding,
+                in_system_tunnel: true,
+            },
+            None => DialCarrier::default(),
+        }
     }
 
-    /// The migration policy of the same proxy: a network-change rebind goes
-    /// where the dial went, inside the system tunnel while the host routes
-    /// through one, read at rebind time. The rebind does not know its
-    /// destination, so a proxy on a local relay is nested too; that rebind
-    /// fails and the watchdog redials, which the dial's own check gets right.
-    pub(crate) fn migration_policy(self) -> MigrationPolicy {
+    /// The migration policy of the same datapath: a network-change rebind
+    /// goes where the dial went. With an escape, on the link the escape pins.
+    /// Without, inside the system tunnel while the host routes through one,
+    /// read at rebind time. The rebind does not know its destination, so a
+    /// datapath on a local relay is nested too; that rebind fails and the
+    /// watchdog redials, which the dial's own check gets right.
+    pub(crate) fn migration_policy(
+        self,
+        escape: Option<warren_transport::SocketBypass>,
+    ) -> MigrationPolicy {
         MigrationPolicy {
-            nest: Some(self.system_tunnel),
-            ..MigrationPolicy::default()
+            bypass: escape,
+            carrier_host_route: None,
+            nest: escape.is_none().then_some(self.system_tunnel),
         }
     }
 }
 
-/// Loopback, private, link-local and unique-local addresses.
+/// Loopback, private, link-local, shared (`100.64.0.0/10`, which carrier NAT
+/// and overlay networks use) and unique-local addresses: the ones an exit
+/// forwards nowhere, reached by the host's own routes or not at all.
 fn is_local(address: std::net::IpAddr) -> bool {
     match address {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (a == 100 && b & 0xc0 == 64)
         }
         std::net::IpAddr::V6(v6) => {
             v6.is_loopback()
@@ -3056,11 +3125,9 @@ pub(crate) async fn establish_multihop(
     connect_and_place(auth, tunnel, exit, rtt_cache).await
 }
 
-/// The userland proxy's dial to `exit`. The proxy installs no OS tunnel, so
-/// its carrier socket has nothing to escape from; it may have to go INTO the
-/// system's one (`nesting`). A nested socket takes that tunnel's source: the
-/// routing table's source toward the app's own node is the physical card's,
-/// which no reply reaches once the packet is inside the tunnel.
+/// The dial to `exit` of a userland datapath with no carrier escape of its
+/// own. It installs no OS tunnel, so its carrier socket has nothing to escape
+/// from; it may have to go INTO the system's one (`nesting`).
 pub(crate) fn userland_multihop_dial(
     nesting: DialNesting,
     tunnel: MultihopClientTunnel,
@@ -3069,14 +3136,13 @@ pub(crate) fn userland_multihop_dial(
     wants_ipv6: bool,
     transport_config: Option<std::sync::Arc<warren_transport::TransportConfig>>,
 ) -> MultihopClientTunnel {
-    let bypass = nesting.bypass_for(exit.endpoint.ip());
     multihop_dial(
         tunnel,
         exit,
-        auto_local_ip && bypass.is_none(),
+        auto_local_ip,
         wants_ipv6,
         transport_config,
-        bypass,
+        nesting.carrier_for(None, exit.endpoint.ip()),
     )
 }
 
@@ -3099,6 +3165,9 @@ async fn connect_and_place(
 /// gateway whose peers route everything into it): the QUIC socket is marked or
 /// bound to the physical link BEFORE its first send, so the tunnel cannot
 /// swallow its own carrier.
+///
+/// With no bypass the carrier follows the host, into the system Warren tunnel
+/// while the host routes through one ([`DialNesting::carrier_for`]).
 pub(crate) async fn establish_multihop_with_bypass(
     auth: crate::session_tokens::DialAuth,
     exit: &VerifiedExit,
@@ -3114,7 +3183,7 @@ pub(crate) async fn establish_multihop_with_bypass(
         auto_local_ip,
         wants_ipv6,
         transport_config,
-        socket_bypass,
+        DialNesting::system().carrier_for(socket_bypass, exit.endpoint.ip()),
     );
     connect_and_place(auth, tunnel, exit, rtt_cache).await
 }
@@ -3130,14 +3199,9 @@ pub(crate) fn multihop_dial(
     auto_local_ip: bool,
     wants_ipv6: bool,
     transport_config: Option<std::sync::Arc<warren_transport::TransportConfig>>,
-    socket_bypass: Option<warren_transport::SocketBypass>,
+    carrier: DialCarrier,
 ) -> MultihopClientTunnel {
-    if let Some(bypass) = socket_bypass {
-        tunnel = tunnel.with_socket_bypass(bypass);
-    }
-    if auto_local_ip {
-        tunnel = tunnel.with_auto_local_ip();
-    }
+    tunnel = carrier.applied_to(tunnel, auto_local_ip);
     if wants_ipv6 {
         tunnel = tunnel.with_ipv6(true);
     }
@@ -3282,12 +3346,15 @@ mod migration_io_tests {
 #[cfg(test)]
 mod nest_policy_tests {
     use super::*;
+    use crate::host_route::SystemTunnel;
 
-    fn system_tunnel() -> Option<warren_transport::SocketBypass> {
-        Some(warren_transport::SocketBypass::BoundIf(14))
+    fn system_tunnel() -> Option<SystemTunnel> {
+        Some(SystemTunnel {
+            binding: Some(warren_transport::SocketBypass::BoundIf(14)),
+        })
     }
 
-    fn no_system_tunnel() -> Option<warren_transport::SocketBypass> {
+    fn no_system_tunnel() -> Option<SystemTunnel> {
         None
     }
 
@@ -3324,12 +3391,24 @@ mod nest_policy_tests {
 #[cfg(test)]
 mod dial_nesting_tests {
     use super::*;
+    use crate::host_route::SystemTunnel;
+    use warren_transport::{RebindPolicy, SocketBypass};
 
-    fn system_tunnel() -> Option<warren_transport::SocketBypass> {
-        Some(warren_transport::SocketBypass::BoundIf(14))
+    type Host = fn() -> Option<SystemTunnel>;
+
+    /// macOS and Windows: a socket is in the tunnel once bound to it.
+    fn bound_system_tunnel() -> Option<SystemTunnel> {
+        Some(SystemTunnel {
+            binding: Some(SocketBypass::BoundIf(14)),
+        })
     }
 
-    fn no_system_tunnel() -> Option<warren_transport::SocketBypass> {
+    /// Linux: the routing table sends the socket into the tunnel.
+    fn routed_system_tunnel() -> Option<SystemTunnel> {
+        Some(SystemTunnel { binding: None })
+    }
+
+    fn no_system_tunnel() -> Option<SystemTunnel> {
         None
     }
 
@@ -3341,74 +3420,147 @@ mod dial_nesting_tests {
     /// that address outside its tunnel and passes it for root alone. A first
     /// dial that follows the routing table to that node is dropped there and
     /// the proxy never comes up; bound into the app's tunnel it reaches the
-    /// node like any other (measured 2026-12-06 on macOS, the app on
-    /// `fr-par-bdem1`: the proxy came up bound, and held `/healthz` at 503
-    /// for 60 s unbound).
+    /// node like any other. Inside that tunnel the dial starts at the size
+    /// the tunnel carries.
     #[test]
     fn a_dial_nests_in_the_system_tunnel_while_the_host_routes_through_it() {
-        let nesting = DialNesting::new(system_tunnel);
+        let nesting = DialNesting::new(bound_system_tunnel);
         for node in ["198.51.100.7", "2001:db8::7"] {
-            assert!(
-                matches!(
-                    nesting.bypass_for(ip(node)),
-                    Some(warren_transport::SocketBypass::BoundIf(14))
-                ),
+            assert_eq!(
+                nesting.carrier_for(None, ip(node)),
+                DialCarrier {
+                    bypass: Some(SocketBypass::BoundIf(14)),
+                    in_system_tunnel: true,
+                },
                 "a dial to {node} must go inside the system tunnel"
             );
         }
     }
 
+    /// Where the routing table already sends the socket into the system
+    /// tunnel, the dial takes no binding and is still inside it: the size it
+    /// starts at is the tunnel's on every system.
+    #[test]
+    fn a_dial_the_routing_table_nests_knows_it_is_inside_the_system_tunnel() {
+        assert_eq!(
+            DialNesting::new(routed_system_tunnel).carrier_for(None, ip("198.51.100.7")),
+            DialCarrier {
+                bypass: None,
+                in_system_tunnel: true,
+            }
+        );
+    }
+
     #[test]
     fn a_dial_follows_the_routing_table_when_no_system_tunnel_carries_the_host() {
-        assert!(
-            DialNesting::new(no_system_tunnel)
-                .bypass_for(ip("198.51.100.7"))
-                .is_none()
+        assert_eq!(
+            DialNesting::new(no_system_tunnel).carrier_for(None, ip("198.51.100.7")),
+            DialCarrier::default()
         );
+    }
+
+    /// The two neighbours of the shared range are public addresses.
+    #[test]
+    fn a_dial_to_a_public_address_beside_a_local_range_is_nested() {
+        for public in ["100.63.255.255", "100.128.0.1", "11.0.0.1", "172.32.0.1"] {
+            assert!(
+                DialNesting::new(routed_system_tunnel)
+                    .carrier_for(None, ip(public))
+                    .in_system_tunnel,
+                "{public} is reached through the system tunnel"
+            );
+        }
+    }
+
+    /// The escape of a datapath is never replaced at a rebind, whatever else
+    /// its policy holds.
+    #[test]
+    fn a_rebind_keeps_the_escape_of_the_datapath_above_any_nesting() {
+        let escape = SocketBypass::Fwmark(0x7761_7272);
+        let policy = MigrationPolicy {
+            bypass: Some(escape),
+            carrier_host_route: None,
+            nest: Some(bound_system_tunnel),
+        };
+        assert!(matches!(
+            policy.rebind_policy(),
+            RebindPolicy::Bypass(bypass) if bypass == escape
+        ));
     }
 
     /// A node on this host or its own network is not reached through a remote
     /// exit: a test exit on loopback, a lab relay on the LAN.
     #[test]
     fn a_dial_to_a_local_address_is_never_nested() {
-        let nesting = DialNesting::new(system_tunnel);
-        for local in [
-            "127.0.0.1",
-            "::1",
-            "10.1.2.3",
-            "172.16.0.9",
-            "192.168.1.20",
-            "169.254.1.1",
-            "fe80::1",
-            "fd00::5",
-        ] {
-            assert!(
-                nesting.bypass_for(ip(local)).is_none(),
-                "{local} must not be dialed through the system tunnel"
+        let hosts: [Host; 2] = [bound_system_tunnel, routed_system_tunnel];
+        for host in hosts {
+            for local in [
+                "127.0.0.1",
+                "::1",
+                "10.1.2.3",
+                "172.16.0.9",
+                "192.168.1.20",
+                "169.254.1.1",
+                "100.64.0.1",
+                "100.127.255.254",
+                "::ffff:192.168.1.20",
+                "fe80::1",
+                "fd00::5",
+            ] {
+                assert_eq!(
+                    DialNesting::new(host).carrier_for(None, ip(local)),
+                    DialCarrier::default(),
+                    "{local} must not be dialed through the system tunnel"
+                );
+            }
+        }
+    }
+
+    /// A datapath with an escape of its own pinned its carrier to a physical
+    /// link, out of the capture its own clients install. That socket is in no
+    /// tunnel, at the dial and at every rebind, whatever carries the host.
+    #[test]
+    fn a_datapath_with_its_own_escape_keeps_it_at_the_dial_and_at_the_rebind() {
+        let escape = SocketBypass::Fwmark(0x7761_7272);
+        let hosts: [Host; 3] = [bound_system_tunnel, routed_system_tunnel, no_system_tunnel];
+        for host in hosts {
+            let nesting = DialNesting::new(host);
+            assert_eq!(
+                nesting.carrier_for(Some(escape), ip("198.51.100.7")),
+                DialCarrier {
+                    bypass: Some(escape),
+                    in_system_tunnel: false,
+                }
             );
+            assert!(matches!(
+                nesting.migration_policy(Some(escape)).rebind_policy(),
+                RebindPolicy::Bypass(bypass) if bypass == escape
+            ));
         }
     }
 
     /// A proxy whose exit becomes the app's own (the app switched to it)
     /// rebinds on that network change: following the routing table, the fresh
     /// socket meets the app's root-only pass and the session stays dead until
-    /// the watchdog redials (measured 2026-12-06 on macOS: 45 s without
-    /// traffic, the app moved onto the proxy's exit). Every userland proxy
-    /// rebinds where it dials, standing aside or not.
+    /// the watchdog redials. Every userland datapath with no escape of its own
+    /// rebinds where it dials.
     #[test]
     fn a_rebind_nests_where_the_dial_does() {
         assert!(matches!(
-            DialNesting::new(system_tunnel)
-                .migration_policy()
+            DialNesting::new(bound_system_tunnel)
+                .migration_policy(None)
                 .rebind_policy(),
-            warren_transport::RebindPolicy::Bypass(warren_transport::SocketBypass::BoundIf(14))
+            RebindPolicy::Bypass(SocketBypass::BoundIf(14))
         ));
-        assert!(matches!(
-            DialNesting::new(no_system_tunnel)
-                .migration_policy()
-                .rebind_policy(),
-            warren_transport::RebindPolicy::Plain
-        ));
+        let unbound: [Host; 2] = [routed_system_tunnel, no_system_tunnel];
+        for host in unbound {
+            assert!(matches!(
+                DialNesting::new(host)
+                    .migration_policy(None)
+                    .rebind_policy(),
+                RebindPolicy::Plain
+            ));
+        }
     }
 }
 

@@ -112,22 +112,26 @@ password gets the same refusal as any other, and nothing is forwarded for it.
 
 ## Nested-VPN caveats
 
-- Running inside another VPN (including the Warren desktop app's own tunnel)
-  squeezes the path: set `WARREN_TUNNEL_INITIAL_MTU=1200` (the engine knob) or
-  the QUIC handshake black-holes and connects fall back slowly, if at all
-  (validated 2026-08-15).
+- Running inside another vendor's VPN squeezes the path: set
+  `WARREN_TUNNEL_INITIAL_MTU=1200` (the engine knob) or the QUIC handshake
+  black-holes and connects fall back slowly, if at all (validated
+  2026-08-15). Beside the Warren desktop app no setting is needed, see below.
 - While the host's own route goes through a Warren system tunnel (the Warren
   app connected), every dial to a public address, and every rebind after a
-  network change, is carried inside that tunnel, bound to its interface
-  (`IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows, not measured there;
-  Linux routing does it alone). So the proxy reaches every exit, the
-  app's own included: the app keeps its node's address for its own daemon,
-  routing it outside its tunnel with a firewall pass for root alone, and a
-  dial that followed that route got no answer and stayed in `Connecting`
-  (measured 2026-12-06 on macOS, the app on Paris: a `single` proxy on Paris
-  came up and egressed in France, where the previous build held `/healthz` at
-  503 for 60 s). A live proxy survives the app switching exits, onto the
-  proxy's own exit included, without redialing.
+  network change, is carried inside that tunnel: bound to its interface on
+  macOS (`IP_BOUND_IF`) and on Windows (`IP_UNICAST_IF`, not measured there),
+  by the routing table on Linux (not measured beside the app either). The
+  proxy then reaches every exit, the app's own included, which the app
+  otherwise keeps for its own daemon (it routes that node outside its tunnel,
+  with a firewall pass for root alone). Such a dial starts at the 1200-byte
+  QUIC floor, which the app's tunnel interface carries (its MTU is 1280), and
+  leaves the TLS-over-TCP carrier unarmed. A live proxy survives the app
+  connecting, switching exits (onto the proxy's own exit included) and
+  disconnecting, without redialing; a request sent during such a move can
+  take 1 to 3 s, and one of 184 timed out at 6 s. Throughput is lower and
+  uneven nested: 0.21 to 2.4 MB/s over 42 downloads of 10 MB, 29 of them
+  under 1 MB/s, where the app's tunnel alone carried 2.6 to 2.8 MB/s
+  (measured 2026-12-06, see the record below).
 - A node that answers nothing (a host that is down) holds
   a dial until the system gives up its TCP connect (75 s measured on macOS,
   about 130 s on Linux), and only then is the next candidate of the list
@@ -146,3 +150,30 @@ egress verified (exit IP observed on both, distinct from the host path);
 49587), status file + up-command fired, inbound reachability proven end to
 end (HTTP fetch from outside through `exit:49587` to a local server on the
 forward target), down-command fired on SIGTERM.
+
+2026-12-06, macOS 26 guest (Tart, arm64) beside the Warren app beta 1.1.65
+connected on the beta network, the app's tunnel interface at MTU 1280, the
+proxy run by an unprivileged user with the default environment: cold start
+healthy in 1 s with the app off, on DE, on NL and in two hops (entry NL, exit
+DE), toward the app's node and toward another one each time (8 cells, egress
+address of the asked exit observed in each). Two live proxies (DE and NL)
+answered 46 of 46 probes each, one every 2 s, while the app connected to DE,
+moved to NL, moved back to DE and disconnected; each log holds one
+`tunnel up` line. A cold start to the app's node: 646 datagrams captured on
+the tunnel interface, largest payload 1200 bytes, none from the proxy on the
+physical interface. 10 MB downloads, three rounds, app on DE: 2.58 to
+2.81 MB/s through the app's tunnel alone, 0.43 to 0.83 MB/s through a proxy
+nested to DE, 0.38 to 2.0 MB/s through a proxy nested to NL. Six small
+requests per cell took 0.10 to 0.21 s with the app off and 0.13 to 0.45 s
+nested, except NL beside the app on NL (0.13 to 1.9 s). A second guest the
+same day, with the build of these commits on that hour's `main`: the same
+8 cells healthy in 1 s; `WARREN_CIRCUIT=multi` toward DE and toward NL, the
+app on DE then on NL, healthy in 2 s at most (4 cells); two live proxies
+through the same app moves answered 45 and 46 of 46 probes, the one lost
+(6 s timeout) sent as the app connected onto that proxy's exit, one
+`tunnel up` line per log; `warren-bolthole` on the app's node healthy in
+1 s. Over both guests, 42 downloads of 10 MB through a nested proxy ran at
+0.21 to 2.4 MB/s, 29 of them under 1 MB/s, and 12 with the app off at 1.9 to
+2.8 MB/s. Not covered: the app in its bind mode (this guest's network makes
+the app fall back to its route exception), Windows, and a Linux host beside
+the app.

@@ -648,13 +648,19 @@ pub struct MultihopClientTunnel {
     /// UDP handshake fails, so arming it whenever available is free on an
     /// uncensored path. Off by default. Set via [`Self::with_tcp_fallback`].
     tcp_fallback: bool,
-    /// When `Some`, the QUIC carrier socket is marked/bound to the physical link
-    /// (`SO_MARK` / `IP_BOUND_IF` / `IP_UNICAST_IF`) before its first send, so a
-    /// privileged TUN datapath's split-default capture keeps it out of the tunnel
-    /// and can drop the `<exit_ip>/32` host route (Port Fail / TunnelCrack
-    /// ServerIP fix). `None` (default) for the userland proxy (no OS tunnel) and
-    /// mobile (`VpnService.protect`). Set via [`Self::with_socket_bypass`].
+    /// When `Some`, the QUIC carrier socket is marked or bound
+    /// (`SO_MARK` / `IP_BOUND_IF` / `IP_UNICAST_IF`) before its first send. A
+    /// privileged TUN datapath pins it to the physical link, so its
+    /// split-default capture keeps it out of the tunnel and can drop the
+    /// `<exit_ip>/32` host route (Port Fail / TunnelCrack ServerIP fix). A
+    /// userland datapath binds it INTO a system tunnel the host routes
+    /// through, together with [`Self::with_carrier_in_tunnel`]. `None`
+    /// (default) follows the routing table, and is what mobile uses
+    /// (`VpnService.protect`). Set via [`Self::with_socket_bypass`].
     socket_bypass: Option<SocketBypass>,
+    /// Whether the carrier travels inside another tunnel. Set via
+    /// [`Self::with_carrier_in_tunnel`].
+    carrier_in_tunnel: bool,
     /// Test seam, see [`Self::with_rekey_policy_for_test`].
     #[cfg(test)]
     rekey_policy_for_test: Option<RekeyPolicy>,
@@ -742,6 +748,7 @@ impl MultihopClientTunnel {
             cover_domain: None,
             tcp_fallback: false,
             socket_bypass: None,
+            carrier_in_tunnel: false,
             alt_endpoint: None,
             daita_support: false,
             exit_mlkem768: None,
@@ -1004,14 +1011,17 @@ impl MultihopClientTunnel {
         self.min_suite
     }
 
-    /// Keep the QUIC carrier socket on the physical link, out of the full-tunnel
-    /// capture a system-VPN datapath installs, via a socket-level mark/bind
+    /// Mark or bind the QUIC carrier socket before its first send
     /// (`SO_MARK` on Linux, `IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows).
-    /// The privileged TUN datapath sets this so it can drop the `<exit_ip>/32`
-    /// host route: with the escape keyed on the socket instead of the exit
-    /// destination, application traffic to the exit IP is tunnelled like anything
-    /// else and cannot leak (Port Fail / TunnelCrack ServerIP). Leave unset for
-    /// the userland proxy (no OS tunnel) and mobile (`VpnService.protect`).
+    ///
+    /// The privileged TUN datapath sets this to keep the socket on the physical
+    /// link, out of the full-tunnel capture it installs, so it can drop the
+    /// `<exit_ip>/32` host route: with the escape keyed on the socket instead of
+    /// the exit destination, application traffic to the exit IP is tunnelled
+    /// like anything else and cannot leak (Port Fail / TunnelCrack ServerIP). A
+    /// userland datapath sets it to the interface of a system tunnel it dials
+    /// inside, with [`Self::with_carrier_in_tunnel`]. Leave unset to follow the
+    /// routing table, and on mobile (`VpnService.protect`).
     #[must_use]
     pub fn with_socket_bypass(mut self, bypass: SocketBypass) -> Self {
         self.socket_bypass = Some(bypass);
@@ -1029,6 +1039,62 @@ impl MultihopClientTunnel {
     #[must_use]
     pub fn auto_local_ip(&self) -> bool {
         self.auto_local_ip
+    }
+
+    /// Tell the dial that its carrier travels inside another tunnel: a system
+    /// VPN carries this host and the carrier socket goes through it, sent
+    /// there by the routing table or bound there by
+    /// [`Self::with_socket_bypass`].
+    ///
+    /// The interface of that tunnel refuses any datagram above its own MTU,
+    /// so the dial starts its path MTU search at the QUIC floor, which every
+    /// tunnel carries, and DPLPMTUD raises it to what the path measures.
+    /// Measured 2026-12-05 on macOS beside the Warren app, whose interface
+    /// has an MTU of 1280: a dial started at the default size never
+    /// connected, the same dial started at the floor was up in 1 s. A config
+    /// given to [`Self::with_transport_config`] is used as it is.
+    ///
+    /// The dial does not arm its TLS-over-TCP carrier either
+    /// ([`Self::with_tcp_fallback`]): that carrier is for a network that
+    /// blocks UDP, and the tunnel carries UDP whatever the network under it
+    /// does. Its TCP socket takes no binding, so toward a node the tunnel's
+    /// own firewall keeps for its daemon it would get no answer and hold the
+    /// dial until the system gives up the connect. Off by default.
+    #[must_use]
+    pub fn with_carrier_in_tunnel(mut self, in_tunnel: bool) -> Self {
+        self.carrier_in_tunnel = in_tunnel;
+        self
+    }
+
+    /// Whether [`Self::with_carrier_in_tunnel`] was set.
+    #[must_use]
+    pub fn carrier_in_tunnel(&self) -> bool {
+        self.carrier_in_tunnel
+    }
+
+    /// Whether this dial races its UDP handshake against the TLS-over-TCP
+    /// carrier: armed by its caller, and never inside another tunnel
+    /// ([`Self::with_carrier_in_tunnel`]).
+    fn arms_tcp_carrier(&self) -> bool {
+        self.tcp_fallback && !self.carrier_in_tunnel
+    }
+
+    /// The transport config this dial hands its carrier, `None` standing for
+    /// the engine client profile every dial takes by default.
+    fn transport_profile(&self) -> Option<std::sync::Arc<quinn::TransportConfig>> {
+        // An explicit override wins. Else a carrier inside a tunnel starts at
+        // the floor, and with idle cover on the keep-alive is off so the cover
+        // driver replaces the beacon.
+        self.transport_config.clone().or_else(|| {
+            if self.carrier_in_tunnel {
+                Some(crate::client::warren_transport_config_in_tunnel(
+                    self.idle_cover,
+                ))
+            } else {
+                self.idle_cover
+                    .then(|| crate::client::warren_transport_config_with_idle_cover(true))
+            }
+        })
     }
 
     /// The account public key (TLS identity and PoP key).
@@ -1314,12 +1380,7 @@ impl MultihopClientTunnel {
             exit_id,
             exit_addr,
         } = *target;
-        // An explicit override wins; else, when idle cover is on, use the
-        // keep-alive-disabled config so the cover driver replaces the beacon.
-        let transport_config = self.transport_config.clone().or_else(|| {
-            self.idle_cover
-                .then(|| crate::client::warren_transport_config_with_idle_cover(true))
-        });
+        let transport_config = self.transport_profile();
 
         // In X.509 cover-domain mode, dial the cover domain as the SNI and
         // validate the relay's real X.509 chain via WebPKI (Mozilla roots),
@@ -1339,9 +1400,14 @@ impl MultihopClientTunnel {
             |candidate| crate::client::reachability(candidate, self.socket_bypass),
         )
         .ok_or(MultihopError::NoRouteToHop)?;
-        let bind = effective_bind(self.bind_local_ip, self.auto_local_ip, exit_addr);
+        let bind = effective_bind(
+            self.bind_local_ip,
+            self.auto_local_ip,
+            exit_addr,
+            self.socket_bypass,
+        );
         let (endpoint, conn, carrier) = if let Some(ref domain) = self.cover_domain {
-            if self.tcp_fallback {
+            if self.arms_tcp_carrier() {
                 // Carrier armed (roster v10): race the UDP/QUIC handshake against
                 // the cover-domain TLS-over-TCP carrier on the entry's :443/tcp, so
                 // a UDP-blocked network still connects. Both legs use the WebPKI
@@ -2481,7 +2547,7 @@ mod real_exit_tests {
             match crate::client::dial_quic(
                 exit_rpk,
                 addr,
-                effective_bind(None, false, addr),
+                effective_bind(None, false, addr, None),
                 None,
                 None,
             )
@@ -3145,6 +3211,107 @@ mod policy_tests {
         assert_eq!(tunnel.socket_bypass(), Some(bypass));
     }
 
+    type Build = fn(MultihopClientTunnel) -> MultihopClientTunnel;
+
+    /// The rendering of the transport profile the dial `build` configures
+    /// hands its carrier.
+    fn profile_of(build: Build) -> String {
+        let dial = build(MultihopClientTunnel::new(SigningKey::from_bytes(
+            &[7u8; 32],
+        )));
+        format!(
+            "{:?}",
+            crate::client::effective_transport_config(dial.transport_profile())
+        )
+    }
+
+    /// A dial whose carrier is in no tunnel keeps the engine client profile
+    /// to the last field, whether it follows the routing table or is pinned
+    /// to a physical link: the floor start is for a carrier inside a tunnel.
+    #[test]
+    fn a_dial_outside_any_tunnel_keeps_the_engine_client_profile() {
+        let engine = format!(
+            "{:?}",
+            warrenguard_transport_core::warren_transport_config_client()
+        );
+        assert_eq!(profile_of(|dial| dial), engine);
+        assert_eq!(
+            profile_of(|dial| dial.with_socket_bypass(SocketBypass::Fwmark(0x7761_7272))),
+            engine
+        );
+        assert_eq!(
+            profile_of(|dial| dial.with_idle_cover(true)),
+            format!(
+                "{:?}",
+                warrenguard_transport_core::warren_transport_config_client_with_idle_cover(
+                    true, true
+                )
+            )
+        );
+        assert!(
+            !MultihopClientTunnel::new(SigningKey::from_bytes(&[7u8; 32])).carrier_in_tunnel(),
+            "a dial is in no tunnel until its caller says so"
+        );
+    }
+
+    /// The interface of the tunnel that carries the dial refuses a datagram
+    /// above its own MTU, so the search starts at the size every QUIC path
+    /// carries. Nothing else in the profile moves, whichever way the carrier
+    /// got into the tunnel and whatever keeps the session alive.
+    #[test]
+    fn a_dial_carried_inside_a_tunnel_starts_at_the_quic_floor() {
+        // What the engine starts a client at here: its default, or the value
+        // of the `WARREN_TUNNEL_INITIAL_MTU` knob when the environment of the
+        // test run sets it.
+        let default_start = format!(
+            "initial_mtu: {}",
+            warrenguard_config::knobs::client_initial_mtu()
+        );
+        let floor_start = format!("initial_mtu: {}", warrenguard_config::TUNNEL_MIN_MTU);
+        let dials: [(&str, Build, Build); 3] = [
+            (
+                "sent into the tunnel by the routing table",
+                |dial| dial,
+                |dial| dial.with_carrier_in_tunnel(true),
+            ),
+            (
+                "bound to the interface of the tunnel",
+                |dial| dial.with_socket_bypass(SocketBypass::BoundIf(14)),
+                |dial| {
+                    dial.with_socket_bypass(SocketBypass::BoundIf(14))
+                        .with_carrier_in_tunnel(true)
+                },
+            ),
+            (
+                "kept alive by idle cover",
+                |dial| dial.with_idle_cover(true),
+                |dial| dial.with_idle_cover(true).with_carrier_in_tunnel(true),
+            ),
+        ];
+        for (case, outside, inside) in dials {
+            let outside = profile_of(outside);
+            assert!(
+                outside.contains(&default_start),
+                "{case}: outside a tunnel the dial starts at the default size: {outside}"
+            );
+            assert_eq!(
+                profile_of(inside),
+                outside.replace(&default_start, &floor_start),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transport_config_given_by_the_caller_is_used_as_it_is_inside_a_tunnel() {
+        let given = crate::client::warren_transport_config();
+        let dial = MultihopClientTunnel::new(SigningKey::from_bytes(&[7u8; 32]))
+            .with_transport_config(std::sync::Arc::clone(&given))
+            .with_carrier_in_tunnel(true);
+        let used = dial.transport_profile().expect("the caller's config");
+        assert!(std::sync::Arc::ptr_eq(&given, &used));
+    }
+
     #[test]
     fn the_alt_endpoint_is_absent_by_default_and_carried_when_set() {
         // Absent by default keeps every existing dial single-address; set, it is
@@ -3200,11 +3367,27 @@ mod policy_tests {
     }
 
     #[test]
-    fn no_socket_bypass_by_default_so_the_userland_proxy_is_unaffected() {
-        // The userland proxy installs no OS tunnel, so it must never mark/bind
-        // its socket; the default is `None` (verbatim bind).
+    fn a_dial_marks_and_binds_nothing_until_its_caller_asks() {
+        // A dial that nobody configured follows the routing table: the default
+        // is `None` (verbatim bind).
         let key = SigningKey::from_bytes(&[9u8; 32]);
         assert_eq!(MultihopClientTunnel::new(key).socket_bypass(), None);
+    }
+
+    /// The carrier is for a network that blocks UDP. Inside a tunnel the dial
+    /// sees no such network, and its TCP socket would follow the routing table
+    /// where the QUIC socket is bound.
+    #[test]
+    fn a_dial_carried_inside_a_tunnel_does_not_arm_the_tcp_carrier() {
+        let dial = || MultihopClientTunnel::new(SigningKey::from_bytes(&[9u8; 32]));
+        assert!(!dial().arms_tcp_carrier(), "off until the caller arms it");
+        assert!(dial().with_tcp_fallback(true).arms_tcp_carrier());
+        assert!(
+            !dial()
+                .with_tcp_fallback(true)
+                .with_carrier_in_tunnel(true)
+                .arms_tcp_carrier()
+        );
     }
 
     #[test]

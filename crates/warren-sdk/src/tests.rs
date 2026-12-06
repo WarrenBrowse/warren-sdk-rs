@@ -4270,18 +4270,27 @@ async fn a_supervised_packet_datapath_connects_and_renumbers_the_device_on_a_reb
     );
 }
 
-fn a_system_tunnel() -> Option<warren_transport::SocketBypass> {
-    Some(warren_transport::SocketBypass::BoundIf(14))
+/// A host whose system tunnel takes a binding (macOS, Windows).
+fn a_system_tunnel() -> Option<crate::host_route::SystemTunnel> {
+    Some(crate::host_route::SystemTunnel {
+        binding: Some(warren_transport::SocketBypass::BoundIf(14)),
+    })
 }
 
-fn no_system_tunnel() -> Option<warren_transport::SocketBypass> {
+/// A host whose routing table sends the socket into the system tunnel
+/// (Linux).
+fn a_routed_system_tunnel() -> Option<crate::host_route::SystemTunnel> {
+    Some(crate::host_route::SystemTunnel { binding: None })
+}
+
+fn no_system_tunnel() -> Option<crate::host_route::SystemTunnel> {
     None
 }
 
 /// The userland proxy's dial to a public node, as `establish_multihop` builds
 /// it, under a given view of the system tunnel.
 fn userland_dial_to_a_public_node(
-    system_tunnel: fn() -> Option<warren_transport::SocketBypass>,
+    system_tunnel: fn() -> Option<crate::host_route::SystemTunnel>,
     auto_local_ip: bool,
 ) -> warren_transport::MultihopClientTunnel {
     let mut exit = exit_with_dns(false);
@@ -4305,10 +4314,17 @@ fn the_userland_proxy_dial_is_bound_into_the_system_tunnel_the_host_routes_throu
         Some(warren_transport::SocketBypass::BoundIf(14)),
         "the app's node is reached inside its tunnel, not on its root-only route"
     );
-    assert_eq!(
-        userland_dial_to_a_public_node(no_system_tunnel, false).socket_bypass(),
-        None
+    assert!(
+        dial.carrier_in_tunnel(),
+        "and the dial starts at the size that tunnel carries"
     );
+    let routed = userland_dial_to_a_public_node(a_routed_system_tunnel, false);
+    assert!(
+        routed.socket_bypass().is_none() && routed.carrier_in_tunnel(),
+        "where routing carries the socket into the tunnel, the dial still knows it is inside"
+    );
+    let outside = userland_dial_to_a_public_node(no_system_tunnel, false);
+    assert!(outside.socket_bypass().is_none() && !outside.carrier_in_tunnel());
 }
 
 /// The routing table's source for the app's own node is the physical card's
@@ -4318,9 +4334,25 @@ fn the_userland_proxy_dial_is_bound_into_the_system_tunnel_the_host_routes_throu
 fn a_nested_dial_takes_the_tunnels_source_not_the_physical_one() {
     assert!(!userland_dial_to_a_public_node(a_system_tunnel, true).auto_local_ip());
     assert!(
+        userland_dial_to_a_public_node(a_routed_system_tunnel, true).auto_local_ip(),
+        "where routing carries the socket, the routing table's source is the tunnel's"
+    );
+    assert!(
         userland_dial_to_a_public_node(no_system_tunnel, true).auto_local_ip(),
         "with no system tunnel the source pin is the caller's to ask"
     );
+    // A datapath's own escape pins its socket to a physical link, where the
+    // source asked for is the right one.
+    let (identity, _mnemonic) = WarrenIdentity::generate();
+    let escaped = crate::supervisor::DialCarrier {
+        bypass: Some(warren_transport::SocketBypass::BoundIf(4)),
+        in_system_tunnel: false,
+    }
+    .applied_to(
+        warren_transport::MultihopClientTunnel::new(identity.signing_key()),
+        true,
+    );
+    assert!(escaped.auto_local_ip());
 }
 
 #[test]
@@ -4357,11 +4389,30 @@ fn a_carrier_bypass_reaches_the_dial_the_datapath_will_make() {
         false,
         false,
         None,
-        None,
+        crate::supervisor::DialCarrier::default(),
     );
     assert!(
-        plain.socket_bypass().is_none(),
-        "a dial given no bypass marks nothing"
+        plain.socket_bypass().is_none() && !plain.carrier_in_tunnel(),
+        "a dial on a plain route marks nothing and is in no tunnel"
+    );
+
+    // Where the routing table sends the socket into the system Warren tunnel
+    // there is nothing to bind, and the dial still has to start at the size
+    // that tunnel carries.
+    let nested = crate::supervisor::multihop_dial(
+        warren_transport::MultihopClientTunnel::new(identity.signing_key()),
+        &exit,
+        false,
+        false,
+        None,
+        crate::supervisor::DialCarrier {
+            bypass: None,
+            in_system_tunnel: true,
+        },
+    );
+    assert!(
+        nested.socket_bypass().is_none() && nested.carrier_in_tunnel(),
+        "a dial inside the system tunnel is told so"
     );
 
     let bypass = warren_transport::SocketBypass::Fwmark(0x7761_7272);
@@ -4371,7 +4422,10 @@ fn a_carrier_bypass_reaches_the_dial_the_datapath_will_make() {
         false,
         false,
         None,
-        Some(bypass),
+        crate::supervisor::DialCarrier {
+            bypass: Some(bypass),
+            in_system_tunnel: false,
+        },
     );
     assert_eq!(
         marked.socket_bypass(),
@@ -4508,14 +4562,20 @@ fn a_packet_datapath_reapplies_its_carrier_bypass_on_a_migration_rebind() {
     // unless the same escape is reapplied. A plain rebind here hairpins the
     // carrier into the tunnel it carries.
     use crate::client::{PacketDatapathConfig, packet_migration_policy};
-    assert!(
-        matches!(
-            packet_migration_policy(&PacketDatapathConfig::default()).rebind_policy(),
-            warren_transport::RebindPolicy::Plain
-        ),
-        "a device whose clients capture nothing needs no escape"
-    );
+    // A device whose clients capture nothing has no escape to reapply: its
+    // rebind goes where its dial went, which is read from the host when the
+    // rebind happens.
+    let follows_the_host = packet_migration_policy(&PacketDatapathConfig::default());
+    assert!(follows_the_host.bypass.is_none() && follows_the_host.nest.is_some());
     let bypass = warren_transport::SocketBypass::Fwmark(0x7761_7272);
+    let escapes = packet_migration_policy(&PacketDatapathConfig {
+        dns_override: false,
+        socket_bypass: Some(bypass),
+    });
+    assert!(
+        escapes.nest.is_none(),
+        "a device with its own escape never reads the host for another binding"
+    );
     assert!(
         matches!(
             packet_migration_policy(&PacketDatapathConfig {

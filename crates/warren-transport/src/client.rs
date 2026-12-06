@@ -18,17 +18,18 @@ use warrenguard_socket_bypass::{SocketBypass, apply as apply_socket_bypass};
 use crate::tls;
 
 /// Resolves the QUIC endpoint bind address: an explicit pin wins; else, when
-/// `auto` is set, the detected default-route source IP (port 0); else `None`
-/// (unspecified bind, OS chooses). Shared by both tunnels.
+/// `auto` is set, the source IP a socket carrying `bypass` would use (port 0);
+/// else `None` (unspecified bind, OS chooses). Shared by both tunnels.
 pub(crate) fn effective_bind(
     explicit: Option<SocketAddr>,
     auto: bool,
     exit_addr: SocketAddr,
+    bypass: Option<SocketBypass>,
 ) -> Option<SocketAddr> {
     if explicit.is_some() {
         return explicit;
     }
-    auto.then(|| local_ip_for_endpoint(exit_addr).map(|ip| SocketAddr::new(ip, 0)))
+    auto.then(|| local_ip_toward(exit_addr, bypass).map(|ip| SocketAddr::new(ip, 0)))
         .flatten()
 }
 
@@ -82,12 +83,23 @@ pub(crate) fn reachability(target: SocketAddr, bypass: Option<SocketBypass>) -> 
 /// case the caller should fall back to an unspecified bind (let the OS choose).
 #[must_use]
 pub fn local_ip_for_endpoint(exit_addr: SocketAddr) -> Option<std::net::IpAddr> {
-    let bind: SocketAddr = if exit_addr.is_ipv6() {
-        SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
-    } else {
-        SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)
-    };
-    let sock = std::net::UdpSocket::bind(bind).ok()?;
+    local_ip_toward(exit_addr, None)
+}
+
+/// [`local_ip_for_endpoint`] for a socket that carries `bypass`: the probe
+/// takes the same mark or binding as the dial socket, as the route probe of
+/// [`reachability`] does, so the address it reads is one that socket can send
+/// from. An address read without it belongs to the interface the routing table
+/// picks, which a bound socket does not leave by. `None` when the bypass
+/// cannot be installed: no pin, never the address of another route.
+pub(crate) fn local_ip_toward(
+    exit_addr: SocketAddr,
+    bypass: Option<SocketBypass>,
+) -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind(unspecified_like(exit_addr)).ok()?;
+    if let Some(bypass) = bypass {
+        apply_socket_bypass(&sock, bypass).ok()?;
+    }
     sock.connect(exit_addr).ok()?;
     let local = sock.local_addr().ok()?.ip();
     (!local.is_unspecified()).then_some(local)
@@ -290,6 +302,16 @@ pub(crate) fn warren_transport_config_with_idle_cover(
     idle_cover: bool,
 ) -> Arc<quinn::TransportConfig> {
     warrenguard_transport_core::warren_transport_config_client_with_idle_cover(true, idle_cover)
+}
+
+/// The client profile of a dial whose carrier travels inside another tunnel:
+/// the engine client profile with the path MTU search started at the QUIC
+/// floor ([`warrenguard_transport_core::warren_transport_config_client_routed`]),
+/// the size the interface of any tunnel carries. `idle_cover` as in
+/// [`warren_transport_config_with_idle_cover`].
+#[must_use]
+pub(crate) fn warren_transport_config_in_tunnel(idle_cover: bool) -> Arc<quinn::TransportConfig> {
+    warrenguard_transport_core::warren_transport_config_client_routed(true, idle_cover)
 }
 
 /// Picks the transport config for a dial: an explicit caller override wins, else
@@ -583,16 +605,35 @@ mod tests {
         );
     }
 
+    /// The source address is picked for the socket that will dial, so the
+    /// probe carries that socket's binding. A binding that cannot be installed
+    /// gives no address: the address of another route would pin the dial
+    /// socket where it does not go. (A probe that ignored the binding would
+    /// answer loopback here.)
+    #[test]
+    fn a_source_address_is_never_read_past_a_binding_that_failed() {
+        #[cfg(target_os = "linux")]
+        let foreign = SocketBypass::BoundIf(1);
+        #[cfg(not(target_os = "linux"))]
+        let foreign = SocketBypass::Fwmark(0x7761_7272);
+        let exit: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(local_ip_toward(exit, Some(foreign)), None);
+        assert_eq!(effective_bind(None, true, exit, Some(foreign)), None);
+    }
+
     #[test]
     fn effective_bind_prefers_explicit_then_auto_then_unspecified() {
         let exit: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let explicit: SocketAddr = "10.0.0.5:0".parse().unwrap();
         // An explicit pin always wins, even with auto on.
-        assert_eq!(effective_bind(Some(explicit), true, exit), Some(explicit));
+        assert_eq!(
+            effective_bind(Some(explicit), true, exit, None),
+            Some(explicit)
+        );
         // No pin, no auto: let the OS choose (unspecified bind).
-        assert_eq!(effective_bind(None, false, exit), None);
+        assert_eq!(effective_bind(None, false, exit, None), None);
         // No pin, auto on: detect the source IP (loopback here), OS-chosen port.
-        let auto = effective_bind(None, true, exit).expect("auto detects a source");
+        let auto = effective_bind(None, true, exit, None).expect("auto detects a source");
         assert_eq!(
             auto.ip(),
             std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST)
