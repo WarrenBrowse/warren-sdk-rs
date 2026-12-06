@@ -480,7 +480,7 @@ impl SupervisedProxyHandle {
             pin_task.abort();
         }
         let task = std::mem::replace(&mut self.task, tokio::spawn(async {}));
-        end_gracefully(self.handed_out.end(), task, session).await;
+        end_gracefully(self.handed_out.end(), vec![task], session).await;
     }
 }
 
@@ -742,7 +742,7 @@ impl SupervisedPacketHandle {
     pub async fn close(mut self) {
         let session = current_session(&self.forwarder_rx, |f| &f.session);
         let task = std::mem::replace(&mut self.task, tokio::spawn(async {}));
-        end_gracefully(self.handed_out.end(), task, session).await;
+        end_gracefully(self.handed_out.end(), vec![task], session).await;
     }
 }
 
@@ -1014,17 +1014,22 @@ fn current_session<F>(
         .and_then(|forwarder| session(forwarder).upgrade())
 }
 
-/// A supervised handle's end, in the one order that reaches the exit: the
-/// forwards' deletes while the tunnel carries them, then the supervisor
-/// stopped (so nothing redials), then the session closed and its close sent.
-/// `releases` is `None` when the handle already ended.
-async fn end_gracefully(
+/// A datapath's end, in the one order that reaches the exit: the forwards'
+/// deletes while the tunnel carries them, then the datapath's tasks stopped
+/// (so nothing redials or migrates the session), then the session closed and
+/// its close sent. `releases` is `None` when the handle already ended.
+///
+/// The end of the supervised handles and of the system VPN's TUN datapath
+/// ([`crate::TunDatapathHandle`]), which hands out no forwards.
+pub(crate) async fn end_gracefully(
     releases: Option<Vec<ReleaseFuture>>,
-    task: tokio::task::JoinHandle<()>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
     session: Option<Arc<warren_transport::MultihopSession>>,
 ) {
     let Some(releases) = releases else {
-        task.abort();
+        for task in &tasks {
+            task.abort();
+        }
         return;
     };
     let mut pending = tokio::task::JoinSet::new();
@@ -1035,42 +1040,77 @@ async fn end_gracefully(
         while pending.join_next().await.is_some() {}
     })
     .await;
-    task.abort();
-    let _ = task.await;
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
     if let Some(session) = session {
         let _ = session.close_gracefully(END_CLOSE_BUDGET).await;
+    }
+}
+
+/// When a synchronous stop or a drop runs a datapath's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndTiming {
+    /// Before the stop returns, on a multi-thread runtime: a stop is called by
+    /// the host, so it can wait, and `block_in_place` hands this worker's
+    /// queue to another thread meanwhile, so the end never waits on a task
+    /// stuck behind it. In the background on a current-thread runtime.
+    BeforeReturning,
+    /// In the background: a drop does not block, since it can run while its
+    /// runtime shuts down, whose drivers would then never finish the end.
+    InBackground,
+}
+
+/// Runs the end `end` builds on the caller's tokio runtime, as `timing` asks.
+/// Returns `false`, building nothing, outside a runtime: nothing could drive
+/// the end there, and the caller stops what it can at once.
+pub(crate) fn run_end<F>(timing: EndTiming, end: impl FnOnce(&tokio::runtime::Handle) -> F) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let end = end(&runtime);
+    if timing == EndTiming::BeforeReturning
+        && runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(|| runtime.block_on(end));
+    } else {
+        runtime.spawn(end);
+    }
+    true
+}
+
+/// A supervised handle's end without an `.await`: [`end_gracefully`] run as
+/// `timing` asks, or the supervisor aborted at once outside a runtime.
+fn end_on_runtime(
+    timing: EndTiming,
+    handed_out: &HandedOut,
+    task: &mut tokio::task::JoinHandle<()>,
+    session: Option<Arc<warren_transport::MultihopSession>>,
+) {
+    let ran = run_end(timing, |runtime| {
+        let task = std::mem::replace(&mut *task, runtime.spawn(async {}));
+        end_gracefully(handed_out.end(), vec![task], session)
+    });
+    if !ran {
+        task.abort();
     }
 }
 
 /// The end a synchronous stop makes: [`end_gracefully`] run to completion
 /// before it returns on a multi-thread runtime, the background end of a drop
 /// elsewhere.
-///
-/// A drop does not block: it can run while its runtime shuts down, whose
-/// drivers would then never finish the end. A stop is called by the host, so
-/// it can wait, and `block_in_place` hands this worker's queue to another
-/// thread meanwhile, so the end never waits on a task stuck behind it.
 fn end_before_returning(
     handed_out: &HandedOut,
     task: &mut tokio::task::JoinHandle<()>,
     session: Option<Arc<warren_transport::MultihopSession>>,
 ) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        task.abort();
-        return;
-    };
-    if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-        end_in_background(handed_out, task, session);
-        return;
-    }
-    let Some(releases) = handed_out.end() else {
-        task.abort();
-        return;
-    };
-    let task = std::mem::replace(task, runtime.spawn(async {}));
-    tokio::task::block_in_place(|| {
-        runtime.block_on(end_gracefully(Some(releases), task, session));
-    });
+    end_on_runtime(EndTiming::BeforeReturning, handed_out, task, session);
 }
 
 /// The best effort a dropped handle makes: [`end_gracefully`] on the runtime
@@ -1080,16 +1120,7 @@ fn end_in_background(
     task: &mut tokio::task::JoinHandle<()>,
     session: Option<Arc<warren_transport::MultihopSession>>,
 ) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        task.abort();
-        return;
-    };
-    let Some(releases) = handed_out.end() else {
-        task.abort();
-        return;
-    };
-    let task = std::mem::replace(task, runtime.spawn(async {}));
-    runtime.spawn(end_gracefully(Some(releases), task, session));
+    end_on_runtime(EndTiming::InBackground, handed_out, task, session);
 }
 
 /// What a graceful stop did to a forwarded port's mapping at the exit.

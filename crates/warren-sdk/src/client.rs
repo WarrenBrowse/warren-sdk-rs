@@ -1390,13 +1390,6 @@ impl<T: HttpTransport> WarrenClient<T> {
             .await
             .map_err(|e| SdkError::Tun(std::io::Error::other(format!("dns push: {e}"))))?;
 
-        // Reach the QUIC path before the sink moves into the pump: the migration
-        // watchdog rebinds and probes it on a network change. Weakly, so it can
-        // never keep a torn-down tunnel alive.
-        let migration_session = warren_net::PacketSink::multihop_session(&sink)
-            .as_ref()
-            .map(Arc::downgrade)
-            .unwrap_or_default();
         #[cfg(target_os = "macos")]
         let migration_policy = crate::supervisor::MigrationPolicy {
             // The carrier is deliberately left unbound on macOS, so its escape
@@ -1423,10 +1416,8 @@ impl<T: HttpTransport> WarrenClient<T> {
         let migration_policy = crate::supervisor::MigrationPolicy::default();
 
         // Start forwarding so the device actually carries traffic, then verify.
-        let (tun_sink, bridge) =
-            warren_net::tun_channels(device, warren_tun::Framing::for_target_os(), mtu);
-        let driver = tokio::spawn(bridge.run());
-        let pump = tokio::spawn(warren_net::forward_bidirectional(tun_sink, sink));
+        let mut datapath =
+            TunDatapath::start(device, warren_tun::Framing::for_target_os(), mtu, sink);
 
         // Verify the tunnel forwards end to end, then (and only then) arm the
         // killswitch. On a dead verdict or a killswitch error the helper aborts the
@@ -1439,10 +1430,7 @@ impl<T: HttpTransport> WarrenClient<T> {
                     .await
                     .map_err(|e| SdkError::Tun(std::io::Error::other(format!("killswitch: {e}"))))
             },
-            || {
-                driver.abort();
-                pump.abort();
-            },
+            || datapath.abort(),
         )
         .await?;
 
@@ -1454,16 +1442,14 @@ impl<T: HttpTransport> WarrenClient<T> {
         // caller rebuilding the datapath, which is what any tunnel loss already
         // asks of it. Armed after the killswitch so the host is fail-closed for
         // the whole window the watchdog can act in.
-        let migration = tokio::spawn(crate::supervisor::watch_datapath_migration(
+        datapath.watch(tokio::spawn(crate::supervisor::watch_datapath_migration(
             crate::supervisor::NetworkWatch::system(),
-            migration_session,
+            datapath.session(),
             migration_policy,
-        ));
+        )));
 
         Ok(TunDatapathHandle {
-            driver,
-            pump,
-            migration,
+            datapath,
             route_guard,
             dns_guard,
             #[cfg(target_os = "macos")]
@@ -2708,11 +2694,118 @@ type KsBackend = warrenguard_killswitch_os::MacosKillswitch;
 #[cfg(all(unix, feature = "experimental-tun", target_os = "linux"))]
 type KsBackend = warrenguard_killswitch_os::LinuxKillswitch;
 
+/// The running part of a privileged TUN datapath: the tasks that move its
+/// packets (the migration watchdog, the pump between the device and the
+/// tunnel, the device driver) and the session they carry. Its end is the
+/// supervised handles' graceful end: the tasks stopped, then the session closed
+/// at its exit within the close budget. Dropped, it only aborts its tasks, and
+/// the exit keeps the session (and its token serial) until its idle timeout.
+#[cfg(all(unix, feature = "experimental-tun"))]
+pub(crate) struct TunDatapath {
+    /// Stopped in this order: the watchdog first, so nothing migrates the
+    /// session while it closes.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Weak, so the datapath never keeps a torn-down tunnel alive.
+    session: std::sync::Weak<MultihopSession>,
+}
+
+#[cfg(all(unix, feature = "experimental-tun"))]
+impl TunDatapath {
+    /// Starts moving packets between `device` and the tunnel `sink` carries.
+    pub(crate) fn start<D>(
+        device: D,
+        framing: warren_tun::Framing,
+        mtu: u16,
+        sink: MultihopPacketSink,
+    ) -> Self
+    where
+        D: warren_tun::RawTunDevice + std::os::fd::AsRawFd + Send + 'static,
+    {
+        let session = warren_net::PacketSink::multihop_session(&sink)
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        let (tun_sink, bridge) = warren_net::tun_channels(device, framing, mtu);
+        let driver = tokio::spawn(async move {
+            let _ = bridge.run().await;
+        });
+        let pump = tokio::spawn(async move {
+            let _ = warren_net::forward_bidirectional(tun_sink, sink).await;
+        });
+        Self {
+            tasks: vec![pump, driver],
+            session,
+        }
+    }
+
+    /// The session the datapath carries, weakly.
+    pub(crate) fn session(&self) -> std::sync::Weak<MultihopSession> {
+        self.session.clone()
+    }
+
+    /// Adds the task that watches the session's path (the migration
+    /// watchdog), stopped first at the end.
+    pub(crate) fn watch(&mut self, watchdog: tokio::task::JoinHandle<()>) {
+        self.tasks.insert(0, watchdog);
+    }
+
+    /// Aborts every task at once, closing the device and leaving the session
+    /// to the exit's idle timeout.
+    pub(crate) fn abort(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
+    /// Stops the tasks and ends the session at its exit, bounded by the close
+    /// budget. A second end has nothing left to stop or close.
+    pub(crate) async fn end(&mut self) {
+        self.take_end().await;
+    }
+
+    /// [`Self::end`] without an `.await`, run before this returns when the
+    /// caller is on a multi-thread tokio runtime, in the background on another
+    /// runtime, and the tasks aborted outside one.
+    pub(crate) fn end_before_returning(&mut self) {
+        let timing = crate::supervisor::EndTiming::BeforeReturning;
+        if !crate::supervisor::run_end(timing, |_| self.take_end()) {
+            self.abort();
+        }
+    }
+
+    /// The supervised handles' end over this datapath's tasks and session,
+    /// which it takes: no forward to release, the tasks stopped, the session
+    /// closed.
+    fn take_end(&mut self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        crate::supervisor::end_gracefully(
+            Some(Vec::new()),
+            std::mem::take(&mut self.tasks),
+            std::mem::take(&mut self.session).upgrade(),
+        )
+    }
+}
+
+#[cfg(all(unix, feature = "experimental-tun"))]
+impl Drop for TunDatapath {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 /// Handle to a running privileged TUN datapath (from
-/// [`WarrenClient::start_tun_multihop`]). Dropping it stops the datapath: both
-/// background tasks are aborted (closing the device and the tunnel) and the
-/// routing / DNS / killswitch guards revert on their own field drops, declared so
-/// the killswitch (fail-closed) is torn down last.
+/// [`WarrenClient::start_tun_multihop`]).
+///
+/// [`Self::close`] (or [`Self::shutdown`] where the host cannot `.await`) is
+/// the end a host owes the exit: the session is ended there within a one-second
+/// budget, while the killswitch still holds, then the routing, DNS and
+/// killswitch revert. A session left open holds its token serial at the exit
+/// until the idle timeout, and the wallet's next sessions are refused as the
+/// device limit while five of them do.
+///
+/// Dropping it stops the datapath without that end: its tasks are aborted
+/// (closing the device and leaving the session to the exit's idle timeout) and
+/// the routing / DNS / killswitch guards revert on their own field drops,
+/// declared so the killswitch (fail-closed) is torn down last.
 ///
 /// EXPERIMENTAL, Unix-only, behind the `experimental-tun` feature.
 #[cfg(all(unix, feature = "experimental-tun"))]
@@ -2721,11 +2814,9 @@ type KsBackend = warrenguard_killswitch_os::LinuxKillswitch;
 // field order is the load-bearing teardown order, so they must stay owned fields.
 #[allow(dead_code)]
 pub struct TunDatapathHandle {
-    driver: tokio::task::JoinHandle<std::io::Result<()>>,
-    pump: tokio::task::JoinHandle<Result<(), warren_net::NetError>>,
-    // Migrates the QUIC path across network changes; aborted with the datapath
-    // so it can never act on a session the caller has already torn down.
-    migration: tokio::task::JoinHandle<()>,
+    // Declared first: its tasks stop (closing the device and the tunnel)
+    // before any guard reverts.
+    datapath: TunDatapath,
     // Reverts the split-default `/1` capture on drop (physical default resumes).
     route_guard: Option<warrenguard_route_split::platform_net::RouteSplitGuard>,
     // Restores the system resolvers on drop.
@@ -2747,14 +2838,33 @@ impl std::fmt::Debug for TunDatapathHandle {
 }
 
 #[cfg(all(unix, feature = "experimental-tun"))]
-impl Drop for TunDatapathHandle {
-    fn drop(&mut self) {
-        // Abort the datapath tasks (closes the device + tunnel). The routing, DNS,
-        // carrier-route and killswitch guards then revert on their field drops
-        // (declaration order), leaving the host as found. Best-effort throughout.
-        self.driver.abort();
-        self.pump.abort();
-        self.migration.abort();
+impl TunDatapathHandle {
+    /// Ends the session at its exit, then stops the datapath and reverts the
+    /// host: the tasks stopped, the session closed and its close sent (at most
+    /// one second when the exit does not answer, the killswitch holding all
+    /// along, so the close leaves by the carrier and nothing else leaves),
+    /// then the routing, DNS and killswitch reverted, the killswitch last.
+    pub async fn close(mut self) {
+        self.datapath.end().await;
+    }
+
+    /// [`Self::close`] without an `.await`: the end runs to completion before
+    /// this returns when the caller is on a multi-thread tokio runtime, and
+    /// the guards revert after it. On a current-thread runtime the end runs in
+    /// the background while the guards revert at once, and a host that ends
+    /// there owes its exit `close().await`.
+    pub fn shutdown(mut self) {
+        self.datapath.end_before_returning();
+    }
+
+    /// Ends the session at its exit and stops the datapath, as
+    /// [`Self::close`] does, and leaves the routing, DNS and killswitch in
+    /// place: the host stays fail-closed with nothing forwarding. Dropping
+    /// the handle afterwards reverts them; forgetting it keeps the
+    /// killswitch installed past the process, the held block of a lockdown
+    /// stop, without leaving the session open at the exit.
+    pub async fn end_session(&mut self) {
+        self.datapath.end().await;
     }
 }
 

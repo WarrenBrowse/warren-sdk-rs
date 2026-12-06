@@ -7416,6 +7416,122 @@ fn a_shut_down_handle_leaves_the_wallets_other_session_up() {
     });
 }
 
+/// The VPN-mode datapath (the system-VPN daemon's) ends its session at the
+/// exit when it stops, as the supervised handles do. A real
+/// [`crate::TunDatapathHandle`] needs a kernel device and root, so these drive
+/// the datapath it holds over a socket pair standing in for the device.
+#[cfg(all(unix, feature = "experimental-tun"))]
+mod tun_datapath_end {
+    use super::*;
+    use crate::client::TunDatapath;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::unix::net::UnixStream;
+
+    /// A TUN device over one end of a `UnixStream` pair: a pollable fd the
+    /// datapath's driver registers as it would a kernel device's.
+    struct FdDevice(UnixStream);
+
+    impl warren_tun::RawTunDevice for FdDevice {
+        fn read_frame(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+        fn write_frame(&mut self, frame: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(frame)
+        }
+    }
+
+    impl AsRawFd for FdDevice {
+        fn as_raw_fd(&self) -> RawFd {
+            self.0.as_raw_fd()
+        }
+    }
+
+    /// A datapath carrying a fresh session to the fake exit at `addr`, and the
+    /// device's other end, which the caller keeps open (an end of file would
+    /// read as a device that stopped).
+    async fn datapath_to(
+        client: &DefaultClient,
+        addr: SocketAddr,
+        keys: &warren_test_support::MultihopExitKeys,
+    ) -> (TunDatapath, UnixStream) {
+        let sink = client
+            .connect_multihop(&fake_verified_exit(addr, keys))
+            .await
+            .expect("the session comes up");
+        let (device, peer) = UnixStream::pair().expect("socket pair");
+        let datapath = TunDatapath::start(FdDevice(device), warren_tun::Framing::Bare, 1280, sink);
+        (datapath, peer)
+    }
+
+    /// A system VPN that stops and exits (a disconnect, a SIGTERM) must have
+    /// ended its session at the exit, not left it there for the idle timeout:
+    /// an open one keeps its token serial, and five such stops within that
+    /// timeout leave the wallet's next session refused as the device limit,
+    /// on another exit as on the same one. The runtime is dropped right after
+    /// the stop returns, as a process exit would.
+    #[test]
+    fn a_tun_datapath_stopped_has_ended_its_session_at_the_exit_when_its_process_goes() {
+        let exit_runtime = tokio::runtime::Runtime::new().expect("exit runtime");
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let (addr, keys, observed) = exit_runtime.block_on(
+            warren_test_support::spawn_migratable_multihop_exit(exit_key, true),
+        );
+        let client_runtime = tokio::runtime::Runtime::new().expect("client runtime");
+        let _peer = client_runtime.block_on(async {
+            let (mut datapath, peer) = datapath_to(&test_client(), addr, &keys).await;
+            assert_eq!(observed.open(), 1, "one session open at the exit");
+
+            datapath.end_before_returning();
+            peer
+        });
+        drop(client_runtime);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while observed.open() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            observed.open(),
+            0,
+            "a stopped TUN datapath must end its session with the client, not at the exit's idle timeout"
+        );
+    }
+
+    /// The awaited end closes the datapath's own session and only that one:
+    /// another session of the same wallet at the same exit stays up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tun_datapath_ended_closes_its_own_session_only() {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let (addr, keys, observed) =
+            warren_test_support::spawn_migratable_multihop_exit(exit_key, true).await;
+        let client = test_client();
+        let (mut ending, _ending_peer) = datapath_to(&client, addr, &keys).await;
+        let (staying, _staying_peer) = datapath_to(&client, addr, &keys).await;
+        assert_eq!(observed.open(), 2, "two sessions open at the exit");
+
+        tokio::time::timeout(Duration::from_secs(3), ending.end())
+            .await
+            .expect("the end is bounded");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while observed.open() > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(
+            observed.open(),
+            1,
+            "the end must close its own session and only that one"
+        );
+        let session = staying.session().upgrade().expect("the other session runs");
+        assert!(
+            session.connection().close_reason().is_none(),
+            "the wallet's other session must stay up"
+        );
+    }
+}
+
 mod no_wallet_without_a_token {
     //! A client built with the default admission, whose account has no
     //! token (no subscription), sends no setup that names the wallet in any

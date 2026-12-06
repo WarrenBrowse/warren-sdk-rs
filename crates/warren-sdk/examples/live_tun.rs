@@ -19,9 +19,10 @@
 //!      egress (e.g. `curl https://checkip.amazonaws.com` should show the exit's
 //!      IP, and `ip route` should show the split-default capture).
 //!
-//! Dropping the returned handle tears the datapath down and reverts the routing
-//! and killswitch (the handle restores them on drop, and `start_tun_multihop`
-//! itself fail-safe reverts a partial setup).
+//! `close().await` on the returned handle ends the session at the exit, then
+//! tears the datapath down and reverts the routing and killswitch (a drop
+//! reverts them too, but leaves the session at the exit for its idle timeout;
+//! `start_tun_multihop` itself fail-safe reverts a partial setup).
 //!
 //! The privileged datapath (`start_tun_multihop`) is Unix-only and behind the
 //! `experimental-tun` feature, so this example is a no-op stub elsewhere (it must
@@ -83,10 +84,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  curl -s https://checkip.amazonaws.com   # should show the exit IP");
     println!("  ip route                                # split-default via {TUN_NAME}");
 
-    // A Ctrl-C that kills the process without running `handle`'s Drop would
+    // A Ctrl-C that kills the process without running `handle`'s end would
     // strand the host behind the killswitch (block-all pf/nftables, hijacked
     // DNS) until the next apply reconciles it. Catch the signal and fall
-    // through to the explicit drop instead.
+    // through to the explicit close instead.
     tokio::select! {
         _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
         _ = tokio::signal::ctrl_c() => {
@@ -94,8 +95,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    drop(handle);
-    println!("datapath torn down.");
+    handle.close().await;
+    println!("session ended at the exit, datapath torn down.");
     Ok(())
 }
 

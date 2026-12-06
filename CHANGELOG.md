@@ -9,6 +9,25 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- The system VPN's TUN datapath now has the graceful end of the supervised
+  handles: `TunDatapathHandle::close()` (and `shutdown()` where the host
+  cannot `.await`) stops the datapath's tasks, ends the session at its exit
+  within the same one-second close budget, and only then reverts the routing,
+  DNS and killswitch, the killswitch last, so the close leaves by the carrier
+  while every other packet is still blocked. `end_session()` does the same
+  end and leaves the routing, DNS and killswitch in place, for a host that
+  keeps its block past the process (a lockdown stop) without leaving the
+  session open. Before, the handle could only be dropped, which aborted its
+  tasks: a daemon that stopped and exited next left the session, and its
+  token serial, at the exit for the idle timeout, and a quick reconnect of the
+  wallet to another exit was refused as the device limit once five did. The
+  end shares the supervised handles' code (`end_gracefully`, now over a list
+  of tasks, and one place that runs an end before returning or in the
+  background). Tests drive the handle's datapath over a socket pair standing
+  in for the device: a stopped datapath whose runtime is then dropped has
+  ended its session at the fake exit (red with the old abort-only end), and an
+  ended datapath closes its own session and not the wallet's other one.
+
 - `SupervisedProxyHandle::shutdown` and `SupervisedPacketHandle::shutdown`
   now end the session at its exit before they return: on a multi-thread
   tokio runtime they run the graceful end of `close()` in place (bounded as
