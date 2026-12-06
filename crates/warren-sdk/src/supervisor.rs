@@ -1668,10 +1668,10 @@ pub(crate) struct MigrationPolicy {
     /// installable route the rebind is refused and the cycle redials:
     /// fail-closed, never nested.
     pub(crate) carrier_host_route: Option<(std::net::IpAddr, String)>,
-    /// The userland proxy standing aside behind a system Warren tunnel: the
-    /// socket binding that carries a fresh migration socket inside that tunnel
-    /// while the host routes through it, read at rebind time. Unset, and
-    /// answering `None`, leaves the rebind to the other fields.
+    /// The userland proxy, standing aside or not: the socket binding that
+    /// carries a fresh migration socket inside the system Warren tunnel while
+    /// the host routes through it, read at rebind time. Unset, and answering
+    /// `None`, leaves the rebind to the other fields.
     pub(crate) nest: Option<fn() -> Option<warren_transport::SocketBypass>>,
 }
 
@@ -1984,6 +1984,22 @@ pub(crate) struct EpochGuards {
 /// anti-stampede jitter, which a test pins to see the whole spread.
 #[derive(Clone, Copy)]
 pub(crate) struct DrainFraction(pub(crate) fn() -> f64);
+
+impl EpochGuards {
+    /// The guards of a userland proxy's epoch: no pre-migrate gate (it needs
+    /// the candidate pre-flight of the transactional-migration rollout, so a
+    /// drain migrates unconditionally), a moved default path migrates the
+    /// live session and, failing that, redials at once, and the rebind goes
+    /// where the dial goes (`nesting`), standing aside or not.
+    pub(crate) fn userland_proxy(nesting: DialNesting, drain_fraction: DrainFraction) -> Self {
+        Self {
+            pre_migrate: None,
+            network_watch: Some(NetworkWatch::system()),
+            migration: nesting.migration_policy(),
+            drain_fraction,
+        }
+    }
+}
 
 impl Default for DrainFraction {
     fn default() -> Self {
@@ -3008,19 +3024,53 @@ pub(crate) async fn establish_multihop(
     transport_config: Option<std::sync::Arc<warren_transport::TransportConfig>>,
     rtt_cache: std::sync::Arc<std::sync::Mutex<warren_discovery::RttCache>>,
 ) -> Result<EstablishedTunnel<MultihopPacketSink>, SdkError> {
-    // The userland proxy installs no OS tunnel, so its carrier socket has
-    // nothing to escape from; it may have to go INTO the system's one.
-    let bypass = DialNesting::system().bypass_for(exit.endpoint.ip());
-    establish_multihop_with_bypass(
-        auth,
+    let tunnel = userland_multihop_dial(
+        DialNesting::system(),
+        auth.tunnel_to(exit.exit_id).await,
         exit,
         auto_local_ip,
         wants_ipv6,
         transport_config,
-        rtt_cache,
+    );
+    connect_and_place(auth, tunnel, exit, rtt_cache).await
+}
+
+/// The userland proxy's dial to `exit`. The proxy installs no OS tunnel, so
+/// its carrier socket has nothing to escape from; it may have to go INTO the
+/// system's one (`nesting`). A nested socket takes that tunnel's source: the
+/// routing table's source toward the app's own node is the physical card's,
+/// which no reply reaches once the packet is inside the tunnel.
+pub(crate) fn userland_multihop_dial(
+    nesting: DialNesting,
+    tunnel: MultihopClientTunnel,
+    exit: &VerifiedExit,
+    auto_local_ip: bool,
+    wants_ipv6: bool,
+    transport_config: Option<std::sync::Arc<warren_transport::TransportConfig>>,
+) -> MultihopClientTunnel {
+    let bypass = nesting.bypass_for(exit.endpoint.ip());
+    multihop_dial(
+        tunnel,
+        exit,
+        auto_local_ip && bypass.is_none(),
+        wants_ipv6,
+        transport_config,
         bypass,
     )
-    .await
+}
+
+/// Connects a built dial and records where the session was placed.
+async fn connect_and_place(
+    auth: crate::session_tokens::DialAuth,
+    tunnel: MultihopClientTunnel,
+    exit: &VerifiedExit,
+    rtt_cache: std::sync::Arc<std::sync::Mutex<warren_discovery::RttCache>>,
+) -> Result<EstablishedTunnel<MultihopPacketSink>, SdkError> {
+    let established = connect_established(tunnel, exit, rtt_cache)
+        .await
+        .map_err(|e| auth.explain(e))?;
+    auth.placement.placed(exit.exit_id, established.local_ip);
+    Ok(established)
 }
 
 /// [`establish_multihop`] with an explicit carrier-socket bypass, for a
@@ -3045,11 +3095,7 @@ pub(crate) async fn establish_multihop_with_bypass(
         transport_config,
         socket_bypass,
     );
-    let established = connect_established(tunnel, exit, rtt_cache)
-        .await
-        .map_err(|e| auth.explain(e))?;
-    auth.placement.placed(exit.exit_id, established.local_ip);
-    Ok(established)
+    connect_and_place(auth, tunnel, exit, rtt_cache).await
 }
 
 /// Builds the multihop dial for `exit` with the supervised path's options.

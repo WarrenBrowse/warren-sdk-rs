@@ -1024,6 +1024,13 @@ impl MultihopClientTunnel {
         self.socket_bypass
     }
 
+    /// Whether [`Self::with_auto_local_ip`] asked for the routing table's
+    /// source toward the exit.
+    #[must_use]
+    pub fn auto_local_ip(&self) -> bool {
+        self.auto_local_ip
+    }
+
     /// The account public key (TLS identity and PoP key).
     #[must_use]
     pub fn node_id(&self) -> [u8; 32] {
