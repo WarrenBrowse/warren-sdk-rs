@@ -68,6 +68,23 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  doc:
+    # A broken or private intra-doc link compiles and passes clippy: only
+    # rustdoc reports it.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    name: cargo doc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-engine
+        with:
+          token: ${{ secrets.ENGINE_TOKEN }}
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - run: cargo doc --locked --no-deps --workspace
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
   anti-refrag:
     # Only same-repo events reach this job: a fork's run gets none of the
     # secrets it needs.
