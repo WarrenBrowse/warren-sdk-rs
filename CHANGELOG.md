@@ -52,6 +52,17 @@ the pre-release `0.0.x` line.
   ended its session at the fake exit (red with the old abort-only end), and an
   ended datapath closes its own session and not the wallet's other one.
 
+- A userland proxy reaches the exit the Warren app is connected to. The app
+  routes its own node outside its tunnel and its firewall passes that address
+  for root alone, so a proxy whose first dial followed the routing table got
+  no answer from that node, as an exit or as an entry relay, and stayed in
+  `Connecting` (on macOS; Linux routing already carries the dial inside the
+  app's tunnel). While the host's route goes through a Warren system tunnel,
+  the first dial of a supervised proxy is now bound into it, as a migration
+  rebind of a proxy that stands aside already was (`DialNesting`, read at each
+  dial); a loopback, private or link-local destination never is. Measured
+  2026-12-06 on macOS, the app on Paris: a `single` proxy on Paris came up and
+  egressed in France, where the previous build held `/healthz` at 503 for 60 s.
 - `SupervisedProxyHandle::shutdown` and `SupervisedPacketHandle::shutdown`
   now end the session at its exit before they return: on a multi-thread
   tokio runtime they run the graceful end of `close()` in place (bounded as

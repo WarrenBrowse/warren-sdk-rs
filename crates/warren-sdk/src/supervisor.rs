@@ -2956,6 +2956,56 @@ async fn wait_for_drain(
     }
 }
 
+/// Where a userland proxy's dial carries its QUIC socket.
+#[derive(Clone, Copy)]
+pub(crate) struct DialNesting {
+    /// The binding into the system Warren tunnel the host routes through
+    /// right now, or `None` when it routes through none.
+    system_tunnel: fn() -> Option<warren_transport::SocketBypass>,
+}
+
+impl DialNesting {
+    pub(crate) const fn new(system_tunnel: fn() -> Option<warren_transport::SocketBypass>) -> Self {
+        Self { system_tunnel }
+    }
+
+    /// The host's own routes, read at each dial.
+    pub(crate) const fn system() -> Self {
+        Self::new(crate::host_route::system_tunnel_bypass)
+    }
+
+    /// The binding for a dial to `destination`: inside the system Warren
+    /// tunnel while the host routes through one, so the dial reaches the
+    /// node that tunnel's own daemon keeps for itself as it reaches any
+    /// other; the routing table otherwise. A node on this host or its own
+    /// network is never reached through a remote exit.
+    pub(crate) fn bypass_for(
+        self,
+        destination: std::net::IpAddr,
+    ) -> Option<warren_transport::SocketBypass> {
+        if is_local(destination) {
+            return None;
+        }
+        (self.system_tunnel)()
+    }
+}
+
+/// Loopback, private, link-local and unique-local addresses.
+fn is_local(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_local(v4.into()))
+        }
+    }
+}
+
 /// Opens a sealed multihop tunnel to `exit` and packages it with the netstack
 /// addressing derived from its fresh `IpAssign`. The (re)connect step shared by
 /// the supervised single-exit and failover datapaths.
@@ -2968,7 +3018,8 @@ pub(crate) async fn establish_multihop(
     rtt_cache: std::sync::Arc<std::sync::Mutex<warren_discovery::RttCache>>,
 ) -> Result<EstablishedTunnel<MultihopPacketSink>, SdkError> {
     // The userland proxy installs no OS tunnel, so its carrier socket has
-    // nothing to escape from.
+    // nothing to escape from; it may have to go INTO the system's one.
+    let bypass = DialNesting::system().bypass_for(exit.endpoint.ip());
     establish_multihop_with_bypass(
         auth,
         exit,
@@ -2976,7 +3027,7 @@ pub(crate) async fn establish_multihop(
         wants_ipv6,
         transport_config,
         rtt_cache,
-        None,
+        bypass,
     )
     .await
 }
@@ -3209,6 +3260,75 @@ mod nest_policy_tests {
             policy.rebind_policy(),
             warren_transport::RebindPolicy::Plain
         ));
+    }
+}
+
+#[cfg(test)]
+mod dial_nesting_tests {
+    use super::*;
+
+    fn system_tunnel() -> Option<warren_transport::SocketBypass> {
+        Some(warren_transport::SocketBypass::BoundIf(14))
+    }
+
+    fn no_system_tunnel() -> Option<warren_transport::SocketBypass> {
+        None
+    }
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// The Warren app keeps its node's address for its own daemon: it routes
+    /// that address outside its tunnel and passes it for root alone. A first
+    /// dial that follows the routing table to that node is dropped there and
+    /// the proxy never comes up; bound into the app's tunnel it reaches the
+    /// node like any other (measured 2026-12-06 on macOS, the app on
+    /// `fr-par-bdem1`: the proxy came up bound, and held `/healthz` at 503
+    /// for 60 s unbound).
+    #[test]
+    fn a_dial_nests_in_the_system_tunnel_while_the_host_routes_through_it() {
+        let nesting = DialNesting::new(system_tunnel);
+        for node in ["198.51.100.7", "2001:db8::7"] {
+            assert!(
+                matches!(
+                    nesting.bypass_for(ip(node)),
+                    Some(warren_transport::SocketBypass::BoundIf(14))
+                ),
+                "a dial to {node} must go inside the system tunnel"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dial_follows_the_routing_table_when_no_system_tunnel_carries_the_host() {
+        assert!(
+            DialNesting::new(no_system_tunnel)
+                .bypass_for(ip("198.51.100.7"))
+                .is_none()
+        );
+    }
+
+    /// A node on this host or its own network is not reached through a remote
+    /// exit: a test exit on loopback, a lab relay on the LAN.
+    #[test]
+    fn a_dial_to_a_local_address_is_never_nested() {
+        let nesting = DialNesting::new(system_tunnel);
+        for local in [
+            "127.0.0.1",
+            "::1",
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.20",
+            "169.254.1.1",
+            "fe80::1",
+            "fd00::5",
+        ] {
+            assert!(
+                nesting.bypass_for(ip(local)).is_none(),
+                "{local} must not be dialed through the system tunnel"
+            );
+        }
     }
 }
 
