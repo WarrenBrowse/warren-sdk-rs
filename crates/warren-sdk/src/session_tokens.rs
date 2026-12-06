@@ -45,6 +45,14 @@ const RETRY_PERIOD: Duration = Duration::from_secs(60);
 /// answered, no dial waits on a refresh again.
 const FIRST_ANSWER_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a dial that found no token for the current epoch waits for the
+/// refresh it asked for.
+const ASKED_REFRESH_WAIT: Duration = Duration::from_secs(5);
+
+/// The least time between two refreshes dials ask for, so a supervisor that
+/// redials an empty wallet at its backoff pace does not drive the issuer.
+const ASKED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Epochs past the current one a refresh mints. The issuer serves a derived
 /// batch again to whoever sends it, so a narrow window loses nothing across a
 /// restart, and a launch costs a few signed requests rather than one per
@@ -146,6 +154,12 @@ struct Inner {
     banned: Mutex<Option<(warren_api::BanReasonCode, Option<u64>)>>,
     /// `true` once the first refresh has come back, whatever it answered.
     answered: tokio::sync::watch::Sender<bool>,
+    /// How many refreshes have come back.
+    refreshed: tokio::sync::watch::Sender<u64>,
+    /// Cuts the refresh task's wait short: a dial found no token.
+    asked: Arc<tokio::sync::Notify>,
+    /// When a dial last asked for a refresh.
+    last_asked: Mutex<Option<tokio::time::Instant>>,
     refresh: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -164,6 +178,9 @@ impl Inner {
             clock_refused: Mutex::new(None),
             banned: Mutex::new(None),
             answered: tokio::sync::watch::channel(false).0,
+            refreshed: tokio::sync::watch::channel(0).0,
+            asked: Arc::new(tokio::sync::Notify::new()),
+            last_asked: Mutex::new(None),
             refresh: Mutex::new(None),
         })
     }
@@ -222,15 +239,37 @@ impl Inner {
                     tracing::debug!(%error, "session token refresh failed");
                 }
                 inner.answered.send_replace(true);
+                inner.refreshed.send_modify(|n| *n += 1);
                 let next = if inner.batch.holds_current((inner.clock)()) {
                     REFRESH_PERIOD
                 } else {
                     RETRY_PERIOD
                 };
+                let asked = Arc::clone(&inner.asked);
                 drop(inner);
-                tokio::time::sleep(next).await;
+                tokio::select! {
+                    () = tokio::time::sleep(next) => {}
+                    () = asked.notified() => {}
+                }
             }
         }));
+    }
+}
+
+impl Inner {
+    /// Whether a dial may ask for a refresh now, at most once per
+    /// [`ASKED_REFRESH_INTERVAL`]; records the ask when it may.
+    fn may_ask(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        let mut last = self
+            .last_asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|at| now.saturating_duration_since(at) < ASKED_REFRESH_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 }
 
@@ -342,7 +381,21 @@ impl SessionTokens {
     pub(crate) async fn source(&self) -> Arc<dyn SessionTokenSource> {
         self.inner.ensure_refreshing();
         let mut answered = self.inner.answered.subscribe();
+        let answered_before = *answered.borrow_and_update();
         let _ = tokio::time::timeout(FIRST_ANSWER_WAIT, answered.wait_for(|done| *done)).await;
+        // An answer that came before this dial and left the epoch empty (the
+        // issuer was out of reach then): ask again now, rather than dialing
+        // with nothing until the retry tick.
+        if answered_before
+            && !self.inner.batch.holds_current((self.inner.clock)())
+            && self.inner.may_ask()
+        {
+            let mut refreshed = self.inner.refreshed.subscribe();
+            let seen = *refreshed.borrow_and_update();
+            self.inner.asked.notify_one();
+            let _ =
+                tokio::time::timeout(ASKED_REFRESH_WAIT, refreshed.wait_for(|n| *n > seen)).await;
+        }
         Arc::new(DialSource(Arc::clone(&self.inner)))
     }
 }
@@ -891,6 +944,36 @@ mod tests {
 
         assert_eq!(batch.refreshes.load(Ordering::SeqCst), 2);
         assert_eq!(tokens.source().await.stack().len(), 1);
+    }
+
+    /// A refresh that could not reach the issuer (a firewall held at launch,
+    /// a network not up yet) left the epoch empty: the next dial asks the
+    /// issuer again at once instead of failing for want of a token until the
+    /// retry tick a minute later.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_left_without_a_current_token_asks_the_issuer_again_at_once() {
+        let batch = ScriptedBatch::answering_after(Some(Duration::from_millis(10)), &[1]);
+        batch.stock_from.store(2, Ordering::SeqCst);
+        let tokens = tokens(&batch);
+        assert!(tokens.source().await.stack().is_empty());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let started = tokio::time::Instant::now();
+        let source = tokens.source().await;
+
+        assert_eq!(
+            source.stack().len(),
+            1,
+            "the dial asked again and got its token"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(batch.refreshes.load(Ordering::SeqCst), 2);
+
+        // Dials that keep finding nothing ask at most once per interval.
+        batch.stocked.store(false, Ordering::SeqCst);
+        let _ = tokens.source().await;
+        let _ = tokens.source().await;
+        assert_eq!(batch.refreshes.load(Ordering::SeqCst), 2);
     }
 
     #[test]
