@@ -9,6 +9,22 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- A datapath's end (the supervised handles' `close()`, `shutdown()` and
+  drop, and the TUN handle's) waits at most 250 ms for its tasks to stop once
+  aborted, then closes the session anyway. Before, it waited on them without
+  a bound, so a task caught in a synchronous section when the stop arrived (a
+  short file store, the route probe) held the stop, and the exit was told only
+  once that section ended. A robustness bound, not the fix of a measured
+  defect: two slow helper disconnects (3.6 s and 5.3 s on a host at load
+  average 78 to 155) were never traced to this join. An aborted task is never
+  polled again once its current poll waits, so the one left running ends the
+  section it is in and cannot complete a redial or a re-open. The totals are
+  now 4.25 s at most for a supervised handle whose exit answers nothing (3 s
+  for the forwards' deletes, 0.25 s for the join, 1 s for the close) and
+  1.25 s for the TUN handle. Tests: a datapath end and a synchronous stop
+  with a task that does not yield for 3 s return within the bound and the fake
+  exit saw the close (both waited 3.1 s before).
+
 - `start_tun_multihop` on Linux opens the device as `warrensdk0` when it is
   asked for no name. The system-VPN daemon asks for none so the OS picks
   one, which macOS reads back; Linux binds the device to the name asked for

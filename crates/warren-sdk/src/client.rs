@@ -2702,8 +2702,8 @@ type KsBackend = warrenguard_killswitch_os::LinuxKillswitch;
 /// The running part of a privileged TUN datapath: the tasks that move its
 /// packets (the migration watchdog, the pump between the device and the
 /// tunnel, the device driver) and the session they carry. Its end is the
-/// supervised handles' graceful end: the tasks stopped, then the session closed
-/// at its exit within the close budget. Dropped, it only aborts its tasks, and
+/// supervised handles' graceful end: the tasks stopped within the join bound,
+/// then the session closed at its exit within the close budget. Dropped, it only aborts its tasks, and
 /// the exit keeps the session (and its token serial) until its idle timeout.
 #[cfg(all(unix, feature = "experimental-tun"))]
 pub(crate) struct TunDatapath {
@@ -2801,8 +2801,8 @@ impl Drop for TunDatapath {
 /// [`WarrenClient::start_tun_multihop`]).
 ///
 /// [`Self::close`] (or [`Self::shutdown`] where the host cannot `.await`) is
-/// the end a host owes the exit: the session is ended there within a one-second
-/// budget, while the killswitch still holds, then the routing, DNS and
+/// the end a host owes the exit: the session is ended there within 1.25 s at
+/// most, while the killswitch still holds, then the routing, DNS and
 /// killswitch revert. A session left open holds its token serial at the exit
 /// until the idle timeout, and the wallet's next sessions are refused as the
 /// device limit while five of them do.
@@ -2845,9 +2845,10 @@ impl std::fmt::Debug for TunDatapathHandle {
 #[cfg(all(unix, feature = "experimental-tun"))]
 impl TunDatapathHandle {
     /// Ends the session at its exit, then stops the datapath and reverts the
-    /// host: the tasks stopped, the session closed and its close sent (at most
-    /// one second when the exit does not answer, the killswitch holding all
-    /// along, so the close leaves by the carrier and nothing else leaves),
+    /// host: the tasks stopped (0.25 s at most), the session closed and its
+    /// close sent (1 s at most when the exit does not answer, the killswitch
+    /// holding all along, so the close leaves by the carrier and nothing else
+    /// leaves),
     /// then the routing, DNS and killswitch reverted, the killswitch last.
     pub async fn close(mut self) {
         self.datapath.end().await;

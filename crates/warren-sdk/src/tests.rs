@@ -7498,6 +7498,84 @@ mod tun_datapath_end {
         );
     }
 
+    /// A stand-in for a datapath task caught in a synchronous section when the
+    /// stop arrives (a short file store, a route probe): it does not yield for
+    /// three seconds, so its abort takes effect only then. Returned once it
+    /// runs: a task aborted before its first poll never runs at all.
+    async fn a_task_that_does_not_yield() -> tokio::task::JoinHandle<()> {
+        let (running, started) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = running.send(());
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        started.await.expect("the task runs");
+        task
+    }
+
+    /// The longest an end may take when nothing answers: the join bound, then
+    /// the close budget, with room for the scheduler.
+    fn the_end_bound() -> Duration {
+        crate::supervisor::END_JOIN_BUDGET
+            + crate::supervisor::END_CLOSE_BUDGET
+            + Duration::from_millis(400)
+    }
+
+    /// A task that does not yield when the stop arrives must not hold the end:
+    /// the join waits for it a bounded time, then the session is closed all
+    /// the same, so the exit is told and the host is given back in time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_end_is_not_held_by_a_task_that_does_not_yield_and_still_closes_the_session() {
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let (addr, keys, observed) =
+            warren_test_support::spawn_migratable_multihop_exit(exit_key, true).await;
+        let (mut datapath, _peer) = datapath_to(&test_client(), addr, &keys).await;
+        datapath.watch(a_task_that_does_not_yield().await);
+        assert_eq!(observed.open(), 1, "one session open at the exit");
+
+        let started = tokio::time::Instant::now();
+        datapath.end().await;
+        let took = started.elapsed();
+
+        assert!(took < the_end_bound(), "the end waited {took:?} on a task");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while observed.open() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(observed.open(), 0, "the exit is told even past the bound");
+    }
+
+    /// The same bound holds for the synchronous stop a host calls before it
+    /// returns from `main`.
+    #[test]
+    fn a_stop_is_not_held_by_a_task_that_does_not_yield_and_still_closes_the_session() {
+        let exit_runtime = tokio::runtime::Runtime::new().expect("exit runtime");
+        let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let (addr, keys, observed) = exit_runtime.block_on(
+            warren_test_support::spawn_migratable_multihop_exit(exit_key, true),
+        );
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("client runtime");
+        let (took, _peer) = client_runtime.block_on(async {
+            let (mut datapath, peer) = datapath_to(&test_client(), addr, &keys).await;
+            datapath.watch(a_task_that_does_not_yield().await);
+
+            let started = std::time::Instant::now();
+            datapath.end_before_returning();
+            (started.elapsed(), peer)
+        });
+        drop(client_runtime);
+
+        assert!(took < the_end_bound(), "the stop waited {took:?} on a task");
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while observed.open() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(observed.open(), 0, "the exit is told even past the bound");
+    }
+
     /// The awaited end closes the datapath's own session and only that one:
     /// another session of the same wallet at the same exit stays up.
     #[tokio::test(flavor = "multi_thread")]

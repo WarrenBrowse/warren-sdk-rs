@@ -463,8 +463,9 @@ impl SupervisedProxyHandle {
     /// Ends the datapath at its exit, then stops it: deletes the mapping of
     /// every forwarded port and forwarded UDP socket this handle handed out
     /// that still runs, while the tunnel that carries the deletes is up, then
-    /// closes the tunnel's session and waits for its close to leave. Bounded
-    /// (about four seconds when the exit does not answer).
+    /// closes the tunnel's session and waits for its close to leave. Bounded:
+    /// 4.25 s at most when the exit does not answer (3 s for the deletes,
+    /// 0.25 s for the supervisor to stop, 1 s for the close).
     ///
     /// The end a client process owes its exit before it goes: an exit learns
     /// that a client vanished without a close only at the idle timeout, and
@@ -1001,7 +1002,14 @@ impl HandedOut {
 const END_RELEASE_BUDGET: std::time::Duration = PORT_RELEASE_BUDGET;
 
 /// How long it waits for its session's close to leave.
-const END_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const END_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long it waits for the datapath's tasks to finish once aborted. A task
+/// that waits stops within a scheduler turn; this bounds only one caught in a
+/// synchronous section, whose known cases (the short file stores, the route
+/// probe) take milliseconds, with room for a loaded host, and keeps a
+/// system VPN's whole stop under 1.25 s when its exit answers nothing.
+pub(crate) const END_JOIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The current epoch's session, as its forwarder names it.
 fn current_session<F>(
@@ -1017,7 +1025,9 @@ fn current_session<F>(
 /// A datapath's end, in the one order that reaches the exit: the forwards'
 /// deletes while the tunnel carries them, then the datapath's tasks stopped
 /// (so nothing redials or migrates the session), then the session closed and
-/// its close sent. `releases` is `None` when the handle already ended.
+/// its close sent. `releases` is `None` when the handle already ended. Each
+/// step is bounded ([`END_RELEASE_BUDGET`], [`END_JOIN_BUDGET`],
+/// [`END_CLOSE_BUDGET`]), and the close is sent whichever bound passed.
 ///
 /// The end of the supervised handles and of the system VPN's TUN datapath
 /// ([`crate::TunDatapathHandle`]), which hands out no forwards.
@@ -1043,9 +1053,20 @@ pub(crate) async fn end_gracefully(
     for task in &tasks {
         task.abort();
     }
-    for task in tasks {
-        let _ = task.await;
-    }
+    // Bounded: an aborted task stops at once when it waits, but one caught in
+    // a synchronous section (a file store, the route probe) holds its worker
+    // until that section ends. Past the bound the close goes out anyway. The
+    // task left running is never polled again once its current poll waits
+    // (tokio cancels an aborted task at its next pending `.await`), so it ends
+    // the section it is in and whatever that same poll runs before its next
+    // wait, and nothing after: a redial or a re-open needs the round trips it
+    // would wait on.
+    let _ = tokio::time::timeout(END_JOIN_BUDGET, async {
+        for task in tasks {
+            let _ = task.await;
+        }
+    })
+    .await;
     if let Some(session) = session {
         let _ = session.close_gracefully(END_CLOSE_BUDGET).await;
     }
