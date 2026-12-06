@@ -54,7 +54,7 @@ pub async fn candidate_circuits(
     // Trust the intersection only: a node present in the directory but
     // absent from the pinned relay list (or the reverse) is not dialed, as
     // an exit or as an entry relay.
-    let listed: Vec<[u8; 32]> = selector.relays().iter().map(|r| r.endpoint_id()).collect();
+    let listed: Vec<_> = selector.relays().iter().map(|r| r.endpoint_id()).collect();
     let cross_checked = vouched(directory.exits, &listed, |e| e.exit_ed25519_pubkey);
     let entries = vouched(directory.entries, &listed, |e| e.relay_ed25519_pubkey);
 
@@ -97,8 +97,9 @@ pub async fn candidate_circuits(
 
 /// The `nodes` of a directory view whose Ed25519 `identity` the pinned relay
 /// list names too. The two views are signed by different keys, so a node only
-/// one of them names is one a single key could have minted.
-fn vouched<T>(nodes: Vec<T>, listed: &[[u8; 32]], identity: impl Fn(&T) -> [u8; 32]) -> Vec<T> {
+/// one of them names is one a single key could have minted. The identity's
+/// type is the relay list's own, so its length is stated there alone.
+fn vouched<T, Id: PartialEq>(nodes: Vec<T>, listed: &[Id], identity: impl Fn(&T) -> Id) -> Vec<T> {
     nodes
         .into_iter()
         .filter(|node| listed.contains(&identity(node)))
