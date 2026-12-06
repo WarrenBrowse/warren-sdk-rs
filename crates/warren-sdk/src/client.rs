@@ -144,7 +144,7 @@ pub struct WarrenClientBuilder {
 
 impl WarrenClientBuilder {
     /// Sets the weakest suite a multihop session is sealed with (the seal
-    /// floor). The default, [`KemSuite::XWing768`](warren_transport::KemSuite::XWing768),
+    /// floor). The default, [`KemSuite::DEFAULT_FLOOR`](warren_transport::KemSuite::DEFAULT_FLOOR),
     /// seals every session with the post-quantum hybrid seal and refuses an
     /// exit whose verified descriptor carries no ML-KEM key
     /// ([`MultihopError::PostQuantumUnavailable`](warren_transport::MultihopError::PostQuantumUnavailable)),
@@ -681,7 +681,7 @@ impl WarrenClient<()> {
             device: None,
             session_blinding_key: None,
             port_entitlement_blinding_key: None,
-            min_suite: warren_transport::KemSuite::XWing768,
+            min_suite: warren_transport::KemSuite::DEFAULT_FLOOR,
         }
     }
 }
@@ -1691,6 +1691,14 @@ impl<T: HttpTransport> WarrenClient<T> {
         if exits.is_empty() {
             return Err(SdkError::ExitDnsDisabled);
         }
+        // An exit offering no seal at the client's floor is refused by every
+        // dial, so the rotation never lands on one.
+        let exits = seal_capable_candidates(&exits, self.auth.min_suite);
+        if exits.is_empty() {
+            return Err(SdkError::Multihop(
+                warren_transport::MultihopError::PostQuantumUnavailable,
+            ));
+        }
         let auth = self.auth.clone();
         let auto_local_ip = self.auto_local_ip;
         let wants_ipv6 = self.wants_ipv6;
@@ -1816,6 +1824,14 @@ impl<T: HttpTransport> WarrenClient<T> {
         let exits = dns_capable_candidates(&exits, cfg.dns_override);
         if exits.is_empty() {
             return Err(SdkError::ExitDnsDisabled);
+        }
+        // An exit offering no seal at the client's floor is refused by every
+        // dial, so the rotation never lands on one.
+        let exits = seal_capable_candidates(&exits, self.auth.min_suite);
+        if exits.is_empty() {
+            return Err(SdkError::Multihop(
+                warren_transport::MultihopError::PostQuantumUnavailable,
+            ));
         }
         let auth = self.auth.clone();
         let auto_local_ip = self.auto_local_ip;
@@ -2169,7 +2185,13 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         fetch: crate::pin::RosterFetch,
         egress_probe: crate::supervisor::EgressProbeArm,
     ) -> Result<SupervisedProxyHandle, SdkError> {
-        let connector = crate::pin::PinnedConnector::new(pin, policy, dns_server.is_none(), fetch);
+        let connector = crate::pin::PinnedConnector::new(
+            pin,
+            policy,
+            dns_server.is_none(),
+            self.auth.min_suite,
+            fetch,
+        );
         self.start_pinned_on(connector, listeners, dns_server, egress_probe)
             .await
     }
@@ -2366,6 +2388,20 @@ pub(crate) fn packet_migration_policy(
         carrier_host_route: None,
         nest: None,
     }
+}
+
+/// The candidates this client can seal at or above `floor`
+/// ([`warren_transport::exit_offers_seal_at`]): an automatic choice never
+/// lands on an exit the dial would refuse.
+pub(crate) fn seal_capable_candidates(
+    exits: &[VerifiedExit],
+    floor: warren_transport::KemSuite,
+) -> Vec<VerifiedExit> {
+    exits
+        .iter()
+        .filter(|e| warren_transport::exit_offers_seal_at(floor, e.exit_mlkem768_pubkey.as_deref()))
+        .cloned()
+        .collect()
 }
 
 /// The failover candidates that can resolve DNS over the tunnel: with an

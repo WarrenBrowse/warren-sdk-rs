@@ -318,6 +318,10 @@ pub(crate) struct PinnedConnector {
     /// Exits that cannot resolve names are left out when the host has no
     /// resolver of its own.
     needs_exit_dns: bool,
+    /// The seal floor of the client's sessions: an exit below it is left out
+    /// of every choice but a pin naming that one exit, which is never
+    /// replaced.
+    floor: warren_transport::KemSuite,
     /// Raised by a drain (an advisory, or a refused dial): the next pick
     /// re-reads the list first.
     roster_due: AtomicBool,
@@ -391,6 +395,7 @@ impl PinnedConnector {
         pin: ExitPin,
         policy: PinPolicy,
         needs_exit_dns: bool,
+        floor: warren_transport::KemSuite,
         fetch: RosterFetch,
     ) -> Self {
         Self {
@@ -398,6 +403,7 @@ impl PinnedConnector {
             policy,
             fetch,
             needs_exit_dns,
+            floor,
             roster_due: AtomicBool::new(true),
             inner: tokio::sync::Mutex::new(Inner {
                 roster: None,
@@ -649,6 +655,14 @@ impl PinnedConnector {
             .filter(|e| judge.candidacy(&e.exit_ed25519_pubkey).serves_a_return())
             .map(|e| e.exit_id)
             .collect();
+        // A pin naming one exit is never replaced, so its exit is left for the
+        // dial to refuse; every other choice leaves out the exits below the
+        // floor.
+        let exits = if matches!(pin, Some(ExitPin::ExitId(_) | ExitPin::ExitKey(_))) {
+            exits
+        } else {
+            crate::client::seal_capable_candidates(&exits, self.floor)
+        };
         (
             crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns),
             fresh,

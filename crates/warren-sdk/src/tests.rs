@@ -3104,6 +3104,61 @@ fn dns_capable_candidates_keeps_all_when_an_override_is_set() {
     assert_eq!(kept.len(), 2);
 }
 
+/// The ML-KEM-768 encapsulation key length a signed seal key carries.
+const MLKEM768_KEY_LEN: usize = 1184;
+
+#[cfg(feature = "pq-hpke")]
+#[test]
+fn seal_capable_candidates_keep_only_the_exits_sealed_at_the_floor() {
+    let sealed = VerifiedExit {
+        exit_mlkem768_pubkey: Some(vec![7; MLKEM768_KEY_LEN]),
+        ..exit_with_dns(false)
+    };
+    let exits = [exit_with_dns(false), sealed];
+
+    let at_floor =
+        crate::client::seal_capable_candidates(&exits, warren_transport::KemSuite::DEFAULT_FLOOR);
+    let classical =
+        crate::client::seal_capable_candidates(&exits, warren_transport::KemSuite::Dhkem);
+
+    assert_eq!(at_floor.len(), 1);
+    assert!(at_floor[0].exit_mlkem768_pubkey.is_some());
+    assert_eq!(classical.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failover_refuses_a_list_with_no_exit_at_the_seal_floor() {
+    // The client seals at its default floor and no candidate offers it: the
+    // failover names the refusal rather than rotating over exits every dial
+    // would refuse.
+    let (id, _m) = WarrenIdentity::generate();
+    let client = WarrenClient::builder()
+        .identity(id)
+        .api_base("https://api.example.test")
+        .allow_any_server_key()
+        .build()
+        .expect("build");
+    let circuits: Vec<Circuit> = [exit_with_dns(false), exit_with_dns(false)]
+        .into_iter()
+        .map(Circuit::SingleHop)
+        .collect();
+    let cfg = warren_net::ProxyConfig {
+        socks5: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    };
+
+    let result = client
+        .start_proxy_supervised_failover(&circuits, &cfg)
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(SdkError::Multihop(
+            warren_transport::MultihopError::PostQuantumUnavailable
+        ))
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failover_refuses_an_all_dns_disabled_list_without_an_override() {
     // After filtering, no DNS-capable candidate remains, so the supervisor fails
@@ -6744,6 +6799,7 @@ mod pinned_proxy {
             crate::ExitPin::ExitKey(pin_keys.ed25519_pubkey),
             crate::PinPolicy::Prefer,
             true,
+            warren_transport::KemSuite::Dhkem,
             fetch,
         )
         .with_quick_return();

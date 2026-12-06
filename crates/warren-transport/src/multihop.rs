@@ -745,7 +745,7 @@ impl MultihopClientTunnel {
             alt_endpoint: None,
             daita_support: false,
             exit_mlkem768: None,
-            min_suite: KemSuite::XWing768,
+            min_suite: KemSuite::DEFAULT_FLOOR,
             session_tokens: None,
             // Never the wallet by default: a request that names the wallet
             // tells the exit which account the session belongs to, so a
@@ -976,7 +976,7 @@ impl MultihopClientTunnel {
     /// seals with the post-quantum `/v2` seal. Pass the value the SDK surfaced
     /// in `VerifiedExit::exit_mlkem768_pubkey`: `Some` only when the exit's PQ
     /// operational signature bound the key, `None` otherwise. Without a key the
-    /// dial is refused under the default [`KemSuite::XWing768`] floor
+    /// dial is refused under the default [`KemSuite::DEFAULT_FLOOR`]
     /// ([`MultihopError::PostQuantumUnavailable`]) and seals with the classical
     /// `/v1` seal under a [`KemSuite::Dhkem`] one. A build without the
     /// `pq-hpke` feature keeps the key and seals to it never.
@@ -987,7 +987,7 @@ impl MultihopClientTunnel {
     }
 
     /// Sets the weakest suite a session is sealed with (the seal floor).
-    /// The default, [`KemSuite::XWing768`], refuses an exit that offers no
+    /// The default, [`KemSuite::DEFAULT_FLOOR`], refuses an exit that offers no
     /// post-quantum key rather than sealing classically, and refuses every
     /// exit on a build without the `pq-hpke` feature.
     /// [`KemSuite::Dhkem`] accepts the classical `/v1` seal when the exit
@@ -1085,27 +1085,11 @@ impl MultihopClientTunnel {
     /// non-empty key as offered and refuses a malformed one only after the
     /// QUIC handshake: a key of the wrong length is refused here, unsent.
     fn check_seal_floor(&self) -> Result<(), MultihopError> {
-        let offered = [
-            Some(KemSuite::Dhkem),
-            self.exit_offers_xwing().then_some(KemSuite::XWing768),
-        ];
-        KemSuite::strongest_offered_at_or_above(self.min_suite, offered.into_iter().flatten())
-            .map(|_| ())
-            .ok_or(MultihopError::PostQuantumUnavailable)
-    }
-
-    /// Whether this build can seal X-Wing to the dialed exit: it holds the
-    /// post-quantum seal and a key of the ML-KEM-768 length for the exit.
-    #[cfg(feature = "pq-hpke")]
-    fn exit_offers_xwing(&self) -> bool {
-        self.exit_mlkem768
-            .as_ref()
-            .is_some_and(|key| key.len() == warren_multihop::MLKEM768_ENCAPS_KEY_LEN)
-    }
-
-    #[cfg(not(feature = "pq-hpke"))]
-    fn exit_offers_xwing(&self) -> bool {
-        false
+        if exit_offers_seal_at(self.min_suite, self.exit_mlkem768.as_deref()) {
+            Ok(())
+        } else {
+            Err(MultihopError::PostQuantumUnavailable)
+        }
     }
 
     /// The dial of [`Self::connect`]: a bonded leg repeats its session's
@@ -1539,6 +1523,33 @@ impl MultihopClientTunnel {
         session.send_first_frame();
         Ok(session)
     }
+}
+
+/// Whether this build can seal at or above `floor` to an exit whose verified
+/// directory entry carries `exit_mlkem768` (the post-quantum seal key, present
+/// only under the operational signature that covers it): the rule of the
+/// engine's `negotiate_seal_suite`, over the key alone. A key of the wrong
+/// length is no offer. Selection leaves out the exits this refuses, and a
+/// dial refuses them before any packet is sent.
+#[must_use]
+pub fn exit_offers_seal_at(floor: KemSuite, exit_mlkem768: Option<&[u8]>) -> bool {
+    let offered = [
+        Some(KemSuite::Dhkem),
+        exit_offers_xwing(exit_mlkem768).then_some(KemSuite::XWing768),
+    ];
+    KemSuite::strongest_offered_at_or_above(floor, offered.into_iter().flatten()).is_some()
+}
+
+/// Whether this build can seal X-Wing to an exit with `exit_mlkem768`: it
+/// holds the post-quantum seal and the key has the ML-KEM-768 length.
+#[cfg(feature = "pq-hpke")]
+fn exit_offers_xwing(exit_mlkem768: Option<&[u8]>) -> bool {
+    exit_mlkem768.is_some_and(|key| key.len() == warren_multihop::MLKEM768_ENCAPS_KEY_LEN)
+}
+
+#[cfg(not(feature = "pq-hpke"))]
+fn exit_offers_xwing(_seal_key: Option<&[u8]>) -> bool {
+    false
 }
 
 /// Live data-plane counters for a multihop session, cheaply shareable (`Arc`):

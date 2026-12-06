@@ -121,7 +121,13 @@ impl Served {
 }
 
 fn connector(policy: PinPolicy, served: &Arc<Served>) -> Arc<PinnedConnector> {
-    Arc::new(PinnedConnector::new(nl(), policy, false, served.fetch()))
+    Arc::new(PinnedConnector::new(
+        nl(),
+        policy,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        served.fetch(),
+    ))
 }
 
 async fn resolved_within<T>(task: &mut tokio::task::JoinHandle<T>, within: Duration) -> Option<T> {
@@ -308,7 +314,13 @@ async fn a_strict_pin_is_dialled_when_the_list_withdrawing_it_has_expired() {
             })
         })
     });
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
 
     let exit = tokio::time::timeout(Duration::from_secs(5), pinned.next_exit())
         .await
@@ -366,6 +378,7 @@ async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
         nl(),
         PinPolicy::Prefer,
         false,
+        warren_transport::KemSuite::Dhkem,
         only_nl,
     ));
     let mut pick = tokio::spawn({
@@ -400,7 +413,13 @@ async fn an_exit_that_cannot_resolve_names_is_skipped_without_a_host_resolver() 
             })
         })
     });
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, true, fetch);
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        true,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
 
     assert_eq!(pinned.next_exit().await.exit_id, [2; 16]);
 }
@@ -494,7 +513,13 @@ async fn a_failed_exit_goes_behind_a_live_one_of_the_pin_until_its_avoid_window_
             })
         })
     });
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
     assert_eq!(
         pinned.next_exit().await.exit_id,
         [1; 16],
@@ -526,7 +551,13 @@ async fn prefer_leaves_a_pinned_exit_for_its_own_country_first() {
             })
         })
     });
-    let pinned = PinnedConnector::new(ExitPin::ExitId([1; 16]), PinPolicy::Prefer, false, fetch);
+    let pinned = PinnedConnector::new(
+        ExitPin::ExitId([1; 16]),
+        PinPolicy::Prefer,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
 
     assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
 }
@@ -539,7 +570,13 @@ async fn a_list_never_read_is_not_reported_as_maintenance() {
         counted.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err(SdkError::NoMultihopExit) })
     });
-    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch));
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    ));
     let mut pick = tokio::spawn({
         let pinned = Arc::clone(&pinned);
         async move { pinned.next_exit().await }
@@ -562,7 +599,13 @@ async fn a_read_that_times_out_is_tried_again_without_claiming_maintenance() {
         counted.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::pending())
     });
-    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Prefer, false, fetch));
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Prefer,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    ));
     let mut pick = tokio::spawn({
         let pinned = Arc::clone(&pinned);
         async move { pinned.next_exit().await }
@@ -624,8 +667,16 @@ async fn blocked_rereads_cannot_keep_a_prefer_client_off_its_pin_past_the_lists_
             })
         })
     };
-    let pinned =
-        Arc::new(PinnedConnector::new(nl(), PinPolicy::Prefer, false, fetch).with_clock(wall));
+    let pinned = Arc::new(
+        PinnedConnector::new(
+            nl(),
+            PinPolicy::Prefer,
+            false,
+            warren_transport::KemSuite::Dhkem,
+            fetch,
+        )
+        .with_clock(wall),
+    );
     assert_eq!(pinned.next_exit().await.country, "DE");
     pinned.session_up();
     *failing.lock().unwrap() = true;
@@ -663,7 +714,13 @@ async fn an_exit_convicted_of_forwarding_nothing_goes_behind_a_live_one() {
             })
         })
     });
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
     assert_eq!(pinned.next_exit().await.exit_id, [1; 16]);
 
     pinned.epoch_ended(&crate::EpochEnd::new(
@@ -710,7 +767,13 @@ async fn a_dial_result_reads_the_list_again_at_most_once_per_interval() {
     // Every client of a failing exit is asked at its backoff rate, and the
     // reads those dial results ask for land on the API during the rollout.
     let (fetch, reads) = counted_list();
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
     pinned.next_exit().await;
 
     pinned.dial_failed([1; 16]);
@@ -736,7 +799,13 @@ async fn a_list_held_past_its_age_is_read_again_before_a_pick() {
     // The API deactivates an exit that stopped reporting, with no drain a
     // client would hear of: only a read shows it.
     let (fetch, reads) = counted_list();
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
     pinned.next_exit().await;
     pinned.next_exit().await;
     assert_eq!(reads.load(Ordering::SeqCst), 1, "a fresh list is reused");
@@ -749,7 +818,13 @@ async fn a_list_held_past_its_age_is_read_again_before_a_pick() {
 #[tokio::test(start_paused = true)]
 async fn a_session_the_exit_closed_for_a_drain_reads_the_list_before_the_redial() {
     let (fetch, reads) = counted_list();
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch);
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
     pinned.next_exit().await;
 
     pinned.epoch_ended(&crate::EpochEnd::new(
@@ -1089,6 +1164,7 @@ async fn a_list_served_again_unchanged_does_not_renew_its_stale_mark() {
         nl(),
         PinPolicy::Strict,
         false,
+        warren_transport::KemSuite::Dhkem,
         the_same_stale_list(1_000),
     ));
     let mut pick = tokio::spawn({
@@ -1118,7 +1194,14 @@ async fn a_device_sleep_ages_the_list_held() {
     let served = Served::new(true);
     served.set_nl_stale(true);
     let pinned = Arc::new(
-        PinnedConnector::new(nl(), PinPolicy::Strict, false, served.fetch()).with_clock(slept_wall),
+        PinnedConnector::new(
+            nl(),
+            PinPolicy::Strict,
+            false,
+            warren_transport::KemSuite::Dhkem,
+            served.fetch(),
+        )
+        .with_clock(slept_wall),
     );
     let mut pick = tokio::spawn({
         let pinned = Arc::clone(&pinned);
@@ -1160,7 +1243,13 @@ async fn a_known_fresh_exit_of_the_pin_is_dialled_before_one_whose_mark_is_not_b
             })
         })
     });
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Prefer, false, fetch);
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Prefer,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    );
 
     assert_eq!(pinned.next_exit().await.exit_id, [3; 16]);
 }
@@ -1189,7 +1278,13 @@ async fn two_signatures_served_in_turn_do_not_renew_a_stale_mark() {
             })
         })
     });
-    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch));
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    ));
     let mut pick = tokio::spawn({
         let pinned = Arc::clone(&pinned);
         async move { pinned.next_exit().await }
@@ -1239,6 +1334,7 @@ async fn a_drain_signed_in_the_same_second_as_the_list_held_is_honoured() {
         nl(),
         PinPolicy::Strict,
         false,
+        warren_transport::KemSuite::Dhkem,
         nl_read_as((true, 1, 1_000), (false, 2, 1_000)),
     ));
     assert_eq!(pinned.next_exit().await.country, "NL");
@@ -1268,6 +1364,7 @@ async fn a_newer_generation_signed_by_a_clock_stepped_back_is_accepted() {
         nl(),
         PinPolicy::Strict,
         false,
+        warren_transport::KemSuite::Dhkem,
         nl_read_as((false, 1, 2_000), (true, 2, 1_000)),
     ));
 
@@ -1308,7 +1405,13 @@ async fn an_api_stall_that_dropped_every_exit_from_the_list_moves_no_pinned_clie
     // absence of everything says the API stalled (2026-08-29), not that the
     // exits are gone.
     for policy in [PinPolicy::Strict, PinPolicy::Prefer] {
-        let pinned = PinnedConnector::new(nl(), policy, false, list_carrying(&[], false));
+        let pinned = PinnedConnector::new(
+            nl(),
+            policy,
+            false,
+            warren_transport::KemSuite::Dhkem,
+            list_carrying(&[], false),
+        );
 
         let exit = tokio::time::timeout(Duration::from_secs(60), pinned.next_exit())
             .await
@@ -1322,7 +1425,13 @@ async fn an_api_stall_that_dropped_every_exit_from_the_list_moves_no_pinned_clie
 async fn prefer_leaves_a_pin_a_young_list_dropped_among_live_exits() {
     // Dead past 690 s, or evicted: the list no longer carries it, the
     // directory still names it.
-    let pinned = PinnedConnector::new(nl(), PinPolicy::Prefer, false, list_carrying(&[2], false));
+    let pinned = PinnedConnector::new(
+        nl(),
+        PinPolicy::Prefer,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        list_carrying(&[2], false),
+    );
 
     assert_eq!(pinned.next_exit().await.country, "DE");
 }
@@ -1336,6 +1445,7 @@ async fn a_strict_client_never_dials_an_evicted_pin_while_the_api_is_blocked() {
         nl(),
         PinPolicy::Strict,
         false,
+        warren_transport::KemSuite::Dhkem,
         list_carrying(&[2], true),
     ));
     let mut pick = tokio::spawn({
@@ -1365,7 +1475,13 @@ async fn a_held_list_past_its_expiry_still_withdraws_an_exit_it_dropped() {
             })
         })
     });
-    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch));
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    ));
     let mut pick = tokio::spawn({
         let pinned = Arc::clone(&pinned);
         async move { pinned.next_exit().await }
@@ -1403,10 +1519,67 @@ async fn a_republished_directory_is_adopted_though_the_list_is_not_newer() {
             })
         })
     });
-    let pinned = Arc::new(PinnedConnector::new(nl(), PinPolicy::Strict, false, fetch));
+    let pinned = Arc::new(PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    ));
 
     let exit = tokio::time::timeout(Duration::from_secs(5 * 60), pinned.next_exit())
         .await
         .expect("the republished directory's NL exit is dialled");
     assert_eq!(exit.exit_id, [3; 16]);
+}
+
+/// The ML-KEM-768 encapsulation key length a signed seal key carries.
+const MLKEM768_KEY_LEN: usize = 1184;
+
+/// `exit` with a seal key of the length the operational signature covers.
+fn sealed(tag: u8, country: &str) -> VerifiedExit {
+    VerifiedExit {
+        exit_mlkem768_pubkey: Some(vec![7; MLKEM768_KEY_LEN]),
+        ..exit(tag, country)
+    }
+}
+
+#[cfg(feature = "pq-hpke")]
+#[tokio::test(start_paused = true)]
+async fn automatic_selection_leaves_out_an_exit_without_a_suite_at_or_above_the_floor() {
+    // NL 1 is the heavier exit of the pinned country and offers the classical
+    // seal alone; NL 3 offers the post-quantum one.
+    let fetch: RosterFetch = Arc::new(|| {
+        Box::pin(async {
+            let heavy = VerifiedExit {
+                weight: 200,
+                ..exit(1, "NL")
+            };
+            Ok(Roster {
+                directory: vec![heavy, sealed(3, "NL")],
+                relays: vec![listed(1, true), listed(3, true)],
+                expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
+                generation: 1,
+                directory_generation: 1,
+            })
+        })
+    });
+    let floor = warren_transport::KemSuite::DEFAULT_FLOOR;
+    let in_country =
+        PinnedConnector::new(nl(), PinPolicy::Strict, false, floor, Arc::clone(&fetch));
+    let one_exit = PinnedConnector::new(
+        ExitPin::ExitId([1; 16]),
+        PinPolicy::Prefer,
+        false,
+        floor,
+        fetch,
+    );
+
+    assert_eq!(in_country.next_exit().await.exit_id, [3; 16]);
+    assert_eq!(
+        one_exit.next_exit().await.exit_id,
+        [1; 16],
+        "a pinned exit is never replaced"
+    );
 }

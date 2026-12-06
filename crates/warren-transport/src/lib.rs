@@ -33,7 +33,7 @@ pub use lease_refresh::LeaseRefreshSchedule;
 pub use multihop::{
     Carrier, ClockSkewWatch, DRAIN_CLOSE_LABEL, DrainAdvisory, MultihopClientTunnel, MultihopError,
     MultihopMetrics, MultihopMetricsSnapshot, MultihopSession, PathQuality, RebindError,
-    RebindPolicy, RekeyPolicy, SetupClock, close_label,
+    RebindPolicy, RekeyPolicy, SetupClock, close_label, exit_offers_seal_at,
 };
 // The engine setup-failure type carried by `MultihopError::Setup`, re-exported so
 // a consumer can match on / construct the policy verdict (`Rejected`,
