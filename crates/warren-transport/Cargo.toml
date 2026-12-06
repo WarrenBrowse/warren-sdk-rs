@@ -46,6 +46,8 @@ warrenguard-backoff = { workspace = true }
 # / TunnelCrack ServerIP fix). Lightweight (libc/windows-sys only) and the
 # userland proxy simply configures no bypass, so it stays in that closure too.
 warrenguard-socket-bypass = { workspace = true }
+# The TLS-over-TCP carrier's socket takes the dial's bypass before it connects.
+socket2 = { version = "0.6", features = ["all"] }
 warren-wire = { path = "../warren-wire" }
 # default-features off so the engine PQ seal is pulled ONLY through this crate's
 # own `pq-hpke` feature: a `--no-default-features` transport build is then a

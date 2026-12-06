@@ -9,6 +9,16 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- The TLS-over-TCP carrier's socket takes the dial's socket bypass before it
+  connects, as the UDP carrier always did (the mark on Linux, the bound
+  interface on macOS); a dial with no bypass (the userland proxy) leaves it as
+  it was. Under a privileged datapath's split routes the carrier went into
+  the datapath's own TUN device: on the third bench a supervised TUN
+  redialing its restarted exit had its UDP arm refused by the stopping exit
+  and then waited on the carrier's SYNs inside the device for over 40 s
+  (6 of 6); with the bypass it was back 0.85 to 1.95 s after the restart
+  (5 of 5).
+
 - A session-token dial whose wallet's last refresh could not reach the
   issuer (a firewall held at launch, a network not up yet) asks the issuer
   again at once, at most once per 10 s, and waits 5 s for it. Before, the

@@ -95,9 +95,15 @@ pub(crate) async fn dial_quic_webpki_with_fallback(
         .map_err(|_| io::Error::other("udp quic handshake failed"))
     };
     let tcp = || async move {
-        dial_tcp_carrier_webpki(server_name, exit_addr, cover, transport_config)
-            .await
-            .map(|(endpoint, conn)| (endpoint, conn, Carrier::TlsTcp))
+        dial_tcp_carrier_webpki(
+            server_name,
+            exit_addr,
+            cover,
+            transport_config,
+            socket_bypass,
+        )
+        .await
+        .map(|(endpoint, conn)| (endpoint, conn, Carrier::TlsTcp))
     };
 
     // The race ends on the carrier only once the UDP arm has run out, when
@@ -217,9 +223,15 @@ pub(crate) async fn dial_quic_webpki_carrier_first(
         let cover = cover.clone();
         let transport_config = transport_config.clone();
         async move {
-            dial_tcp_carrier_webpki(server_name, exit_addr, cover, transport_config)
-                .await
-                .map(|(endpoint, conn)| (endpoint, conn, Carrier::TlsTcp))
+            dial_tcp_carrier_webpki(
+                server_name,
+                exit_addr,
+                cover,
+                transport_config,
+                socket_bypass,
+            )
+            .await
+            .map(|(endpoint, conn)| (endpoint, conn, Carrier::TlsTcp))
         }
     };
     let (dialed, attempt) = connect_carrier_first(policy, udp, tcp).await;
@@ -245,8 +257,9 @@ async fn dial_tcp_carrier_webpki(
     peer: SocketAddr,
     cover: CoverTls<'_>,
     transport_config: Option<Arc<quinn::TransportConfig>>,
+    socket_bypass: Option<warrenguard_socket_bypass::SocketBypass>,
 ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
-    let tcp = TcpStream::connect(cover.addr).await?;
+    let tcp = connect_carrier_tcp(cover.addr, socket_bypass).await?;
     let stream = connect_cover_tls(cover.domain, tcp, cover.client_config)
         .await
         .map_err(|_| io::Error::other("cover-domain tls handshake failed"))?;
@@ -265,8 +278,109 @@ async fn dial_tcp_carrier_webpki(
     Ok((endpoint, conn))
 }
 
+/// Opens the carrier's TCP connection to `addr`. With a `bypass`, the socket
+/// takes it before its first SYN, as the UDP carrier does
+/// ([`warrenguard_socket_bypass::apply_pre_connect`]): under a privileged
+/// datapath's split routes an unmarked socket would go into the tunnel it is
+/// meant to carry. Fail closed: a socket the bypass cannot be applied to is
+/// not connected.
+async fn connect_carrier_tcp(
+    addr: SocketAddr,
+    bypass: Option<warrenguard_socket_bypass::SocketBypass>,
+) -> io::Result<TcpStream> {
+    connect_carrier_tcp_with(addr, bypass, warrenguard_socket_bypass::apply_pre_connect).await
+}
+
+/// [`connect_carrier_tcp`] with the bypass applied by `apply`.
+async fn connect_carrier_tcp_with(
+    addr: SocketAddr,
+    bypass: Option<warrenguard_socket_bypass::SocketBypass>,
+    apply: impl Fn(&socket2::Socket, bool, warrenguard_socket_bypass::SocketBypass) -> io::Result<()>,
+) -> io::Result<TcpStream> {
+    let socket = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    if let Some(bypass) = bypass {
+        apply(&socket2::SockRef::from(&socket), addr.is_ipv6(), bypass)?;
+    }
+    socket.connect(addr).await
+}
+
 #[cfg(test)]
 mod tests {
+    /// The carrier's TCP connection takes the dial's socket bypass before its
+    /// first SYN, like the UDP carrier. A privileged datapath routes every
+    /// unmarked socket into its own TUN device; a carrier dialed there
+    /// between two sessions waited on the kernel's SYN retries with nothing
+    /// to carry them (a redial hung over 40 s after an exit restart, third
+    /// bench, 2026-12-06).
+    mod carrier_bypass {
+        use std::sync::Mutex;
+
+        use warrenguard_socket_bypass::SocketBypass;
+
+        use super::super::connect_carrier_tcp_with;
+
+        #[tokio::test]
+        async fn the_carrier_socket_takes_the_bypass_before_it_connects() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let applied = Mutex::new(Vec::new());
+            let bypass = SocketBypass::Fwmark(0x7761_7272);
+            let stream = connect_carrier_tcp_with(addr, Some(bypass), |_, is_v6, b| {
+                applied.lock().unwrap().push((is_v6, b));
+                Ok(())
+            })
+            .await
+            .expect("the carrier connects");
+            assert!(listener.accept().await.is_ok());
+            assert_eq!(*applied.lock().unwrap(), vec![(false, bypass)]);
+            drop(stream);
+        }
+
+        /// A dial with no bypass (the userland proxy, which may ride inside the
+        /// system Warren tunnel and must follow the system route) leaves its
+        /// carrier socket as it was: nothing bound, marked or set on it.
+        #[tokio::test]
+        async fn a_carrier_dial_with_no_bypass_changes_nothing_on_its_socket() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stream = connect_carrier_tcp_with(addr, None, |_, _, _| {
+                panic!("no bypass, no socket option")
+            })
+            .await
+            .expect("a dial with no bypass connects as before");
+            assert!(listener.accept().await.is_ok());
+            let sref = socket2::SockRef::from(&stream);
+            #[cfg(target_os = "linux")]
+            assert_eq!(sref.mark().unwrap(), 0, "no mark on the carrier socket");
+            #[cfg(target_os = "linux")]
+            assert_eq!(sref.device().unwrap(), None, "no device bound");
+            let _ = sref;
+        }
+
+        #[tokio::test]
+        async fn a_carrier_socket_the_bypass_cannot_mark_never_connects() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let refused =
+                connect_carrier_tcp_with(addr, Some(SocketBypass::Fwmark(1)), |_, _, _| {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                })
+                .await;
+            assert!(
+                refused.is_err(),
+                "fail closed: an unmarked carrier would loop"
+            );
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                    .await;
+            assert!(accepted.is_err(), "no SYN left the unmarked socket");
+        }
+    }
+
     mod real_exit {
         //! Real-exit validation of the WebPKI (X.509 cover-posture) carrier dial
         //! against a LIVE production exit, gated `#[ignore]`. The UDP leg is aimed

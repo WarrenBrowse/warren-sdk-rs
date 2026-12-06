@@ -5688,6 +5688,7 @@ dependencies = [
  "rand_core 0.9.5",
  "rcgen 0.13.2",
  "rustls",
+ "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
