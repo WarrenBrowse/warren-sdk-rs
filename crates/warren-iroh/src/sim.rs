@@ -371,7 +371,6 @@ impl SimHandle {
     }
 
     /// The one-way delay between the socket and its exit, applied both ways.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn set_delay(&self, delay: std::time::Duration) {
         let mut net = self.net.lock().unwrap();
         if let Some(sock) = net.socks.get_mut(&self.id) {
