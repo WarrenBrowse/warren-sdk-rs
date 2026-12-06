@@ -23,7 +23,7 @@ const V6_PROBE: &str = "[2606:4700:4700::1111]:443";
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phrase = std::env::var("WARREN_MNEMONIC")
-        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's 12 words")?;
+        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's recovery phrase")?;
     let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;
     println!("client identity: {}", identity.address());
 

@@ -1,11 +1,10 @@
 //! BIP39 mnemonic generation and seed derivation.
 //!
-//! Warren identity is non-custodial: a 12-word BIP39 mnemonic (128 bits of
-//! entropy) is the sole secret. The BIP39 passphrase is intentionally empty so
-//! the mnemonic alone reproduces the identity. Any future second factor comes
-//! from an upper layer (local keyring), never from BIP39.
-
-use bip39::Mnemonic;
+//! Warren identity is non-custodial: a BIP39 mnemonic is the sole secret, of
+//! any valid length when read, of the engine's length when drawn. The BIP39
+//! passphrase is intentionally empty so the mnemonic alone reproduces the
+//! identity. Any future second factor comes from an upper layer (local
+//! keyring), never from BIP39.
 
 // `seed_from_mnemonic` and `MnemonicError` are the byte-locked derivation
 // primitive, now sourced from the engine's `warrenguard-identity` so a single
@@ -13,15 +12,14 @@ use bip39::Mnemonic;
 // byte-compat guard over the re-exported impl.
 pub use warrenguard_identity::{MnemonicError, seed_from_mnemonic};
 
-/// Generates a fresh 12-word English BIP39 mnemonic.
-///
-/// 12 words encode 128 bits of entropy, which is sufficient for a 256-bit
-/// symmetric-key scheme and is the Warren standard.
+/// Draws the English BIP39 phrase of a new wallet through the engine's
+/// [`new_wallet_mnemonic`](warrenguard_identity::new_wallet_mnemonic), so its
+/// length is the engine's
+/// [`NEW_WALLET_PHRASE_WORDS`](warrenguard_identity::NEW_WALLET_PHRASE_WORDS)
+/// and no client keeps one of its own.
 #[must_use]
 pub fn generate() -> String {
-    Mnemonic::generate(12)
-        .expect("BIP39 12-word generation never fails for a valid word count")
-        .to_string()
+    std::mem::take(&mut *warrenguard_identity::new_wallet_mnemonic())
 }
 
 #[cfg(test)]
@@ -31,10 +29,27 @@ mod tests {
     const TEST_MNEMONIC_24_ZERO: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
 
     #[test]
-    fn generate_yields_twelve_valid_words() {
+    fn generate_draws_the_engines_new_wallet_length() {
         let m = generate();
-        assert_eq!(m.split_whitespace().count(), 12);
+        assert_eq!(
+            m.split_whitespace().count(),
+            warrenguard_identity::NEW_WALLET_PHRASE_WORDS
+        );
         seed_from_mnemonic(&m).expect("generated mnemonic must be valid");
+    }
+
+    #[test]
+    fn a_twelve_word_phrase_reads_to_its_bip39_seed() {
+        // A wallet created at 12 words, here or on another network, keeps
+        // its phrase whatever a new wallet draws.
+        let twelve = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+        let seed = seed_from_mnemonic(twelve).expect("a 12-word phrase reads");
+
+        assert_eq!(
+            hex::encode(*seed),
+            "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1"
+        );
     }
 
     #[test]

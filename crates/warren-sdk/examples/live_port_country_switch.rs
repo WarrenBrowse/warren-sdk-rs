@@ -105,7 +105,7 @@ async fn leg(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phrase = std::env::var("WARREN_MNEMONIC")
-        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's 12 words")?;
+        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's recovery phrase")?;
     let a = std::env::var("PIN_EXIT_A").unwrap_or_else(|_| "DE".to_owned());
     let b = std::env::var("PIN_EXIT_B").unwrap_or_else(|_| "FI".to_owned());
     let release = std::env::var("PIN_RELEASE").map_or(true, |v| v != "0");

@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|a| a.parse().ok())
         .unwrap_or(10);
     let phrase = std::env::var("WARREN_MNEMONIC")
-        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's 12 words")?;
+        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's recovery phrase")?;
     let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;
 
     let client = WarrenClient::builder()

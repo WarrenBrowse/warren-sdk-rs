@@ -104,7 +104,7 @@ fn proxy_config() -> Result<ProxyConfig, Box<dyn std::error::Error>> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phrase = std::env::var("WARREN_MNEMONIC")
-        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's 12 words")?;
+        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's recovery phrase")?;
     let country = std::env::var("PIN_EXIT").unwrap_or_else(|_| "RO".to_owned());
     if let Ok(port) = std::env::var("PIN_HOLD_PORT") {
         return hold(&phrase, &country, port.parse()?).await;

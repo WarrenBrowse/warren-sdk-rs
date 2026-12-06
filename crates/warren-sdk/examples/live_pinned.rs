@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phrase = match std::env::var("WARREN_MNEMONIC_FILE") {
         Ok(file) => std::fs::read_to_string(file.replacen('~', &std::env::var("HOME")?, 1))?,
         Err(_) => std::env::var("WARREN_MNEMONIC").map_err(
-            |_| "set WARREN_MNEMONIC or WARREN_MNEMONIC_FILE to a subscribed account's 12 words",
+            |_| "set WARREN_MNEMONIC or WARREN_MNEMONIC_FILE to a subscribed account's recovery phrase",
         )?,
     };
     let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;

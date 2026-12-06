@@ -49,7 +49,7 @@ fn echo_through(proxy: &str) -> String {
 
 async fn device(name: &str, hold: Duration) -> Result<(), Box<dyn std::error::Error>> {
     let phrase = std::env::var("WARREN_MNEMONIC")
-        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's 12 words")?;
+        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's recovery phrase")?;
     let country = std::env::var("PIN_EXIT").unwrap_or_else(|_| "SG".to_owned());
     let client = client(&phrase)?;
     let exit = client

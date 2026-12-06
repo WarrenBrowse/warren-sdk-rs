@@ -117,7 +117,7 @@ break and requires a schema version bump.
 
 | Domain | Contract |
 |---|---|
-| Identity | BIP39 (12 words) -> seed (64 bytes, empty passphrase) -> first 32 bytes -> HKDF-SHA256 (salt `warren/identity/v1`, info `vpn-node-key`) -> Ed25519 |
+| Identity | BIP39 (any valid length read, the engine's length drawn) -> seed (64 bytes, empty passphrase) -> first 32 bytes -> HKDF-SHA256 (salt `warren/identity/v1`, info `vpn-node-key`) -> Ed25519 |
 | Address | SS58 prefix 13295 (`wb…`), Blake2b-512 checksum, base58 |
 | API auth | canonical `METHOD\npath\ntimestamp\nnonce_hex\nsha256_hex(body)`, Ed25519 signature, headers `X-Warren-PubKey` (SS58), `X-Warren-Sig`, `X-Warren-Timestamp`, `X-Warren-Nonce` |
 | Handshake | HPKE-sealed multihop session: sealed control `IpRequest` / `IpAssign` (control `/v3`, marker `0xC0 0x03`, DAITA capability echo); admission on an anonymous v7 session token (`IpRequestV7`, walked past a serial the exit refuses) or, per `SessionAdmission`, by the wallet's proof-of-possession (`pop`); relay-leg auth signs the exported TLS channel binding (`sign_relay_auth`), no mutual-TLS client certificate |

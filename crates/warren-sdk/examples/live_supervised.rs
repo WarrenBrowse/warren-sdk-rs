@@ -13,7 +13,7 @@
 //!
 //! Optional environment, to watch a reconnect across an exit restart:
 //!
-//! - `WARREN_MNEMONIC_FILE`: read the 12 words from this file instead of
+//! - `WARREN_MNEMONIC_FILE`: read the recovery phrase from this file instead of
 //!   `WARREN_MNEMONIC` (a leading `~` is the home directory).
 //! - `WARREN_API_URL`: the API to use instead of the build's product API (the
 //!   staging API shares the pinned server key).
@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phrase = match std::env::var("WARREN_MNEMONIC_FILE") {
         Ok(file) => std::fs::read_to_string(file.replacen('~', &std::env::var("HOME")?, 1))?,
         Err(_) => std::env::var("WARREN_MNEMONIC").map_err(
-            |_| "set WARREN_MNEMONIC or WARREN_MNEMONIC_FILE to a subscribed account's 12 words",
+            |_| "set WARREN_MNEMONIC or WARREN_MNEMONIC_FILE to a subscribed account's recovery phrase",
         )?,
     };
     let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;

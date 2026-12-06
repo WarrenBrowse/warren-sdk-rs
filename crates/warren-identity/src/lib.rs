@@ -8,7 +8,7 @@
 //! Pipeline:
 //!
 //! ```text
-//! 12-word BIP39 mnemonic
+//! BIP39 mnemonic (any valid length)
 //!   -> PBKDF2-SHA512 (passphrase "")  -> 64-byte seed, keep first 32
 //!   -> HKDF-SHA256 (salt warren/identity/v1, info vpn-node-key) -> 32 bytes
 //!   -> Ed25519 SigningKey
@@ -90,7 +90,7 @@ pub struct WarrenIdentity {
 }
 
 impl WarrenIdentity {
-    /// Generates a brand-new identity, returning it together with the 12-word
+    /// Generates a brand-new identity, returning it together with the
     /// mnemonic that reproduces it. Persist the mnemonic securely: it is the
     /// only way to recover the identity.
     #[must_use]

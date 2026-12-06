@@ -28,7 +28,7 @@ const PROBE_RESOLVER: &str = "1.1.1.1:53";
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phrase = std::env::var("WARREN_MNEMONIC")
-        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's 12 words")?;
+        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's recovery phrase")?;
     let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;
     println!(
         "channel: {} ({})",

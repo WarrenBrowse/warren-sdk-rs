@@ -30,7 +30,7 @@ const SERVER_PUBKEY_PIN: &str = "4c2c9253c426ae4db4cc88703f9ac802a020420c7fea647
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phrase = std::env::var("WARREN_MNEMONIC")
-        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's 12 words")?;
+        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's recovery phrase")?;
     let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;
     let country = std::env::var("WARREN_EXIT_COUNTRY").unwrap_or_else(|_| "NL".to_owned());
     let api_base = std::env::var("WARREN_API_BASE").unwrap_or_else(|_| API_BASE.to_owned());

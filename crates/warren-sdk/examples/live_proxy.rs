@@ -35,7 +35,7 @@ const ECHO_HOST: &str = "checkip.amazonaws.com";
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phrase = std::env::var("WARREN_MNEMONIC")
-        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's 12 words")?;
+        .map_err(|_| "set WARREN_MNEMONIC to a subscribed account's recovery phrase")?;
     let identity = WarrenIdentity::from_mnemonic(phrase.trim())?;
     println!("client identity: {}", identity.address());
 

@@ -335,7 +335,7 @@ impl From<FfiMapProto> for MapProto {
 /// A Warren identity in FFI-friendly form.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiIdentity {
-    /// The 12-word BIP39 mnemonic (secret).
+    /// The BIP39 mnemonic (secret), of the engine's new-wallet length.
     ///
     /// This is NOT zeroized: uniffi marshals it as a plain string that the
     /// foreign side copies out of Rust memory, so the secret's lifecycle is the
