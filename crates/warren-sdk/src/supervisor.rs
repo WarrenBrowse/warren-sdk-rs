@@ -405,41 +405,13 @@ impl SupervisedProxyHandle {
         &self,
         within: std::time::Duration,
     ) -> Result<(), FirstSessionError> {
-        let mut pins = self.watch_pin_state();
-        let mut states = self.watch_state();
-        let settled = async {
-            loop {
-                if matches!(
-                    *pins.borrow_and_update(),
-                    crate::PinState::OnPin | crate::PinState::OutsidePin
-                ) {
-                    return Ok(());
-                }
-                if *states.borrow_and_update() == ConnectionState::Failed {
-                    return Err(self
-                        .last_fatal()
-                        .map_or(FirstSessionError::Stopped, FirstSessionError::Refused));
-                }
-                let closed = tokio::select! {
-                    changed = pins.changed() => changed.is_err(),
-                    changed = states.changed() => changed.is_err(),
-                };
-                if closed {
-                    // The supervisor is gone: whatever it left says why.
-                    return Err(match self.last_fatal() {
-                        Some(cause) => FirstSessionError::Refused(cause),
-                        None => FirstSessionError::Stopped,
-                    });
-                }
-            }
-        };
-        match tokio::time::timeout(within, settled).await {
-            Ok(settled) => settled,
-            Err(_) => Err(FirstSessionError::NotWithin {
-                within,
-                pin: self.pin_state(),
-            }),
-        }
+        wait_first_session(
+            self.watch_pin_state(),
+            self.watch_state(),
+            self.watch_fatal(),
+            within,
+        )
+        .await
     }
 
     /// Stops the supervisor and ends the datapath at its exit, without an
@@ -482,6 +454,52 @@ impl SupervisedProxyHandle {
         }
         let task = std::mem::replace(&mut self.task, tokio::spawn(async {}));
         end_gracefully(self.handed_out.end(), vec![task], session).await;
+    }
+}
+
+/// Waits, at most `within`, for a supervised datapath's first session: a
+/// session up on its pin or, under a preferring pin, outside it. The shared
+/// body of every `first_session` (see
+/// [`SupervisedProxyHandle::first_session`]).
+pub(crate) async fn wait_first_session(
+    mut pins: tokio::sync::watch::Receiver<crate::PinState>,
+    mut states: tokio::sync::watch::Receiver<ConnectionState>,
+    fatal: tokio::sync::watch::Receiver<Option<FatalCause>>,
+    within: std::time::Duration,
+) -> Result<(), FirstSessionError> {
+    let last_fatal = || *fatal.borrow();
+    let settled = async {
+        loop {
+            if matches!(
+                *pins.borrow_and_update(),
+                crate::PinState::OnPin | crate::PinState::OutsidePin
+            ) {
+                return Ok(());
+            }
+            if *states.borrow_and_update() == ConnectionState::Failed {
+                return Err(
+                    last_fatal().map_or(FirstSessionError::Stopped, FirstSessionError::Refused)
+                );
+            }
+            let closed = tokio::select! {
+                changed = pins.changed() => changed.is_err(),
+                changed = states.changed() => changed.is_err(),
+            };
+            if closed {
+                // The supervisor is gone: whatever it left says why.
+                return Err(match last_fatal() {
+                    Some(cause) => FirstSessionError::Refused(cause),
+                    None => FirstSessionError::Stopped,
+                });
+            }
+        }
+    };
+    match tokio::time::timeout(within, settled).await {
+        Ok(settled) => settled,
+        Err(_) => Err(FirstSessionError::NotWithin {
+            within,
+            pin: *pins.borrow(),
+        }),
     }
 }
 

@@ -9,6 +9,21 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- A session-token dial whose wallet's last refresh could not reach the
+  issuer (a firewall held at launch, a network not up yet) asks the issuer
+  again at once, at most once per 10 s, and waits 5 s for it. Before, the
+  dial went out with no token and was refused (`no usable session token`)
+  until the retry tick a minute later: every warrend connect over a held
+  lockdown block failed in 0.1 s that way on the third bench (5 of 5).
+
+- The marked control-plane transport resolves names through the host's own
+  resolvers while a privileged datapath has pushed its in-tunnel resolver
+  into `/etc/resolv.conf`: it reads the engine's backup of the host's file
+  first. A marked query leaves by the physical link, where the in-tunnel
+  resolver answers nothing, so every API call of the system-VPN daemon
+  during a session or between two of its sessions (the token refresh, the
+  pinned exit list) failed to resolve.
+
 - A datapath's end (the supervised handles' `close()`, `shutdown()` and
   drop, and the TUN handle's) waits at most 250 ms for its tasks to stop once
   aborted, then closes the session anyway. Before, it waited on them without
@@ -348,6 +363,29 @@ the pre-release `0.0.x` line.
   refresh could fetch the directory again.
 
 ### Added
+
+- The privileged TUN datapath runs supervised: `start_tun_supervised`
+  (one exit), `start_tun_supervised_failover` (a priority list, with the
+  restart grace of the proxy failover) and `start_tun_supervised_pinned` (an
+  exit or a location pinned through the signed exit list, `Strict` or
+  `Prefer`), each returning a `SupervisedTunHandle`. The TUN device is the
+  sink of the supervisor every supervised datapath shares: a session that
+  ends (its exit restarted, its idle timeout, the in-tunnel egress probe) is
+  redialed at the engine's pace, a refusal no redial heals stops it with its
+  cause, and the device takes each new session's inner addresses (an exit
+  that restarts hands new ones) and packet budget (its MTU) before the
+  session is published connected. The routes, the DNS push and the kill
+  switch stay installed for the handle's whole life, so between two sessions
+  only the datapath's own marked sockets leave the host. Before,
+  `start_tun_multihop`'s datapath was not watched: a session that died left
+  the host on its kill switch over a tunnel that carried nothing, and the
+  system-VPN daemon said nothing (an exit restart under warrend on the third
+  bench: no traffic and no event for 63 s, until the user disconnected).
+  `start_tun_multihop` is unchanged. macOS keys the carrier's escape on the
+  first session's endpoint, so its supervised datapath heals a restart but
+  refuses a candidate at another endpoint, which
+  `SupervisedTunHandle::watch_endpoint_refused` reports; its runtime is not
+  validated yet.
 
 - `warren-iroh`: an application learns when a connection carries again, on
   the Warren path or the relay, after a silent gap that idled its Warren path

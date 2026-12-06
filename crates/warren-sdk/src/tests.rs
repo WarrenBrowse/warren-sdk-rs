@@ -378,7 +378,7 @@ async fn spawn_migration_harness(exit: VerifiedExit) -> MigrationHarness {
 }
 
 /// Waits (up to `budget`) for the supervised datapath to report `Connected`.
-async fn await_connected(
+pub(crate) async fn await_connected(
     state_rx: &mut tokio::sync::watch::Receiver<ConnectionState>,
     budget: std::time::Duration,
 ) {
@@ -2737,7 +2737,7 @@ async fn supervisor_gate_approval_lets_the_migration_proceed() {
 }
 
 /// Builds a `VerifiedExit` pointing at an in-process fake multihop exit.
-fn fake_verified_exit(
+pub(crate) fn fake_verified_exit(
     addr: SocketAddr,
     keys: &warren_test_support::MultihopExitKeys,
 ) -> VerifiedExit {
@@ -2762,7 +2762,7 @@ fn fake_verified_exit(
 /// A client that reaches the in-process fake exits, which publish no ML-KEM
 /// key (its seal floor is the classical suite) and admit the wallet-signed
 /// request only (it opts into the wallet fallback).
-fn test_client() -> DefaultClient {
+pub(crate) fn test_client() -> DefaultClient {
     let (id, _m) = WarrenIdentity::generate();
     WarrenClient::builder()
         .identity(id)

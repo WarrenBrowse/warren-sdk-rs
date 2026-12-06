@@ -106,6 +106,11 @@ pub enum SdkError {
     /// The client builder was misconfigured.
     #[error(transparent)]
     Build(#[from] BuildError),
+    /// A supervised datapath that only answers once its first session is up
+    /// (the privileged TUN datapath, which captures the host only then) did
+    /// not get one: refused for good, not within its bound, or stopped.
+    #[error(transparent)]
+    FirstSession(#[from] crate::supervisor::FirstSessionError),
 }
 
 impl SdkError {
@@ -178,6 +183,10 @@ impl SdkError {
             }
             SdkError::Api(warren_api::ClientError::Banned { .. }) => {
                 warren_transport::Retryability::Fatal(warren_transport::FatalCause::Banned)
+            }
+            // The supervisor's own verdict, carried as it gave it.
+            SdkError::FirstSession(crate::supervisor::FirstSessionError::Refused(cause)) => {
+                warren_transport::Retryability::Fatal(*cause)
             }
             _ => warren_transport::Retryability::RetrySameTarget,
         }

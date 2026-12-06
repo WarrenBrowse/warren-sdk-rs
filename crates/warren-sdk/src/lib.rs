@@ -109,6 +109,8 @@ mod store;
 mod supervisor;
 #[cfg(all(unix, feature = "experimental-tun"))]
 mod tun_setup;
+#[cfg(all(unix, feature = "experimental-tun"))]
+mod tun_supervised;
 mod udp_forward;
 
 #[cfg(all(unix, feature = "experimental-tun"))]
@@ -134,6 +136,8 @@ pub use supervisor::{
     PacketForwarder, PortRelease, SupervisedForwardedPort, SupervisedPacketHandle,
     SupervisedProxyHandle,
 };
+#[cfg(all(unix, feature = "experimental-tun"))]
+pub use tun_supervised::SupervisedTunHandle;
 pub use udp_forward::{SupervisedUdpSocket, UdpEpoch, UdpSocketCloser, UdpSocketState};
 
 #[cfg(test)]

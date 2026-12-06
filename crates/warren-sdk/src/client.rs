@@ -44,7 +44,7 @@ pub enum Circuit {
 
 impl Circuit {
     /// The exit descriptor to dial for this circuit.
-    fn dialed_exit(&self) -> &VerifiedExit {
+    pub(crate) fn dialed_exit(&self) -> &VerifiedExit {
         match self {
             Circuit::SingleHop(exit) | Circuit::MultiHop(exit) => exit,
         }
@@ -1884,7 +1884,44 @@ impl<T: HttpTransport> WarrenClient<T> {
             + Send,
         DR: Fn() + Send + 'static,
     {
-        let migration = packet_migration_policy(cfg);
+        self.spawn_supervised_raw(
+            |addressing_tx, stats, entitlements| {
+                crate::supervisor::PacketDatapath::new(device, addressing_tx, stats, entitlements)
+            },
+            packet_migration_policy(cfg),
+            connect,
+            on_drain,
+        )
+        .await
+    }
+
+    /// Spawns the supervisor over the raw-IP datapath `make` builds from the
+    /// handle's addressing sender, pump counters and port entitlements, and
+    /// returns the [`SupervisedPacketHandle`]. Shared by the packet datapaths
+    /// over a [`warren_net::EpochPacketDevice`] and the privileged TUN
+    /// datapath; `migration` is the escape a network-change rebind reapplies.
+    pub(crate) async fn spawn_supervised_raw<P, MK, F, Fut, DR>(
+        &self,
+        make: MK,
+        migration: crate::supervisor::MigrationPolicy,
+        connect: F,
+        on_drain: DR,
+    ) -> Result<SupervisedPacketHandle, SdkError>
+    where
+        P: crate::supervisor::EpochDatapath<
+                MultihopPacketSink,
+                Forwarder = crate::supervisor::PacketForwarder,
+            > + 'static,
+        MK: FnOnce(
+            tokio::sync::watch::Sender<Option<warren_net::EpochAddressing>>,
+            Arc<warren_net::PumpStats>,
+            Option<crate::entitlements::PortEntitlements>,
+        ) -> P,
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<EstablishedTunnel<MultihopPacketSink>, SdkError>>
+            + Send,
+        DR: Fn() + Send + 'static,
+    {
         let pump_stats = std::sync::Arc::new(warren_net::PumpStats::default());
         let datapath_stats = std::sync::Arc::clone(&pump_stats);
         let (state_tx, state_rx) = tokio::sync::watch::channel(ConnectionState::Connecting);
@@ -1898,14 +1935,10 @@ impl<T: HttpTransport> WarrenClient<T> {
         let reconnect_request = std::sync::Arc::new(tokio::sync::Notify::new());
         let supervisor_reconnect = std::sync::Arc::clone(&reconnect_request);
         let entitlements = self.port_entitlements.clone();
+        let datapath = make(addressing_tx, datapath_stats, entitlements);
         let task = tokio::spawn(async move {
             crate::supervisor::supervise_datapath(
-                crate::supervisor::PacketDatapath::new(
-                    device,
-                    addressing_tx,
-                    datapath_stats,
-                    entitlements,
-                ),
+                datapath,
                 crate::supervisor::SupervisorOutputs {
                     state_tx,
                     forwarder_tx,
@@ -2099,27 +2132,31 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         listeners: &crate::proxy::ProxyListeners,
         dns_server: Option<std::net::Ipv4Addr>,
     ) -> Result<SupervisedProxyHandle, SdkError> {
-        let fetch: crate::pin::RosterFetch = {
-            let client = Arc::clone(&self);
-            Arc::new(move || {
-                let client = Arc::clone(&client);
-                Box::pin(async move {
-                    let (exits, expires_at, signed_at, generation) =
-                        client.fetch_exits_with_expiry().await?;
-                    let directory = client.fetch_multihop_directory_full().await?;
-                    Ok(crate::pin::Roster {
-                        directory: directory.exits,
-                        directory_generation: directory.generation,
-                        relays: exits.relays().to_vec(),
-                        expires_at,
-                        signed_at,
-                        generation,
-                    })
-                })
-            })
-        };
+        let fetch = self.roster_fetch();
         self.start_pinned_with(pin, policy, listeners, dns_server, fetch)
             .await
+    }
+
+    /// How a pinned datapath reads the signed exit list and the multihop
+    /// directory through this client.
+    pub(crate) fn roster_fetch(self: &Arc<Self>) -> crate::pin::RosterFetch {
+        let client = Arc::clone(self);
+        Arc::new(move || {
+            let client = Arc::clone(&client);
+            Box::pin(async move {
+                let (exits, expires_at, signed_at, generation) =
+                    client.fetch_exits_with_expiry().await?;
+                let directory = client.fetch_multihop_directory_full().await?;
+                Ok(crate::pin::Roster {
+                    directory: directory.exits,
+                    directory_generation: directory.generation,
+                    relays: exits.relays().to_vec(),
+                    expires_at,
+                    signed_at,
+                    generation,
+                })
+            })
+        })
     }
 
     /// [`Self::start_proxy_supervised_pinned`] reading the list through
@@ -2179,60 +2216,33 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         let wants_ipv6 = self.wants_ipv6;
         let transport_config = self.transport_config.clone();
         let rtt_cache = Arc::clone(&self.rtt_cache);
-        let picker = Arc::clone(&connector);
         let drained = Arc::clone(&connector);
-        // How the last epoch ended, read by the next dial before it picks:
-        // the supervisor publishes it before it redials, so the pick already
-        // knows an exit it convicted. Filled once the supervisor is spawned,
-        // before any epoch can have ended.
-        let epoch_ends: Arc<
-            std::sync::OnceLock<
-                std::sync::Mutex<tokio::sync::watch::Receiver<Option<crate::EpochEnd>>>,
-            >,
-        > = Arc::default();
-        let ended = Arc::clone(&epoch_ends);
+        let epoch_ends = crate::pin::EpochEnds::default();
+        let connect = crate::pin::pinned_dials(
+            Arc::clone(&connector),
+            Arc::clone(&epoch_ends),
+            move |exit: VerifiedExit| {
+                let auth = auth.clone();
+                let transport_config = transport_config.clone();
+                let rtt_cache = Arc::clone(&rtt_cache);
+                async move {
+                    establish_multihop(
+                        auth,
+                        &exit,
+                        auto_local_ip,
+                        wants_ipv6,
+                        transport_config,
+                        rtt_cache,
+                    )
+                    .await
+                }
+            },
+        );
         let mut handle = self
             .spawn_supervised(
                 listeners.clone(),
                 dns_server,
-                move || {
-                    let auth = auth.clone();
-                    let picker = Arc::clone(&picker);
-                    let transport_config = transport_config.clone();
-                    let rtt_cache = Arc::clone(&rtt_cache);
-                    let last_end = ended.get().and_then(|ends| {
-                        let mut ends = ends
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if ends.has_changed().unwrap_or(false) {
-                            *ends.borrow_and_update()
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(end) = last_end {
-                        picker.epoch_ended(&end);
-                    }
-                    async move {
-                        let exit = picker.next_exit().await;
-                        let dialled = establish_multihop(
-                            auth,
-                            &exit,
-                            auto_local_ip,
-                            wants_ipv6,
-                            transport_config,
-                            rtt_cache,
-                        )
-                        .await;
-                        if let Err(error) = &dialled {
-                            if error.is_drain_refusal() {
-                                picker.read_asked("a node refused the dial for a drain");
-                            }
-                            picker.dial_failed(exit.exit_id);
-                        }
-                        dialled
-                    }
-                },
+                connect,
                 // A drain advisory, an egress-dead conviction or a reselect
                 // verdict: the next pick decides on a freshly read list.
                 move || drained.read_asked("the exit is being left"),
@@ -2247,13 +2257,11 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         handle.pin_state_rx = connector.watch_state();
         handle.exit_rx = connector.watch_exit();
         let reconnect = Arc::clone(&handle.reconnect_request);
-        let sessions = crate::pin::follow_sessions(Arc::clone(&connector), handle.watch_state());
-        let returns = crate::pin::return_loop(connector, move || {
-            reconnect.notify_one();
-        });
-        handle.pin_task = Some(tokio::spawn(async move {
-            tokio::join!(sessions, returns);
-        }));
+        handle.pin_task = Some(crate::pin::spawn_pin_followers(
+            connector,
+            handle.watch_state(),
+            move || reconnect.notify_one(),
+        ));
         Ok(handle)
     }
 }
@@ -2487,7 +2495,7 @@ pub(crate) fn close_rtt_recorder_for(
 /// black-holes egress on multi-interface hosts); its carrier
 /// escapes via a `<exit>/32` host route instead (see [`crate::tun_setup`]).
 #[cfg(all(feature = "experimental-tun", target_os = "linux"))]
-fn socket_bypass_from_ifindex(ifindex: u32) -> SocketBypass {
+pub(crate) fn socket_bypass_from_ifindex(ifindex: u32) -> SocketBypass {
     warrenguard_route_split::socket_bypass::tunnel_socket_bypass(ifindex)
 }
 
@@ -2498,7 +2506,7 @@ fn socket_bypass_from_ifindex(ifindex: u32) -> SocketBypass {
 /// where the unbound carrier escapes via the `<exit>/32` route). Shared with the
 /// tests so they pin the rendered Home A ruleset against the real construction.
 #[cfg(all(unix, feature = "experimental-tun"))]
-fn build_killswitch_opts(
+pub(crate) fn build_killswitch_opts(
     exit_ip: std::net::IpAddr,
     dev: &str,
     socket_bypass: Option<SocketBypass>,
@@ -2525,7 +2533,7 @@ fn build_killswitch_opts(
 /// way). Generic over the killswitch type so this ordering invariant is unit
 /// tested with fakes: `start_tun_multihop` itself needs a real device + privilege.
 #[cfg(all(unix, feature = "experimental-tun"))]
-async fn arm_killswitch_on_verified_egress<K, VFut, AFut>(
+pub(crate) async fn arm_killswitch_on_verified_egress<K, VFut, AFut>(
     verify: impl FnOnce() -> VFut,
     arm: impl FnOnce() -> AFut,
     abort: impl FnOnce(),
@@ -2582,7 +2590,7 @@ const TUN_EGRESS_VERIFY_QNAME: &str = "warrenbrowse.com";
 ///
 /// [`SdkError::Tun`] if no in-tunnel DNS answer arrives within the budget.
 #[cfg(all(unix, feature = "experimental-tun"))]
-async fn verify_tunnel_egress() -> Result<(), SdkError> {
+pub(crate) async fn verify_tunnel_egress() -> Result<(), SdkError> {
     let gateway = SocketAddr::new(std::net::IpAddr::V4(TUNNEL_GATEWAY_IP), 53);
     let deadline = tokio::time::Instant::now() + TUN_EGRESS_VERIFY_BUDGET;
     loop {
@@ -2655,8 +2663,8 @@ fn next_probe_txid() -> u16 {
 /// `start_tun_multihop` returns early on a later setup failure or the datapath
 /// handle is dropped.
 #[cfg(all(unix, feature = "experimental-tun", target_os = "macos"))]
-struct CarrierHostRoute {
-    exit_ip: std::net::IpAddr,
+pub(crate) struct CarrierHostRoute {
+    pub(crate) exit_ip: std::net::IpAddr,
 }
 
 #[cfg(all(unix, feature = "experimental-tun", target_os = "macos"))]
@@ -2676,9 +2684,9 @@ impl Drop for CarrierHostRoute {
 /// The OS killswitch backend the datapath installs (pf sub-anchor on macOS, nft
 /// table on Linux). Single-homed in `warrenguard-killswitch-os`.
 #[cfg(all(unix, feature = "experimental-tun", target_os = "macos"))]
-type KsBackend = warrenguard_killswitch_os::MacosKillswitch;
+pub(crate) type KsBackend = warrenguard_killswitch_os::MacosKillswitch;
 #[cfg(all(unix, feature = "experimental-tun", target_os = "linux"))]
-type KsBackend = warrenguard_killswitch_os::LinuxKillswitch;
+pub(crate) type KsBackend = warrenguard_killswitch_os::LinuxKillswitch;
 
 /// The running part of a privileged TUN datapath: the tasks that move its
 /// packets (the migration watchdog, the pump between the device and the

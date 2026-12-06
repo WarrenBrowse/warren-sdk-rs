@@ -874,6 +874,74 @@ impl PinnedConnector {
     }
 }
 
+/// How the last epoch of a pinned datapath ended, read by its next dial
+/// before it picks: the supervisor publishes it before it redials, so the
+/// pick already knows an exit it convicted. Filled once the supervisor is
+/// spawned, before any epoch can have ended.
+pub(crate) type EpochEnds = Arc<
+    std::sync::OnceLock<std::sync::Mutex<tokio::sync::watch::Receiver<Option<crate::EpochEnd>>>>,
+>;
+
+/// The (re)connect closure of a pinned supervised datapath, whatever rides
+/// it: every call picks the exit from the signed list (after telling the
+/// connector how the last epoch ended), dials it with `dial`, and tells the
+/// connector of a failed dial. The proxy and the privileged TUN datapath
+/// share it; only `dial` differs (the TUN's carrier carries its escape).
+pub(crate) fn pinned_dials<D, Fut, T>(
+    picker: Arc<PinnedConnector>,
+    ended: EpochEnds,
+    dial: D,
+) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = Result<T, SdkError>> + Send>> + Send + 'static
+where
+    D: Fn(VerifiedExit) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T, SdkError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let dial = Arc::new(dial);
+    move || {
+        let picker = Arc::clone(&picker);
+        let dial = Arc::clone(&dial);
+        let last_end = ended.get().and_then(|ends| {
+            let mut ends = lock(ends);
+            if ends.has_changed().unwrap_or(false) {
+                *ends.borrow_and_update()
+            } else {
+                None
+            }
+        });
+        if let Some(end) = last_end {
+            picker.epoch_ended(&end);
+        }
+        Box::pin(async move {
+            let exit = picker.next_exit().await;
+            let exit_id = exit.exit_id;
+            let dialled = dial(exit).await;
+            if let Err(error) = &dialled {
+                if error.is_drain_refusal() {
+                    picker.read_asked("a node refused the dial for a drain");
+                }
+                picker.dial_failed(exit_id);
+            }
+            dialled
+        })
+    }
+}
+
+/// The tasks that keep a pinned datapath's pin state true to its sessions
+/// and ask it back onto its pin (`reconnect`) when a preferring policy may
+/// return, until the connector is gone.
+pub(crate) fn spawn_pin_followers(
+    connector: Arc<PinnedConnector>,
+    states: tokio::sync::watch::Receiver<crate::ConnectionState>,
+    reconnect: impl Fn() + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let sessions = follow_sessions(Arc::clone(&connector), states);
+    let returns = return_loop(connector, reconnect);
+    tokio::spawn(async move {
+        tokio::join!(sessions, returns);
+    })
+}
+
 /// Asks for a rebuild each time a preferring datapath may go back to its pin,
 /// until the connector is gone.
 pub(crate) async fn return_loop(connector: Arc<PinnedConnector>, reconnect: impl Fn()) {
