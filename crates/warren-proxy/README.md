@@ -116,14 +116,17 @@ password gets the same refusal as any other, and nothing is forwarded for it.
   squeezes the path: set `WARREN_TUNNEL_INITIAL_MTU=1200` (the engine knob) or
   the QUIC handshake black-holes and connects fall back slowly, if at all
   (validated 2026-08-15).
-- The Warren desktop app on macOS keeps its node's address for its own daemon:
-  it routes that node outside its tunnel and its firewall passes it for root
-  alone, so another process on the host gets no answer from that node, as an
-  exit or as an entry relay (measured 2026-12-05). A `single` proxy whose
-  `WARREN_EXITS` names only that exit stays in `Connecting`: pick another
-  exit, or use `multi`, which reaches that exit through an entry relay. On
-  Linux the app carries the dial inside its tunnel and the node answers.
-- A node that answers nothing (the one above, or a host that is down) holds
+- While the host's own route goes through a Warren system tunnel (the Warren
+  app connected), every dial to a public address is carried inside that
+  tunnel, bound to its interface (`IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on
+  Windows; Linux routing does it alone). So the proxy reaches every exit, the
+  app's own included: the app keeps its node's address for its own daemon,
+  routing it outside its tunnel with a firewall pass for root alone, and a
+  dial that followed that route got no answer and stayed in `Connecting`
+  (measured 2026-12-06 on macOS, the app on Paris: a `single` proxy on Paris
+  came up and egressed in France, where the previous build held `/healthz` at
+  503 for 60 s).
+- A node that answers nothing (a host that is down) holds
   a dial until the system gives up its TCP connect (75 s measured on macOS,
   about 130 s on Linux), and only then is the next candidate of the list
   dialed: the next exit of a `single` list, the second relay of a `multi`
