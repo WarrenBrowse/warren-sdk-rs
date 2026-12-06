@@ -1,9 +1,9 @@
 //! Shared QUIC dial glue for the Warren client datapaths.
 //!
 //! The building blocks the multihop tunnel ([`crate::multihop`]) and the
-//! TLS-over-TCP carrier ([`crate::tcp_fallback`]) dial with: source-IP / bind
+//! TLS-over-TCP carrier (`tcp_fallback`) dial with: source-IP / bind
 //! resolution, the raw-public-key and WebPKI inner QUIC client configs, the
-//! shared engine transport profile, and the [`dial_quic`] / [`dial_quic_webpki`]
+//! shared engine transport profile, and the `dial_quic` / `dial_quic_webpki`
 //! handshake prefix. Pure protocol logic: no TUN, routing, DNS or OS coupling.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

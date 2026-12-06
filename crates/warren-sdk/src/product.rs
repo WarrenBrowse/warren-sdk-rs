@@ -6,8 +6,9 @@
 //! crate. The API base and the trust anchors differ per channel, so they are
 //! resolved here from the compile-time `WARREN_PRODUCT_ENV` selector (`prod` |
 //! `beta`, unset meaning prod): consumers read `warren_sdk::product::API_URL`
-//! for their channel's host and [`TrustAnchors::resolve`] for its keys, never
-//! the contract's single-key constants, which name beta's keys.
+//! for their channel's host and
+//! [`TrustAnchors::resolve`](crate::product::TrustAnchors::resolve) for its
+//! keys, never the contract's single-key constants, which name beta's keys.
 //!
 //! The runtime override chain (`WARREN_API_URL`, an explicit
 //! `WarrenClient::builder().api_base(..)`) still applies on top: this module

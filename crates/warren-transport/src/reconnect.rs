@@ -7,8 +7,9 @@
 //! a hard ceiling. Full jitter avoids thundering-herd reconnects when many
 //! clients race the same exit after an outage.
 //!
-//! The schedule is deliberately a plain iterator of [`Duration`]s so the same
-//! shape maps cleanly to the sibling-language SDKs (the FFI layer wants narrow,
+//! The schedule is deliberately a plain iterator of
+//! [`Duration`](std::time::Duration)s so the same shape maps cleanly to the
+//! sibling-language SDKs (the FFI layer wants narrow,
 //! serializable seams). [`connect_with_retry`] is the async driver layered on
 //! top; it is generic over the connect closure so it is testable without a
 //! network.

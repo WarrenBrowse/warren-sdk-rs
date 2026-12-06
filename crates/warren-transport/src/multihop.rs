@@ -569,7 +569,7 @@ fn map_engine_err(e: EngineMultihopError) -> MultihopError {
 }
 
 /// The wall clock, in Unix seconds, a dated setup carries: the engine's
-/// [`SetupClock`](warrenguard_transport::supervisor::SetupClock). A caller that
+/// [`SetupClock`]. A caller that
 /// corrects its signed API calls from the server's clock hands the same source
 /// here (`ServerClock::now` in `warren-api`), so an exit sees the time the API
 /// accepts.
@@ -795,7 +795,7 @@ impl MultihopClientTunnel {
     /// with the first token of the source's stack it can claim and, when the
     /// exit refuses it (its serial is leased to a session on another exit, or
     /// it does not verify), redials leading with the next one: one dial per
-    /// token, at most [`MAX_SESSION_TOKENS`](warren_wire::MAX_SESSION_TOKENS).
+    /// token, at most [`MAX_SESSION_TOKENS`].
     /// With every token refused or none to claim,
     /// [`SessionAdmission::TokensOnly`] (the default) fails with
     /// [`MultihopError::NoSessionToken`], and

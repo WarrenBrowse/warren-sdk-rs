@@ -2,7 +2,7 @@
 //!
 //! DAITA obscures the packet-timing and packet-size fingerprint of encrypted
 //! traffic by scheduling cover ("dummy") packets and outgoing-blocking from a
-//! set of probabilistic state machines (the [`maybenot`] framework).
+//! set of probabilistic state machines (the `maybenot` framework).
 //!
 //! This is now a thin re-export of the engine's `warrenguard-daita`, so a single
 //! maybenot-driven implementation is shared with warren-core: the wire

@@ -53,7 +53,7 @@ pub(crate) struct HostRoute {
 ///
 /// Named for display only: the check that proved the route is what protects,
 /// and a system tunnel that moves to another exit is renamed at the next
-/// recheck, up to [`RECHECK_WARREN`] later.
+/// recheck, up to `RECHECK_WARREN` later.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SystemExit {

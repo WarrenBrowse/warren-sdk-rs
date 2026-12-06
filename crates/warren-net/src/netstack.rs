@@ -677,7 +677,7 @@ pub struct NetstackConfig {
     pub ipv6: Option<Ipv6Addressing>,
     /// Inner IP MTU; MUST fit one tunnel frame.
     pub mtu: usize,
-    /// Per-direction smoltcp TCP buffer, in bytes (see [`TCP_BUFFER`] for the
+    /// Per-direction smoltcp TCP buffer, in bytes (see `TCP_BUFFER` for the
     /// default and the throughput-vs-memory tradeoff it encodes).
     pub tcp_buffer_bytes: usize,
 }
@@ -710,7 +710,7 @@ impl NetstackConfig {
         }
     }
 
-    /// Overrides the per-direction TCP buffer size (default: [`TCP_BUFFER`]).
+    /// Overrides the per-direction TCP buffer size (default: `TCP_BUFFER`).
     /// A larger buffer raises the throughput ceiling on high-RTT paths at the
     /// cost of memory per connection; a smaller one trades throughput for a
     /// tighter memory budget.
@@ -1608,7 +1608,7 @@ impl Engine {
 /// The engine's device MTU tracks `sink.max_payload()` for the life of the
 /// connector (not just at connect time): both tasks below refresh a shared
 /// cell on every frame they handle, and the engine polls it once per loop
-/// iteration ([`Engine::refresh_mtu`]). This is what heals the reduced-MTU
+/// iteration (`Engine::refresh_mtu`). This is what heals the reduced-MTU
 /// black-hole (`93-REDUCED-MTU-ADAPTATION.md`): a multihop session's transmit
 /// budget can shrink mid-session (a fresh PMTU probe on the path) or recover,
 /// and smoltcp otherwise bakes in the connect-time MTU forever.
