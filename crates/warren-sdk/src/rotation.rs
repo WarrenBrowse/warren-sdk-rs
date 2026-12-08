@@ -34,8 +34,11 @@ use crate::error::SdkError;
 /// Basis, measured on 2026-12-06: an exit of the build the fleets run listens
 /// again 0.6 to 1.8 s after its stop signal, 3.2 s when it cannot reach the
 /// API, and a session is back on a bench exit 0.6 to 0.8 s after its clean
-/// restart. A later exit build is ready 0.16 s after a kill: once the fleets
-/// run it, redo that measure and bring the grace down to about 2 s.
+/// restart. A later exit build is ready 0.16 s after a kill, and the grace
+/// stays at 5 s with it: a shorter one would only speed up the rare exit that
+/// stays down while its host refuses, and would move the session of a slow
+/// restart (a loaded host, a reboot of the service) to the next exit of the
+/// list for good, which changes its egress.
 ///
 /// No longer than the default UDP handshake timeout of a dial (5 s): a node
 /// that answers nothing then fails its first redial at or past the grace, and
