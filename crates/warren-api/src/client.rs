@@ -1761,6 +1761,7 @@ mod tests {
             exit_id: "exit".to_owned(),
             max_devices: None,
             token_b64: None,
+            instance_id: 0,
         };
         let resp = c.open_session(&req).await.expect("ok");
         assert!(resp.admitted);
@@ -1781,6 +1782,7 @@ mod tests {
             device_id_hex: Some("00".repeat(16)),
             serial_hex: None,
             exit_id: None,
+            instance_id: 0,
         };
         c.close_session(&req).await.expect("ok");
         let g = c.transport.last.lock().unwrap();
