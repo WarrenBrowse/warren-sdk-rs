@@ -9,6 +9,14 @@ the pre-release `0.0.x` line.
 
 ### Fixed
 
+- The userland dial's extra UDP handshake after a carrier win is the
+  engine's (`connect_with_fallback_then_udp_again`, engine `c1d52ed`) rather
+  than an SDK copy of it, so it also runs when the carrier's TCP connect lost
+  a SYN, which is how a silence that ends inside the UDP deadline still left
+  a session on the carrier. With that engine the carrier arm of the race also
+  ends at the UDP arm's deadline, so a node that answers nothing no longer
+  holds a failover for the system's TCP connect timeout.
+
 - The TLS-over-TCP carrier's socket takes the dial's socket bypass before it
   connects, as the UDP carrier always did (the mark on Linux, the bound
   interface on macOS); a dial with no bypass (the userland proxy) leaves it as

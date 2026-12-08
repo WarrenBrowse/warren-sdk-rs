@@ -2,7 +2,7 @@
 //!
 //! When outbound UDP/443 is blocked or throttled, a QUIC/UDP-only dial does not
 //! connect. This module races the existing UDP handshake against the engine's
-//! [`connect_with_fallback`] policy and, only when the deployer opted in AND the
+//! [`warrenguard_tcp_fallback::connect_with_fallback`] policy and, only when the deployer opted in AND the
 //! selected exit advertises the carrier capability in its signed roster AND it
 //! carries a cover domain, retries the SAME QUIC datagrams inside one real TLS
 //! 1.3 stream to the exit's cover domain on `:443/tcp` (the
@@ -23,7 +23,7 @@ use tokio::net::TcpStream;
 use warrenguard_tcp_fallback::tls::connect_cover_tls;
 use warrenguard_tcp_fallback::{
     CarrierFirstAttempt, FallbackPolicy, TcpCarrierSocket, build_carrier_client_endpoint,
-    connect_carrier_first, connect_with_fallback,
+    connect_carrier_first, connect_lost_a_syn, connect_with_fallback_then_udp_again,
 };
 
 use crate::multihop::Carrier;
@@ -91,7 +91,7 @@ pub(crate) async fn dial_quic_webpki_with_fallback(
             socket_bypass,
         )
         .await
-        .map(|(endpoint, conn)| (endpoint, conn, Carrier::Udp))
+        .map(|(endpoint, conn)| (endpoint, conn, Carrier::Udp, false))
         .map_err(|_| io::Error::other("udp quic handshake failed"))
     };
     let tcp = || async move {
@@ -103,12 +103,11 @@ pub(crate) async fn dial_quic_webpki_with_fallback(
             socket_bypass,
         )
         .await
-        .map(|(endpoint, conn)| (endpoint, conn, Carrier::TlsTcp))
+        .map(|(endpoint, conn, lost_a_syn)| (endpoint, conn, Carrier::TlsTcp, lost_a_syn))
     };
 
-    // The race ends on the carrier only once the UDP arm has run out, when
-    // the network was silent for all of it (a gap) or UDP is blocked: one
-    // more UDP handshake tells the two apart (see `race_then_udp_again`).
+    // A carrier win after a silence (late, or over a connect that lost a SYN)
+    // asks UDP once more (see `race_then_udp_again`).
     let udp_again = move || async move {
         dial_quic_webpki(
             server_name,
@@ -118,41 +117,36 @@ pub(crate) async fn dial_quic_webpki_with_fallback(
             socket_bypass,
         )
         .await
-        .map(|(endpoint, conn)| (endpoint, conn, Carrier::Udp))
+        .map(|(endpoint, conn)| (endpoint, conn, Carrier::Udp, false))
         .map_err(|_| io::Error::other("udp quic handshake failed"))
     };
-    race_then_udp_again(policy, udp, tcp, udp_again, |dialed| dialed.2)
-        .await
-        .map_err(QuicDialError::Fallback)
+    race_then_udp_again(
+        policy,
+        udp,
+        tcp,
+        udp_again,
+        |dialed| dialed.2,
+        |dialed| dialed.3,
+    )
+    .await
+    .map(|(endpoint, conn, carrier, _)| (endpoint, conn, carrier))
+    .map_err(QuicDialError::Fallback)
 }
 
-/// How long the second UDP handshake of [`race_then_udp_again`] may take.
-pub(crate) const UDP_AGAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
-
-/// [`connect_with_fallback`], then, when the carrier won only after the UDP
-/// arm had run out of time, one more UDP handshake within
-/// [`UDP_AGAIN_BUDGET`]: a UDP answer replaces the carrier connection, which
-/// is dropped before any setup was sent on it.
-///
-/// Such a race means the network was silent for the whole UDP deadline:
-/// either UDP is blocked, or every packet was lost for a while, a gap of the
-/// path or the exit. The carrier's TCP connect retries its SYN on the
-/// kernel's schedule and outlives the UDP arm, so after a gap it is the arm
-/// still in flight when the network comes back, and it lands whatever the
-/// network lets through. A session on the carrier never returns to UDP (the
-/// carrier cannot migrate), its datagrams stay at the profile's fixed start
-/// MTU because the carrier turns path MTU discovery off, and that leaves less
-/// than the 1200 bytes a QUIC connection inside the tunnel needs: after a
-/// 40 s or 75 s silence every SDK session of the third bench (2026-12-05)
-/// came back on the carrier and stayed there. A carrier that wins while the
-/// UDP arm still runs is the censored network the carrier exists for, and is
-/// taken as it is, at no extra cost.
+/// The engine's [`connect_with_fallback_then_udp_again`] over the SDK's
+/// [`Carrier`] tag: a carrier that won after the UDP arm ran out, or whose TCP
+/// connect lost a SYN, came back from a silence rather than from a network
+/// that blocks UDP, so one more UDP handshake runs and a UDP answer replaces
+/// the carrier connection before any setup was sent on it. A session left on
+/// the carrier never returns to UDP and keeps the profile's fixed start MTU,
+/// below what a QUIC connection inside the tunnel needs.
 pub(crate) async fn race_then_udp_again<C, U, T, TFut, A, AFut>(
     policy: &FallbackPolicy,
     udp: U,
     tcp: T,
     udp_again: A,
     carrier_of: impl Fn(&C) -> Carrier,
+    connect_lost_a_syn: impl Fn(&C) -> bool,
 ) -> Result<C, warrenguard_tcp_fallback::FallbackError>
 where
     U: Future<Output = io::Result<C>>,
@@ -161,15 +155,15 @@ where
     A: FnOnce() -> AFut,
     AFut: Future<Output = io::Result<C>>,
 {
-    let started = tokio::time::Instant::now();
-    let won = connect_with_fallback(policy, udp, tcp).await?;
-    if carrier_of(&won) == Carrier::TlsTcp
-        && started.elapsed() >= policy.udp_handshake_timeout
-        && let Ok(Ok(udp)) = tokio::time::timeout(UDP_AGAIN_BUDGET, udp_again()).await
-    {
-        return Ok(udp);
-    }
-    Ok(won)
+    connect_with_fallback_then_udp_again(
+        policy,
+        udp,
+        tcp,
+        udp_again,
+        |dialed| carrier_of(dialed) == Carrier::TlsTcp,
+        connect_lost_a_syn,
+    )
+    .await
 }
 
 /// [`dial_quic_webpki_with_fallback`] for a process whose UDP-hostility memory
@@ -231,7 +225,7 @@ pub(crate) async fn dial_quic_webpki_carrier_first(
                 socket_bypass,
             )
             .await
-            .map(|(endpoint, conn)| (endpoint, conn, Carrier::TlsTcp))
+            .map(|(endpoint, conn, _)| (endpoint, conn, Carrier::TlsTcp))
         }
     };
     let (dialed, attempt) = connect_carrier_first(policy, udp, tcp).await;
@@ -258,8 +252,10 @@ async fn dial_tcp_carrier_webpki(
     cover: CoverTls<'_>,
     transport_config: Option<Arc<quinn::TransportConfig>>,
     socket_bypass: Option<warrenguard_socket_bypass::SocketBypass>,
-) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
+) -> io::Result<(quinn::Endpoint, quinn::Connection, bool)> {
+    let connect_started = tokio::time::Instant::now();
     let tcp = connect_carrier_tcp(cover.addr, socket_bypass).await?;
+    let lost_a_syn = connect_lost_a_syn(connect_started.elapsed());
     let stream = connect_cover_tls(cover.domain, tcp, cover.client_config)
         .await
         .map_err(|_| io::Error::other("cover-domain tls handshake failed"))?;
@@ -275,7 +271,7 @@ async fn dial_tcp_carrier_webpki(
         .map_err(|_| io::Error::other("carrier quic connect setup failed"))?
         .await
         .map_err(|_| io::Error::other("carrier quic handshake failed"))?;
-    Ok((endpoint, conn))
+    Ok((endpoint, conn, lost_a_syn))
 }
 
 /// Opens the carrier's TCP connection to `addr`. With a `bypass`, the socket
@@ -475,7 +471,9 @@ mod tests {
 
         use warrenguard_tcp_fallback::FallbackPolicy;
 
-        use super::super::{UDP_AGAIN_BUDGET, race_then_udp_again};
+        use warrenguard_tcp_fallback::UDP_AGAIN_BUDGET;
+
+        use super::super::race_then_udp_again;
         use crate::multihop::Carrier;
 
         type Dial = Pin<Box<dyn Future<Output = io::Result<Carrier>>>>;
@@ -487,6 +485,11 @@ mod tests {
                 tcp_race_delay: Duration::from_millis(400),
             }
         }
+
+        /// How long after its dial a late carrier lands: past the UDP deadline
+        /// (counted from the race's start, the head start earlier), inside the
+        /// carrier's own deadline.
+        const LATE: Duration = Duration::from_millis(4_800);
 
         /// A UDP arm that never answers: the silence of a gap.
         async fn silent() -> io::Result<Carrier> {
@@ -526,9 +529,10 @@ mod tests {
             let won = race_then_udp_again(
                 &policy(),
                 silent(),
-                carrier_after(Duration::from_secs(12)),
+                carrier_after(LATE),
                 udp_again(&calls, Ok(Carrier::Udp), Duration::from_millis(30)),
                 |c: &Carrier| *c,
+                |_: &Carrier| false,
             )
             .await
             .expect("a dial completes");
@@ -547,13 +551,14 @@ mod tests {
             let won = race_then_udp_again(
                 &policy(),
                 silent(),
-                carrier_after(Duration::from_secs(12)),
+                carrier_after(LATE),
                 udp_again(
                     &calls,
                     Err(io::Error::other("blocked")),
                     Duration::from_secs(3600),
                 ),
                 |c: &Carrier| *c,
+                |_: &Carrier| false,
             )
             .await
             .expect("the carrier stays");
@@ -563,11 +568,34 @@ mod tests {
                 "one more UDP handshake, not a loop"
             );
             assert!(
-                start.elapsed()
-                    <= policy().tcp_race_delay + Duration::from_secs(12) + UDP_AGAIN_BUDGET,
+                start.elapsed() <= policy().tcp_race_delay + LATE + UDP_AGAIN_BUDGET,
                 "the try costs at most its budget: {:?}",
                 start.elapsed()
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_carrier_whose_connect_lost_a_syn_gives_way_to_udp_inside_the_udp_deadline() {
+            // A silence that ends inside the UDP deadline: the carrier's
+            // retried SYN lands before the UDP arm's next Initial. Its connect
+            // lost a SYN, which a network that only blocks UDP never costs it.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let won = race_then_udp_again(
+                &policy(),
+                silent(),
+                carrier_after(Duration::from_millis(1200)),
+                udp_again(&calls, Ok(Carrier::Udp), Duration::from_millis(30)),
+                |c: &Carrier| *c,
+                |c: &Carrier| *c == Carrier::TlsTcp,
+            )
+            .await
+            .expect("a dial completes");
+            assert_eq!(
+                won,
+                Carrier::Udp,
+                "a carrier that lost a SYN came back from a silence: UDP must be asked again"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
         }
 
         #[tokio::test(start_paused = true)]
@@ -582,6 +610,7 @@ mod tests {
                 carrier_after(Duration::from_millis(600)),
                 udp_again(&calls, Ok(Carrier::Udp), Duration::ZERO),
                 |c: &Carrier| *c,
+                |_: &Carrier| false,
             )
             .await
             .expect("the carrier wins");
@@ -598,6 +627,7 @@ mod tests {
                 carrier_after(Duration::ZERO),
                 udp_again(&calls, Ok(Carrier::Udp), Duration::ZERO),
                 |c: &Carrier| *c,
+                |_: &Carrier| false,
             )
             .await
             .expect("udp wins");
