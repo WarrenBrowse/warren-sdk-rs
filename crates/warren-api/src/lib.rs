@@ -27,7 +27,7 @@ pub mod marked_transport;
 
 pub use client::{
     ClientError, DEFAULT_CLIENT_LABEL, HEADER_CLIENT, REGISTRATION_RETRY_FIRST_SECS,
-    REGISTRATION_RETRY_MAX_SECS, WarrenApiClient,
+    REGISTRATION_RETRY_MAX_SECS, V3Document, WarrenApiClient,
 };
 pub use clock::ServerClock;
 pub use device::DeviceIdentity;

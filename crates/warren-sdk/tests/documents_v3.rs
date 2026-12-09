@@ -299,6 +299,65 @@ async fn a_404_on_v3_reads_v2_as_before() {
 }
 
 #[tokio::test]
+async fn a_404_after_a_verified_v3_relay_list_is_refused_and_v2_is_never_read() {
+    let (server, legacy) = (composite(1), LegacyKey::from_bytes(&[3; 32]));
+    let routes = Routes::default();
+    routes
+        .serve("/v3/exits", 200, v3(&server))
+        .serve("/v2/exits", 200, v2(&legacy));
+    let c = client(&routes, Some(&server));
+    c.client.fetch_exits().await.expect("the /v3 list");
+
+    routes.serve("/v3/exits", 404, "not found");
+    let refused = c.client.fetch_exits().await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Api(ClientError::DocumentWithdrawn { .. }))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(!routes.asked("/v2/exits"));
+    assert_eq!(c.floor.load_floor(), 7);
+}
+
+#[tokio::test]
+async fn a_stale_v3_relay_list_marks_nothing() {
+    let (server, legacy) = (composite(1), LegacyKey::from_bytes(&[3; 32]));
+    let (signed_at, _) = window();
+    let stale = RelayListV3 {
+        nodes: Vec::new(),
+        generation: 7,
+        signed_at: signed_at - 7200,
+        expires_at: signed_at - 3600,
+    };
+    let routes = Routes::default();
+    routes
+        .serve(
+            "/v3/exits",
+            200,
+            serde_json::to_string(&sign_relay_list_v3(&stale, &[&server]).unwrap()).unwrap(),
+        )
+        .serve("/v2/exits", 200, v2(&legacy));
+    let c = client(&routes, Some(&server));
+    let refused = c.client.fetch_exits().await;
+    assert!(
+        matches!(refused, Err(SdkError::StaleRelayList)),
+        "{:?}",
+        refused.err()
+    );
+    assert!(!routes.asked("/v2/exits"));
+
+    routes.serve("/v3/exits", 404, "not found");
+    c.client.fetch_exits().await.expect("the /v2 list");
+
+    assert!(routes.asked("/v2/exits"));
+    assert_eq!(c.floor.load_floor(), 3);
+}
+
+#[tokio::test]
 async fn a_client_without_composite_anchors_never_asks_v3() {
     let legacy = LegacyKey::from_bytes(&[3; 32]);
     let routes = Routes::default();
@@ -324,6 +383,12 @@ impl AnchorStore for Recording {
     }
 
     fn store(&self, _reached: &AnchorSuccessionChain) {}
+
+    fn load_seen(&self, _scope: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn store_seen(&self, _scope: &str, _routes: &[String]) {}
 }
 
 #[test]
@@ -417,6 +482,99 @@ fn two_stores_sharing_an_anchor_file_never_move_it_back() {
             .load("warren/beta/server"),
         Some(chain(&["aa", "bb"]))
     );
+}
+
+#[test]
+fn a_file_anchor_store_keeps_the_v3_marks_of_each_environment_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let routes = |routes: &[&str]| routes.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>();
+    {
+        let store = FileAnchorStore::new(&path).expect("opens");
+        store.store_seen("warren/beta/server", &routes(&["/v3/exits"]));
+        store.store_seen(
+            "warren/beta/server",
+            &routes(&["/v3/tokens/keys", "/v3/a-later-route"]),
+        );
+        store.store_seen(
+            "warren/staging/server",
+            &routes(&["/v3/multihop/directory"]),
+        );
+    }
+
+    let restarted = FileAnchorStore::new(&path).expect("reopens");
+
+    assert_eq!(
+        restarted.load_seen("warren/beta/server"),
+        routes(&["/v3/a-later-route", "/v3/exits", "/v3/tokens/keys"]),
+        "only ever grows, unknown routes kept, sorted"
+    );
+    assert_eq!(
+        restarted.load_seen("warren/staging/server"),
+        routes(&["/v3/multihop/directory"])
+    );
+    assert!(restarted.load_seen("warren/prod/server").is_empty());
+}
+
+#[test]
+fn processes_marking_one_file_at_once_lose_no_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let writers = 16;
+    let start = Arc::new(std::sync::Barrier::new(writers));
+    let threads: Vec<_> = (0..writers)
+        .map(|i| {
+            let (path, start) = (path.clone(), start.clone());
+            std::thread::spawn(move || {
+                // One store each, opened before any wrote: one process each.
+                let store = FileAnchorStore::new(&path).expect("opens");
+                start.wait();
+                store.store_seen("warren/beta/server", &[format!("/v3/route-{i:02}")]);
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+
+    let kept = FileAnchorStore::new(&path)
+        .expect("reopens")
+        .load_seen("warren/beta/server");
+
+    assert_eq!(kept.len(), writers, "{kept:?}");
+}
+
+#[test]
+fn a_marks_file_that_cannot_be_written_leaves_the_marks_to_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    // A directory where the marks file goes: no rename lands there.
+    std::fs::create_dir(dir.path().join("anchors.v3-seen")).unwrap();
+    let store = FileAnchorStore::new(&path).expect("opens");
+
+    store.store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
+
+    assert_eq!(
+        store.load_seen("warren/beta/server"),
+        vec!["/v3/exits".to_owned()]
+    );
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".partial"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_damaged_v3_marks_file_reads_as_no_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    std::fs::write(dir.path().join("anchors.v3-seen"), "not json").unwrap();
+
+    let store = FileAnchorStore::new(&path).expect("opens");
+
+    assert!(store.load_seen("warren/beta/server").is_empty());
 }
 
 #[test]

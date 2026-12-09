@@ -191,6 +191,16 @@ pub enum ClientError {
         #[source]
         reason: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// A `/v3` route this client verified a document from answered `404`
+    /// (`warren_contract::v3_read::V3Refusal::Withdrawn`). Once the API has
+    /// served `/v3`, only a party able to break the transport turns its
+    /// answer into a `404`, so the client keeps what it holds and never
+    /// reads the legacy route on it.
+    #[error("{route} answered 404 after a verified document")]
+    DocumentWithdrawn {
+        /// The `/v3` route that answered.
+        route: String,
+    },
 }
 
 /// Signed HTTP client for the Warren account API.
@@ -225,6 +235,7 @@ pub struct WarrenApiClient<T> {
 }
 
 mod v3;
+pub use v3::V3Document;
 
 /// The header naming the client and its version on a `/v1` request. The API
 /// counts `/v1` authentications per client version, an aggregate that

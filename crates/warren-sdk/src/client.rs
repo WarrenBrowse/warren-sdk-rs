@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use warren_api::{DeviceId, DeviceListResponse, HttpTransport, WarrenApiClient};
+use warren_api::{DeviceId, DeviceListResponse, HttpTransport, V3Document, WarrenApiClient};
 use warren_discovery::{
     CircuitPolicy, DEFAULT_RTT_TTL_SECS, ExitQuery, ExitSelector, PATH_QUALITY_VERSION,
     PathAwareParams, PathQualityAdvisory, Relay, RttCache, SelectorError, VerifiedEntry,
@@ -307,9 +307,14 @@ impl WarrenClientBuilder {
     /// Keeps the succession statements the client's anchors were followed
     /// along in `store` ([`crate::FileAnchorStore`] beside the other state
     /// files), so a restarted client verifies under the generation it
-    /// reached. Defaults to [`warren_api::InMemoryAnchorStore`]: a restart
-    /// starts from the shipped generation and follows the served chain
-    /// again.
+    /// reached, and the `/v3` routes it verified a document from, so a
+    /// restarted client still refuses their `404` (for the anchors of
+    /// [`Self::trust_anchors`] and of [`Self::directory_trust_v3`]).
+    /// Defaults to [`warren_api::InMemoryAnchorStore`]: a restart starts
+    /// from the shipped generation, follows the served chain again, and
+    /// takes a `/v3` route's `404` as a reason to read its legacy route
+    /// until a document verifies there once more. A client that outlives
+    /// its process needs a persistent store for that rule to hold.
     #[must_use]
     pub fn anchor_store(mut self, store: Arc<dyn warren_api::AnchorStore>) -> Self {
         self.anchor_store = store;
@@ -606,15 +611,17 @@ impl WarrenClientBuilder {
         }
         // The anchors handed explicitly win over the ones the channel
         // ships, whatever order the builder was called in.
+        let anchor_store = self.anchor_store;
         let followed = self
             .followed_anchors
             .or_else(|| {
-                self.directory_trust_v3
-                    .map(warren_api::FollowedAnchors::held)
+                self.directory_trust_v3.map(|trust| {
+                    warren_api::FollowedAnchors::held_with_store(trust, anchor_store.clone())
+                })
             })
             .or_else(|| {
                 self.composite_environment.and_then(|environment| {
-                    warren_api::FollowedAnchors::shipped(environment, self.anchor_store)
+                    warren_api::FollowedAnchors::shipped(environment, anchor_store)
                 })
             });
         if let Some(followed) = followed {
@@ -966,22 +973,25 @@ impl<T: HttpTransport> WarrenClient<T> {
         &self,
     ) -> Result<(ExitSelector, u64, u64, u64), SdkError> {
         // A client following composite anchors reads `/v3/exits` under its
-        // server anchor; `/v2/exits` only when that route answers `404`.
-        let (verified, legacy) = match self.api.relay_list_v3().await? {
-            Some(verified) => (verified.into(), false),
-            None => (self.verify_relay_list_v2().await?, true),
-        };
-
-        if verified.is_expired(now_unix_secs()) {
-            return Err(SdkError::StaleRelayList);
-        }
+        // server anchor; `/v2/exits` only when that route answers `404` and
+        // never served this client a list it took. The policy runs inside
+        // the `/v3` read, so a stale or rolled back list leaves the route
+        // unmarked.
         let floor = self.generation_store.load_floor();
-        if verified.generation < floor {
-            return Err(SdkError::RolledBackRelayList {
-                got: verified.generation,
-                floor,
-            });
-        }
+        let (verified, legacy) = match self
+            .api
+            .relay_list_v3(|list| accept_relay_list(list.expires_at, list.generation, floor))
+            .await?
+        {
+            V3Document::Accepted(verified) => (verified.into(), false),
+            V3Document::NotAccepted(refusal) => return Err(refusal),
+            V3Document::Legacy => (self.verify_relay_list_v2().await?, true),
+        };
+        // The policy once more, on the list either route gave: the `/v2`
+        // list has not met it yet, and another reader may have raised the
+        // floor since the `/v3` read loaded it.
+        let floor = self.generation_store.load_floor();
+        accept_relay_list(verified.expires_at, verified.generation, floor)?;
         self.generation_store.store_floor(verified.generation);
         if !legacy && let Some(anchors) = self.api.followed_anchors() {
             // The stack signs under the composite server anchor: its route
@@ -1124,18 +1134,13 @@ impl<T: HttpTransport> WarrenClient<T> {
             None => (self.fetch_multihop_directory_v2().await?, true),
         };
 
-        if now_unix_secs() >= verified.expires_at {
-            return Err(SdkError::StaleMultihopDirectory);
-        }
-        // Anti-rollback on the directory's own generation sequence (separate from
-        // the signed exit list): reject a replayed older-but-signed directory.
+        // Freshness, and anti-rollback on the directory's own generation
+        // sequence (separate from the signed exit list): reject a replayed
+        // older-but-signed directory. The `/v3` read ran it already; this
+        // one covers the `/v2` copy, and a floor another reader raised
+        // since.
         let floor = self.multihop_generation_store.load_floor();
-        if verified.generation < floor {
-            return Err(SdkError::RolledBackMultihopDirectory {
-                got: verified.generation,
-                floor,
-            });
-        }
+        accept_multihop_directory(verified.expires_at, verified.generation, floor)?;
         self.multihop_generation_store
             .store_floor(verified.generation);
         self.auth.apply_client_floor(verified.client_floor.as_ref());
@@ -1164,22 +1169,36 @@ impl<T: HttpTransport> WarrenClient<T> {
     }
 
     /// The `/v3` directory under the composite anchors this client follows,
-    /// or `None` to read `/v2`: no anchors (or no root anchor), or a `404`.
-    /// A copy the anchors refuse, or another status, is an error and never a
-    /// read of `/v2`, which would hand whoever spoils the `/v3` answer the
-    /// route the client is leaving. An expired copy is returned for the
-    /// caller to refuse as stale.
+    /// or `None` to read `/v2`: no anchors (or no root anchor), or a `404`
+    /// on a route that never served this client a directory it took. A copy
+    /// the anchors refuse, a `404` after a directory was taken, or another
+    /// status, is an error and never a read of `/v2`, which would hand
+    /// whoever spoils the `/v3` answer the route the client is leaving. A
+    /// stale or rolled back copy is its policy error, and marks nothing.
     ///
     /// # Errors
     ///
-    /// As [`WarrenApiClient::read_v3`].
+    /// As [`WarrenApiClient::read_v3`], and the policy's
+    /// [`SdkError::StaleMultihopDirectory`] or
+    /// [`SdkError::RolledBackMultihopDirectory`].
     async fn fetch_multihop_directory_v3(
         &self,
     ) -> Result<Option<warren_discovery::VerifiedDirectory>, SdkError> {
-        Ok(self
+        let floor = self.multihop_generation_store.load_floor();
+        match self
             .api
-            .multihop_directory_v3(warren_discovery::verify_multihop_directory_v3)
-            .await?)
+            .multihop_directory_v3(
+                warren_discovery::verify_multihop_directory_v3,
+                |directory: &warren_discovery::VerifiedDirectory| {
+                    accept_multihop_directory(directory.expires_at, directory.generation, floor)
+                },
+            )
+            .await?
+        {
+            V3Document::Accepted(directory) => Ok(Some(directory)),
+            V3Document::NotAccepted(refusal) => Err(refusal),
+            V3Document::Legacy => Ok(None),
+        }
     }
 
     async fn fetch_multihop_directory_v2(
@@ -2635,6 +2654,36 @@ pub(crate) fn now_unix_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The policy a relay list passes from either route: not past its signed
+/// expiry, not below the generation floor the client reached.
+fn accept_relay_list(expires_at: u64, generation: u64, floor: u64) -> Result<(), SdkError> {
+    if now_unix_secs() >= expires_at {
+        return Err(SdkError::StaleRelayList);
+    }
+    if generation < floor {
+        return Err(SdkError::RolledBackRelayList {
+            got: generation,
+            floor,
+        });
+    }
+    Ok(())
+}
+
+/// The policy a multi-hop directory passes from either route: not past its
+/// signed expiry, not below the directory's own generation floor.
+fn accept_multihop_directory(expires_at: u64, generation: u64, floor: u64) -> Result<(), SdkError> {
+    if now_unix_secs() >= expires_at {
+        return Err(SdkError::StaleMultihopDirectory);
+    }
+    if generation < floor {
+        return Err(SdkError::RolledBackMultihopDirectory {
+            got: generation,
+            floor,
+        });
+    }
+    Ok(())
 }
 
 /// The ONE wiring of a measured path RTT into the client store, shared by

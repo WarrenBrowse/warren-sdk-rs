@@ -1,10 +1,13 @@
 //! The `/v3` signed documents: each read from its `/v3` route and verified
 //! under the anchors this client follows, the legacy route read only when
-//! the `/v3` route answers `404` (`warren_contract::v3_read`).
+//! the `/v3` route answers `404` and no document was ever verified from it
+//! (`warren_contract::v3_read::read_v3_sticky`).
+
+use std::convert::Infallible;
 
 use warren_contract::envelope::MAX_ENVELOPE_LEN;
 use warren_contract::product::{ANCHOR_SUCCESSION_PATH_V3, Anchor, AnchorSuccessionChain};
-use warren_contract::v3_read::{V3Read, V3Refusal, read_v3};
+use warren_contract::v3_read::{V3Read, V3Refusal, read_v3_sticky};
 use warren_discovery_core::{
     BROWSER_PROXY_DIRECTORY_PATH_V3, DirectoryTrustV3, MULTIHOP_DIRECTORY_PATH_V3,
     PORT_ENTITLEMENT_DIRECTORY_PATH_V3, RELAY_LIST_PATH_V3, SESSION_TOKEN_DIRECTORY_PATH_V3,
@@ -15,6 +18,30 @@ use super::{ClientError, WarrenApiClient};
 use crate::followed::FollowedAnchors;
 use crate::tokens::CredentialClass;
 use crate::transport::{HttpTransport, Method};
+
+/// What a `/v3` read of [`WarrenApiClient::read_v3`] gave when it did not
+/// fail.
+#[derive(Debug)]
+pub enum V3Document<D, P> {
+    /// Verified under the followed anchors and taken by the caller's
+    /// policy: its route is marked, and a later `404` there is refused.
+    Accepted(D),
+    /// Verified, and refused by the caller's policy (stale, below its
+    /// generation floor): the route is not marked, and the legacy route is
+    /// not read.
+    NotAccepted(P),
+    /// A `404` on a route no document was verified from, or no anchor to
+    /// read it under: read the legacy route.
+    Legacy,
+}
+
+/// Why the verify step of a read did not give a document.
+enum Unread<E, P> {
+    /// The verifier refused it, or no anchor gave a trust (`None`).
+    Refused(Option<E>),
+    /// Verified, refused by the caller's policy.
+    NotAccepted(P),
+}
 
 /// The reason of a [`ClientError::DocumentRefused`] when the anchors held
 /// give no trust for the route any more: never the case of the anchors
@@ -149,47 +176,72 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     }
 
     /// Reads the document at the `/v3` route `path` under the anchors this
-    /// client follows, the contract's rule (`warren_contract::v3_read`):
+    /// client follows, the contract's sticky rule
+    /// (`warren_contract::v3_read::read_v3_sticky`):
     ///
-    /// - `Ok(Some(document))`: a `200` that `verify` accepted under the
-    ///   trust `trust` picks from the anchors.
-    /// - `Ok(None)`: a `404` (the API does not serve the route), or a
-    ///   client with no anchors or none `trust` can use. Read the legacy
-    ///   route.
+    /// - [`V3Document::Accepted`]: a `200` that `verify` verified under the
+    ///   trust `trust` picks from the anchors, and that `accept` (the
+    ///   caller's freshness and floor policy) took. The route is marked:
+    ///   its later `404` is refused.
+    /// - [`V3Document::NotAccepted`]: a verified document `accept` refused.
+    ///   The route is not marked, and the legacy route is not read.
+    /// - [`V3Document::Legacy`]: a `404` on a route this client never
+    ///   verified a document from (the API does not serve it), or a client
+    ///   with no anchors or none `trust` can use on an unmarked route. Read
+    ///   the legacy route.
     /// - `Err`: anything else, never a reason to read the legacy route. A
+    ///   `404` on a route marked here or in the anchors' store is
+    ///   [`ClientError::DocumentWithdrawn`]; a marked route `trust` finds no
+    ///   anchor for is [`ClientError::DocumentRefused`]. A
     ///   document `verify` refuses makes the client follow its anchors'
     ///   succession and, when one advanced, verify the same document once
     ///   more ([`ClientError::DocumentRefused`] if still refused). Another
     ///   status is [`ClientError::ServerStatus`].
     ///
-    /// The first read of a client follows the anchors before it asks.
+    /// `path` is the route path constant, the key of its mark. The first
+    /// read of a client follows the anchors before it asks.
     ///
     /// # Errors
     ///
     /// As above, and the transport error when no API host answers.
-    pub async fn read_v3<K, D, E>(
+    pub async fn read_v3<K, D, E, P>(
         &self,
         path: &str,
         trust: impl Fn(&FollowedAnchors) -> Option<K>,
         verify: impl Fn(&str, &K) -> Result<D, E>,
-    ) -> Result<Option<D>, ClientError>
+        accept: impl Fn(&D) -> Result<(), P>,
+    ) -> Result<V3Document<D, P>, ClientError>
     where
         E: std::error::Error + Send + Sync + 'static,
     {
         let Some(anchors) = self.followed.as_ref() else {
-            return Ok(None);
+            return Ok(V3Document::Legacy);
         };
         if trust(anchors).is_none() {
-            return Ok(None);
+            // A route verified from once stays refused to the legacy read,
+            // also for a client that no longer holds the anchor it needs.
+            if anchors.is_marked(path) {
+                return Err(ClientError::DocumentRefused {
+                    route: path.to_owned(),
+                    reason: Box::new(NoAnchorToVerifyUnder),
+                });
+            }
+            return Ok(V3Document::Legacy);
         }
         self.follow_at_start(anchors).await?;
         let request = self.unsigned_request(Method::Get, path, Vec::new());
         let response = self.send_through_fallback(request).await?;
         let status = response.status;
         let body = String::from_utf8_lossy(&response.body).into_owned();
-        let verify_now = |raw: &str| match trust(anchors) {
-            Some(trust) => verify(raw, &trust).map_err(Some),
-            None => Err(None),
+        // The verifier and then the caller's policy: a document the policy
+        // refuses must not mark its route.
+        let check = |raw: &str| match trust(anchors) {
+            Some(trust) => {
+                let document = verify(raw, &trust).map_err(|e| Unread::Refused(Some(e)))?;
+                accept(&document).map_err(Unread::NotAccepted)?;
+                Ok(document)
+            }
+            None => Err(Unread::Refused(None)),
         };
         let refused = |reason: Option<E>| ClientError::DocumentRefused {
             route: path.to_owned(),
@@ -198,14 +250,37 @@ impl<T: HttpTransport> WarrenApiClient<T> {
                 None => Box::new(NoAnchorToVerifyUnder),
             },
         };
+        let mut seen = anchors.v3_seen();
         let verified_under = anchors.generations();
-        let first = match read_v3(status, &body, verify_now) {
-            V3Read::Verified(document) => return Ok(Some(document)),
-            V3Read::FallBack => return Ok(None),
+        let first = read_v3_sticky(&mut seen, path, status, &body, check);
+        let reason = match first.read {
+            V3Read::Verified(document) => {
+                if first.marked {
+                    anchors.mark_seen(path);
+                }
+                return Ok(V3Document::Accepted(document));
+            }
+            // Another process on the same store may have marked the route
+            // since these anchors were built: ask the store before the
+            // legacy read.
+            V3Read::FallBack if anchors.is_marked(path) => {
+                return Err(ClientError::DocumentWithdrawn {
+                    route: path.to_owned(),
+                });
+            }
+            V3Read::FallBack => return Ok(V3Document::Legacy),
             V3Read::Refused(V3Refusal::Status(status)) => {
                 return Err(ClientError::ServerStatus { status, body });
             }
-            V3Read::Refused(V3Refusal::Document(reason)) => reason,
+            V3Read::Refused(V3Refusal::Withdrawn) => {
+                return Err(ClientError::DocumentWithdrawn {
+                    route: path.to_owned(),
+                });
+            }
+            V3Read::Refused(V3Refusal::Document(Unread::NotAccepted(policy))) => {
+                return Ok(V3Document::NotAccepted(policy));
+            }
+            V3Read::Refused(V3Refusal::Document(Unread::Refused(reason))) => reason,
             V3Read::Refused(_) => None,
         };
         // A document refused under the anchors held may be signed by a
@@ -215,41 +290,63 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         // reached leaves the refusal as it is.
         let advanced = self.follow_anchors().await.unwrap_or(false);
         if advanced || anchors.generations() != verified_under {
-            return verify_now(&body).map(Some).map_err(refused);
+            let again = read_v3_sticky(&mut seen, path, status, &body, check);
+            return match again.read {
+                V3Read::Verified(document) => {
+                    if again.marked {
+                        anchors.mark_seen(path);
+                    }
+                    Ok(V3Document::Accepted(document))
+                }
+                V3Read::Refused(V3Refusal::Document(Unread::NotAccepted(policy))) => {
+                    Ok(V3Document::NotAccepted(policy))
+                }
+                V3Read::Refused(V3Refusal::Document(Unread::Refused(reason))) => {
+                    Err(refused(reason))
+                }
+                // The same answer the first read refused as a document.
+                _ => Err(refused(None)),
+            };
         }
-        Err(refused(first))
+        Err(refused(reason))
     }
 
     /// Public `GET /v3/exits`: the relay list verified under the server
-    /// anchor this client follows, or `None` to read `/v2/exits` (a `404`,
-    /// or a client without followed anchors). The caller still enforces the
-    /// list's expiry and its generation floor, which `/v2/exits` shares.
+    /// anchor this client follows and taken by `accept` (the caller's
+    /// expiry and generation floor, which `/v2/exits` shares), or
+    /// [`V3Document::Legacy`] to read `/v2/exits`.
     ///
     /// # Errors
     ///
     /// As [`Self::read_v3`].
-    pub async fn relay_list_v3(&self) -> Result<Option<VerifiedRelayList>, ClientError> {
+    pub async fn relay_list_v3<P>(
+        &self,
+        accept: impl Fn(&VerifiedRelayList) -> Result<(), P>,
+    ) -> Result<V3Document<VerifiedRelayList, P>, ClientError> {
         self.read_v3(
             RELAY_LIST_PATH_V3,
             |anchors| Some(anchors.server_trust()),
             verify_relay_list_v3,
+            accept,
         )
         .await
     }
 
     /// Public `GET /v3/multihop/directory`, verified by `verify` (the
     /// discovery crate's `verify_multihop_directory_v3`) under the server
-    /// and root anchors this client follows, or `None` to read the `/v2`
-    /// directory (a `404`, or a client without a followed root anchor). The
-    /// caller still enforces the directory's expiry and generation floor.
+    /// and root anchors this client follows and taken by `accept` (the
+    /// caller's expiry and generation floor), or [`V3Document::Legacy`] to
+    /// read the `/v2` directory (also for a client without a followed root
+    /// anchor).
     ///
     /// # Errors
     ///
     /// As [`Self::read_v3`].
-    pub async fn multihop_directory_v3<D, E>(
+    pub async fn multihop_directory_v3<D, E, P>(
         &self,
         verify: impl Fn(&str, &DirectoryTrustV3) -> Result<D, E>,
-    ) -> Result<Option<D>, ClientError>
+        accept: impl Fn(&D) -> Result<(), P>,
+    ) -> Result<V3Document<D, P>, ClientError>
     where
         E: std::error::Error + Send + Sync + 'static,
     {
@@ -257,6 +354,7 @@ impl<T: HttpTransport> WarrenApiClient<T> {
             MULTIHOP_DIRECTORY_PATH_V3,
             FollowedAnchors::directory_trust,
             verify,
+            accept,
         )
         .await
     }
@@ -278,12 +376,19 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         &self,
         class: CredentialClass,
     ) -> Result<Option<VerifiedIssuerDirectory>, ClientError> {
-        self.read_v3(
-            issuer_directory_path_v3(class),
-            |anchors| Some(anchors.server_trust()),
-            |raw, trust| verify_issuer_directory_v3(raw, class.keys_path(), trust),
-        )
-        .await
+        let read = self
+            .read_v3(
+                issuer_directory_path_v3(class),
+                |anchors| Some(anchors.server_trust()),
+                |raw, trust| verify_issuer_directory_v3(raw, class.keys_path(), trust),
+                |_| Ok::<(), Infallible>(()),
+            )
+            .await?;
+        Ok(match read {
+            V3Document::Accepted(directory) => Some(directory),
+            V3Document::Legacy => None,
+            V3Document::NotAccepted(never) => match never {},
+        })
     }
 }
 

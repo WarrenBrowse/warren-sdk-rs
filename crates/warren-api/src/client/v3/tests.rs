@@ -4,14 +4,15 @@
 //! and the anchor follows its succession chain at start and on a refusal.
 
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
 use warren_contract::product::{Anchor, AnchorSuccessionChain};
 use warren_contract::v3_read::FollowedAnchor;
 use warren_discovery_core::{
     BROWSER_PROXY_DIRECTORY_PATH, DirectoryTrustV3, EnvelopeTrust, PORT_ENTITLEMENT_DIRECTORY_PATH,
-    RelayListV3, SESSION_TOKEN_DIRECTORY_PATH, SignedEnvelope, schema, sign_document,
-    sign_issuer_directory_v3, sign_relay_list_v3,
+    RelayListV3, SESSION_TOKEN_DIRECTORY_PATH, SignedEnvelope, VerifiedRelayList, schema,
+    sign_document, sign_issuer_directory_v3, sign_relay_list_v3,
 };
 use warren_identity::WarrenIdentity;
 use warrenguard_suite::signature::{
@@ -23,7 +24,7 @@ use warrenguard_suite::{PolicyRow, SigAlg, SigPolicy};
 use crate::followed::{AnchorStore, FollowedAnchors, InMemoryAnchorStore};
 use crate::tokens::CredentialClass;
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
-use crate::{ClientError, WarrenApiClient};
+use crate::{ClientError, V3Document, WarrenApiClient};
 
 const BASE: &str = "https://api.example.test";
 const SUBJECT: &str = "warren/test/server";
@@ -213,6 +214,17 @@ fn client(routes: &Routes, anchors: Option<FollowedAnchors>) -> WarrenApiClient<
     }
 }
 
+/// Reads the relay list as a client with no acceptance policy does.
+async fn relay(client: &WarrenApiClient<Routes>) -> Result<Option<VerifiedRelayList>, ClientError> {
+    Ok(
+        match client.relay_list_v3(|_| Ok::<(), Infallible>(())).await? {
+            V3Document::Accepted(list) => Some(list),
+            V3Document::Legacy => None,
+            V3Document::NotAccepted(never) => match never {},
+        },
+    )
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -342,7 +354,7 @@ impl Doc {
     /// Reads the document as the client does.
     async fn read(self, client: &WarrenApiClient<Routes>) -> Result<Source, ClientError> {
         match self {
-            Doc::RelayList => Ok(match client.relay_list_v3().await? {
+            Doc::RelayList => Ok(match relay(client).await? {
                 Some(list) => {
                     assert_eq!(list.generation, 5);
                     Source::V3
@@ -479,7 +491,7 @@ async fn the_chain_is_followed_before_the_first_read_and_kept_in_the_store() {
     let client = client(&routes, Some(anchors.clone()));
 
     for _ in 0..2 {
-        assert!(client.relay_list_v3().await.expect("read").is_some());
+        assert!(relay(&client).await.expect("read").is_some());
     }
 
     assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
@@ -514,7 +526,7 @@ async fn a_refused_document_follows_the_chain_and_is_verified_once_more() {
     let anchors = anchors_with(&a, store.clone());
     let client = client(&routes, Some(anchors.clone()));
 
-    assert!(client.relay_list_v3().await.expect("verified").is_some());
+    assert!(relay(&client).await.expect("verified").is_some());
 
     assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
     assert_eq!(routes.times_asked(SUCCESSION), 2);
@@ -524,6 +536,11 @@ async fn a_refused_document_follows_the_chain_and_is_verified_once_more() {
         "verified once more, not fetched"
     );
     assert!(store.load(SUBJECT).is_some(), "the reached anchor is kept");
+    assert_eq!(
+        store.load_seen(SUBJECT),
+        vec!["/v3/exits".to_owned()],
+        "a document verified once followed marks its route"
+    );
 }
 
 #[tokio::test]
@@ -536,7 +553,7 @@ async fn a_document_still_refused_once_the_chain_is_followed_is_an_error() {
     let anchors = anchors(&a);
     let client = client(&routes, Some(anchors.clone()));
 
-    let refused = client.relay_list_v3().await;
+    let refused = relay(&client).await;
 
     assert!(
         matches!(refused, Err(ClientError::DocumentRefused { .. })),
@@ -568,7 +585,7 @@ async fn a_later_shorter_chain_is_refused_and_the_generation_reached_is_kept() {
     }
 
     routes.serve("/v3/exits", 200, Doc::RelayList.signed(&c));
-    assert!(client.relay_list_v3().await.expect("verified").is_some());
+    assert!(relay(&client).await.expect("verified").is_some());
 }
 
 #[tokio::test]
@@ -592,7 +609,7 @@ async fn a_restarted_client_verifies_under_the_generation_it_kept_without_asking
     let routes = Routes::default();
     routes.serve("/v3/exits", 200, Doc::RelayList.signed(&b));
     let client = client(&routes, Some(restarted));
-    assert!(client.relay_list_v3().await.expect("verified").is_some());
+    assert!(relay(&client).await.expect("verified").is_some());
 }
 
 #[tokio::test]
@@ -663,7 +680,7 @@ async fn a_held_trust_is_never_followed() {
         .serve("/v3/exits", 200, Doc::RelayList.signed(&a));
     let client = client(&routes, Some(anchors.clone()));
 
-    assert!(client.relay_list_v3().await.expect("verified").is_some());
+    assert!(relay(&client).await.expect("verified").is_some());
     assert!(!client.follow_anchors().await.expect("nothing to follow"));
     assert_eq!(routes.times_asked(SUCCESSION), 0);
     assert_eq!(anchors.generation(Anchor::ServerKey), Some(1));
@@ -690,7 +707,7 @@ async fn a_document_signed_under_a_generation_another_reader_reached_is_verified
     });
     let client = client(&routes, Some(anchors.clone()));
 
-    let read = client.relay_list_v3().await;
+    let read = relay(&client).await;
 
     assert!(matches!(read, Ok(Some(_))), "{read:?}");
     assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
@@ -705,7 +722,7 @@ async fn concurrent_first_reads_ask_for_the_chain_once() {
         .serve("/v3/exits", 200, Doc::RelayList.signed(&b));
     let client = client(&routes, Some(anchors(&a)));
 
-    let (first, second) = tokio::join!(client.relay_list_v3(), client.relay_list_v3());
+    let (first, second) = tokio::join!(relay(&client), relay(&client));
 
     assert!(matches!(first, Ok(Some(_))), "{first:?}");
     assert!(matches!(second, Ok(Some(_))), "{second:?}");
@@ -722,14 +739,14 @@ async fn a_start_follow_that_cannot_reach_the_api_is_tried_again_at_the_next_rea
         .fail(SUCCESSION, 1);
     let client = client(&routes, Some(anchors(&a)));
 
-    let failed = client.relay_list_v3().await;
+    let failed = relay(&client).await;
     assert!(
         matches!(failed, Err(ClientError::Transport(_))),
         "{failed:?}"
     );
     assert_eq!(routes.times_asked("/v3/exits"), 0);
 
-    let read = client.relay_list_v3().await;
+    let read = relay(&client).await;
     assert!(matches!(read, Ok(Some(_))), "{read:?}");
     assert_eq!(routes.times_asked(SUCCESSION), 2);
 }
@@ -766,7 +783,7 @@ async fn a_succession_route_answering_nothing_usable_keeps_the_anchor_held() {
         let anchors = anchors(&a);
         let client = client(&routes, Some(anchors.clone()));
 
-        let read = client.relay_list_v3().await;
+        let read = relay(&client).await;
 
         assert!(matches!(read, Ok(Some(_))), "{case}: {read:?}");
         assert_eq!(anchors.generation(Anchor::ServerKey), Some(1), "{case}");
@@ -839,4 +856,251 @@ fn a_followed_composite_server_is_required_at_the_generation_reached() {
     let required = composite.required().expect("still required");
     assert_eq!(required.anchor.generation(), 2);
     assert_eq!(required.anchor.keys()[0].key, b.public_key().clone());
+}
+
+#[tokio::test]
+async fn a_404_on_a_route_that_served_a_verified_document_is_refused() {
+    let a = key(1);
+    for doc in DOCS {
+        let routes = Routes::default();
+        routes.serve(doc.v3_path(), 200, doc.signed(&a));
+        doc.serve_legacy(&routes);
+        let client = client(&routes, Some(anchors(&a)));
+        assert_eq!(doc.read(&client).await.expect("verified"), Source::V3);
+        let followed = routes.times_asked(SUCCESSION);
+
+        routes.serve(doc.v3_path(), 404, "not found");
+        let withdrawn = doc.read(&client).await;
+
+        assert!(
+            matches!(
+                &withdrawn,
+                Err(ClientError::DocumentWithdrawn { route }) if route == doc.v3_path()
+            ),
+            "{doc:?}: {withdrawn:?}"
+        );
+        assert_eq!(routes.times_asked(doc.legacy_path()), 0, "{doc:?}");
+        assert_eq!(
+            routes.times_asked(SUCCESSION),
+            followed,
+            "{doc:?}: a withdrawn route starts no succession fetch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_404_before_any_verified_document_keeps_falling_back() {
+    let a = key(1);
+    for doc in DOCS {
+        let routes = Routes::default();
+        doc.serve_legacy(&routes);
+        let client = client(&routes, Some(anchors(&a)));
+
+        for _ in 0..2 {
+            assert_eq!(
+                doc.read(&client).await.expect("legacy"),
+                Source::Legacy,
+                "{doc:?}"
+            );
+        }
+        assert!(
+            client
+                .followed_anchors()
+                .unwrap()
+                .v3_seen()
+                .persisted()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_or_not_accepted_document_marks_nothing() {
+    let (a, stranger) = (key(1), key(9));
+    let forged = Routes::default();
+    forged.serve("/v3/exits", 200, Doc::RelayList.signed(&stranger));
+    Doc::RelayList.serve_legacy(&forged);
+    let not_accepted = Routes::default();
+    not_accepted.serve("/v3/exits", 200, Doc::RelayList.signed(&a));
+    Doc::RelayList.serve_legacy(&not_accepted);
+
+    let first = client(&forged, Some(anchors(&a)));
+    assert!(relay(&first).await.is_err());
+    let second = client(&not_accepted, Some(anchors(&a)));
+    let policy = second.relay_list_v3(|_| Err("stale")).await;
+    assert!(
+        matches!(policy, Ok(V3Document::NotAccepted("stale"))),
+        "{policy:?}"
+    );
+
+    for (routes, client) in [(&forged, &first), (&not_accepted, &second)] {
+        routes.serve("/v3/exits", 404, "not found");
+        assert!(
+            matches!(relay(client).await, Ok(None)),
+            "nothing marked: the 404 reads the legacy route"
+        );
+        assert!(
+            client
+                .followed_anchors()
+                .unwrap()
+                .v3_seen()
+                .persisted()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_mark_of_one_route_leaves_the_others_alone() {
+    let a = key(1);
+    let routes = Routes::default();
+    routes.serve("/v3/exits", 200, Doc::RelayList.signed(&a));
+    let session = Doc::Issuer(CredentialClass::Session);
+    session.serve_legacy(&routes);
+    let client = client(&routes, Some(anchors(&a)));
+
+    assert_eq!(Doc::RelayList.read(&client).await.unwrap(), Source::V3);
+    assert_eq!(session.read(&client).await.unwrap(), Source::Legacy);
+    assert_eq!(
+        client.followed_anchors().unwrap().v3_seen().persisted(),
+        vec!["/v3/exits".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn the_mark_survives_a_restart_through_the_store() {
+    let a = key(1);
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    let routes = Routes::default();
+    routes.serve("/v3/exits", 200, Doc::RelayList.signed(&a));
+    Doc::RelayList.serve_legacy(&routes);
+    let first = client(&routes, Some(anchors_with(&a, store.clone())));
+    assert!(relay(&first).await.expect("verified").is_some());
+    assert_eq!(store.load_seen(SUBJECT), vec!["/v3/exits".to_owned()]);
+
+    routes.serve("/v3/exits", 404, "not found");
+    let restarted = client(&routes, Some(anchors_with(&a, store)));
+    let withdrawn = relay(&restarted).await;
+
+    assert!(
+        matches!(withdrawn, Err(ClientError::DocumentWithdrawn { .. })),
+        "{withdrawn:?}"
+    );
+    assert_eq!(routes.times_asked("/v2/exits"), 0);
+}
+
+#[tokio::test]
+async fn each_environment_keeps_its_own_marks() {
+    let a = key(1);
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    let routes = Routes::default();
+    routes.serve("/v3/exits", 200, Doc::RelayList.signed(&a));
+    let beta = client(&routes, Some(anchors_with(&a, store.clone())));
+    assert!(relay(&beta).await.expect("verified").is_some());
+
+    // Another API, whose server anchor names another environment, over the
+    // same store.
+    let other = FollowedAnchors::new(
+        FollowedAnchor::new(
+            TrustAnchor::new(b"warren/other/server".to_vec(), 1, vec![signs_objects(&a)]),
+            row(),
+            row(),
+        ),
+        None,
+        store.clone(),
+    );
+    routes.serve("/v3/exits", 404, "not found");
+    Doc::RelayList.serve_legacy(&routes);
+    let prod = client(&routes, Some(other));
+
+    assert!(matches!(relay(&prod).await, Ok(None)));
+    assert!(store.load_seen("warren/other/server").is_empty());
+    assert_eq!(store.load_seen(SUBJECT), vec!["/v3/exits".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_mark_another_client_set_over_the_same_store_is_honoured() {
+    let a = key(1);
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    let routes = Routes::default();
+    routes.serve("/v3/exits", 200, Doc::RelayList.signed(&a));
+    Doc::RelayList.serve_legacy(&routes);
+    // Two clients over one store, both started before either read: two
+    // processes sharing a state directory.
+    let first = client(&routes, Some(anchors_with(&a, store.clone())));
+    let second = client(&routes, Some(anchors_with(&a, store)));
+    assert!(relay(&first).await.expect("verified").is_some());
+
+    routes.serve("/v3/exits", 404, "not found");
+    let withdrawn = relay(&second).await;
+
+    assert!(
+        matches!(withdrawn, Err(ClientError::DocumentWithdrawn { .. })),
+        "{withdrawn:?}"
+    );
+    assert_eq!(routes.times_asked("/v2/exits"), 0);
+}
+
+#[tokio::test]
+async fn a_marked_route_with_no_anchor_to_verify_under_is_refused() {
+    let a = key(1);
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    store.store_seen(SUBJECT, &["/v3/multihop/directory".to_owned()]);
+    let routes = Routes::default();
+    // A client that held the root anchor once, and holds none now.
+    let client = client(&routes, Some(anchors_with(&a, store)));
+
+    let read = client
+        .multihop_directory_v3(
+            |_, _| Err::<(), _>(std::io::Error::other("never verified")),
+            |_: &()| Ok::<(), Infallible>(()),
+        )
+        .await;
+
+    assert!(
+        matches!(
+            &read,
+            Err(ClientError::DocumentRefused { route, .. }) if route == "/v3/multihop/directory"
+        ),
+        "{read:?}"
+    );
+    assert_eq!(routes.times_asked("/v2/multihop/directory"), 0);
+}
+
+/// Counts what reaches the store.
+#[derive(Default)]
+struct Counting {
+    inner: InMemoryAnchorStore,
+    stored_seen: Mutex<usize>,
+}
+
+impl AnchorStore for Counting {
+    fn load(&self, subject: &str) -> Option<AnchorSuccessionChain> {
+        self.inner.load(subject)
+    }
+
+    fn store(&self, reached: &AnchorSuccessionChain) {
+        self.inner.store(reached);
+    }
+
+    fn load_seen(&self, scope: &str) -> Vec<String> {
+        self.inner.load_seen(scope)
+    }
+
+    fn store_seen(&self, scope: &str, routes: &[String]) {
+        *self.stored_seen.lock().unwrap() += 1;
+        self.inner.store_seen(scope, routes);
+    }
+}
+
+#[test]
+fn a_mark_reaches_the_store_once() {
+    let store = Arc::new(Counting::default());
+    let anchors = anchors_with(&key(1), store.clone());
+
+    // Two readers that both saw the route unmarked when they read it.
+    anchors.mark_seen("/v3/exits");
+    anchors.mark_seen("/v3/exits");
+
+    assert_eq!(*store.stored_seen.lock().unwrap(), 1);
 }

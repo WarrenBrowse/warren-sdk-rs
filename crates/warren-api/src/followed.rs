@@ -7,14 +7,16 @@
 //! moves to a lower generation. This module only holds the followers of one
 //! client together, so the relay list, the issuer directories and the
 //! multi-hop directory all verify under the generation reached once, and
-//! hands what they reached to an [`AnchorStore`].
+//! hands what they reached to an [`AnchorStore`]. Beside the anchors it
+//! keeps the `/v3` routes a document was verified from, whose later `404`
+//! is a refusal (`warren_contract::v3_read::read_v3_sticky`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use warren_contract::envelope::EnvelopeTrust;
 use warren_contract::product::{Anchor, AnchorSuccessionChain, Environment};
-use warren_contract::v3_read::{Followed, FollowedAnchor};
+use warren_contract::v3_read::{Followed, FollowedAnchor, V3Seen};
 use warren_discovery_core::DirectoryTrustV3;
 use warrenguard_suite::signature::KeyPurpose;
 
@@ -36,6 +38,42 @@ pub trait AnchorStore: Send + Sync {
     /// chain again. Called under the lock every reader of the anchors
     /// takes, so it stays short; it runs only when an anchor advanced.
     fn store(&self, reached: &AnchorSuccessionChain);
+
+    /// The `/v3` routes this client verified a document from
+    /// (`warren_contract::v3_read::V3Seen::persisted`), kept for the API
+    /// whose server anchor is named `scope`: one set per environment. A
+    /// `404` on one of them is a refusal, never a read of the legacy route.
+    /// A set that cannot be read is no set. No default: a store that keeps
+    /// nothing gives a restarted client its legacy reads back, so every
+    /// store says how long its marks live.
+    fn load_seen(&self, scope: &str) -> Vec<String>;
+
+    /// Keeps `routes`, the sorted route paths of `scope`, which only ever
+    /// grow: a store adds them to what it kept and drops none, unknown
+    /// paths included ([`keep_seen`]), also against another process
+    /// writing the same set. Public, no secret.
+    fn store_seen(&self, scope: &str, routes: &[String]);
+}
+
+/// Adds `routes` to the routes kept for `scope` in `kept`, dropping none.
+/// `true` when `kept` changed. The rule of every [`AnchorStore`] of this
+/// crate and of the SDK for [`AnchorStore::store_seen`].
+pub fn keep_seen(
+    kept: &mut std::collections::BTreeMap<String, Vec<String>>,
+    scope: &str,
+    routes: &[String],
+) -> bool {
+    let mut seen = V3Seen::new();
+    if let Some(routes) = kept.get(scope) {
+        seen.restore(routes);
+    }
+    seen.restore(routes);
+    let merged = seen.persisted();
+    if kept.get(scope) == Some(&merged) {
+        return false;
+    }
+    kept.insert(scope.to_owned(), merged);
+    true
 }
 
 /// Puts `reached` in `kept` in place of the chain kept for its subject,
@@ -61,11 +99,14 @@ pub fn keep_reached(
 /// Process-memory [`AnchorStore`]: a restart starts from the shipped
 /// generation and follows the served chain again.
 #[derive(Debug, Default)]
-pub struct InMemoryAnchorStore(Mutex<Vec<AnchorSuccessionChain>>);
+pub struct InMemoryAnchorStore {
+    chains: Mutex<Vec<AnchorSuccessionChain>>,
+    seen: Mutex<std::collections::BTreeMap<String, Vec<String>>>,
+}
 
 impl AnchorStore for InMemoryAnchorStore {
     fn load(&self, subject: &str) -> Option<AnchorSuccessionChain> {
-        self.0
+        self.chains
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
@@ -75,8 +116,25 @@ impl AnchorStore for InMemoryAnchorStore {
 
     fn store(&self, reached: &AnchorSuccessionChain) {
         keep_reached(
-            &mut self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut self.chains.lock().unwrap_or_else(PoisonError::into_inner),
             reached,
+        );
+    }
+
+    fn load_seen(&self, scope: &str) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(scope)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn store_seen(&self, scope: &str, routes: &[String]) {
+        keep_seen(
+            &mut self.seen.lock().unwrap_or_else(PoisonError::into_inner),
+            scope,
+            routes,
         );
     }
 }
@@ -98,6 +156,13 @@ struct Inner {
     /// Held while the chains are asked for at start, so reads that start
     /// together ask once.
     start: tokio::sync::Mutex<()>,
+    /// The `/v3` routes a document was verified from: a `404` there is a
+    /// refusal (`warren_contract::v3_read::read_v3_sticky`).
+    seen: Mutex<V3Seen>,
+    /// What the marks are kept under in the store: the server anchor's
+    /// subject, which names the environment, so prod and beta never share
+    /// a set.
+    seen_scope: String,
 }
 
 struct Held {
@@ -158,30 +223,49 @@ impl FollowedAnchors {
                 let _ = followed.restore(&kept);
             }
         }
+        let seen_scope = server.persisted().subject;
+        let mut seen = V3Seen::new();
+        seen.restore(&store.load_seen(&seen_scope));
         Self(Arc::new(Inner {
             held: Mutex::new(Held { server, root }),
             store,
             follows: true,
             started: AtomicBool::new(false),
             start: tokio::sync::Mutex::new(()),
+            seen: Mutex::new(seen),
+            seen_scope,
         }))
     }
 
     /// `trust` held as it is handed, never followed: a caller that pins its
-    /// own composite anchors rather than the ones a build ships.
+    /// own composite anchors rather than the ones a build ships. Its `/v3`
+    /// marks live for the process ([`Self::held_with_store`] keeps them).
     #[must_use]
     pub fn held(trust: DirectoryTrustV3) -> Self {
+        Self::held_with_store(trust, Arc::new(InMemoryAnchorStore::default()))
+    }
+
+    /// [`Self::held`], its `/v3` marks restored from `store` and kept there
+    /// (no chain is ever stored: the trust is never followed).
+    #[must_use]
+    pub fn held_with_store(trust: DirectoryTrustV3, store: Arc<dyn AnchorStore>) -> Self {
         let unfollowed =
             |trust: EnvelopeTrust| FollowedAnchor::new(trust.anchor, trust.row.clone(), trust.row);
+        let server = unfollowed(trust.server);
+        let seen_scope = server.persisted().subject;
+        let mut seen = V3Seen::new();
+        seen.restore(&store.load_seen(&seen_scope));
         Self(Arc::new(Inner {
             held: Mutex::new(Held {
-                server: unfollowed(trust.server),
+                server,
                 root: Some(unfollowed(trust.root)),
             }),
-            store: Arc::new(InMemoryAnchorStore::default()),
+            store,
             follows: false,
             started: AtomicBool::new(true),
             start: tokio::sync::Mutex::new(()),
+            seen: Mutex::new(seen),
+            seen_scope,
         }))
     }
 
@@ -268,6 +352,46 @@ impl FollowedAnchors {
             self.0.store.store(&follower.persisted());
         }
         followed
+    }
+
+    /// The `/v3` routes this client verified a document from, as they stand
+    /// now: a `404` on one of them is
+    /// [`crate::ClientError::DocumentWithdrawn`].
+    #[must_use]
+    pub fn v3_seen(&self) -> V3Seen {
+        self.0
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Marks `route` seen for every reader, and hands the set to the store
+    /// when the mark is new: two readers that both read the route unmarked
+    /// store it once. The store is called with the marks released, so a
+    /// store waiting on another process never holds up the readers here; a
+    /// store only ever adds, so two writes racing lose nothing.
+    pub(crate) fn mark_seen(&self, route: &str) {
+        let routes = {
+            let mut seen = self.0.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.is_seen(route) {
+                return;
+            }
+            seen.restore(&[route]);
+            seen.persisted()
+        };
+        self.0.store.store_seen(&self.0.seen_scope, &routes);
+    }
+
+    /// Whether `route` is marked, here or in the store: another process on
+    /// the same store may have marked it since these anchors were built.
+    /// What the store holds joins the marks here.
+    pub(crate) fn is_marked(&self, route: &str) -> bool {
+        let mut seen = self.0.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if !seen.is_seen(route) {
+            seen.restore(&self.0.store.load_seen(&self.0.seen_scope));
+        }
+        seen.is_seen(route)
     }
 
     /// The generations held, the server's and the root's: a read compares

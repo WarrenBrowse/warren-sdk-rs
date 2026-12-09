@@ -297,6 +297,107 @@ async fn an_expired_v3_copy_is_stale_and_v2_is_never_read() {
 }
 
 #[tokio::test]
+async fn a_404_after_a_verified_v3_directory_is_refused_and_v2_is_never_read() {
+    let fleet = Fleet::new();
+    let served = routes(Some(fleet.v3(&fleet.server, 7)), fleet.v2(3));
+    let client = fleet.client(served.clone(), true);
+    client
+        .fetch_multihop_directory_full()
+        .await
+        .expect("a directory");
+
+    served.fail_v3_with(404);
+    let refused = client.fetch_multihop_directory_full().await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Api(ClientError::DocumentWithdrawn { .. }))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(!asked_v2(&served));
+}
+
+#[tokio::test]
+async fn a_held_trust_keeps_its_marks_in_the_anchor_store_across_restarts() {
+    let fleet = Fleet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let served = routes(Some(fleet.v3(&fleet.server, 7)), fleet.v2(3));
+    let build = || {
+        let (identity, _m) = WarrenIdentity::generate();
+        WarrenClient::builder()
+            .identity(identity)
+            .api_base("https://api.example.test")
+            .server_pubkey_pin(hex::encode(fleet.server_legacy.verifying_key().as_bytes()))
+            .multihop_root_pubkey_pin(hex::encode(fleet.root_legacy.verifying_key().as_bytes()))
+            .directory_trust_v3(fleet.trust())
+            .anchor_store(Arc::new(
+                warren_sdk::FileAnchorStore::new(&path).expect("opens"),
+            ))
+            .build_with_transport(served.clone())
+            .expect("build")
+    };
+    build()
+        .fetch_multihop_directory_full()
+        .await
+        .expect("a directory");
+
+    served.fail_v3_with(404);
+    let refused = build().fetch_multihop_directory_full().await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Api(ClientError::DocumentWithdrawn { .. }))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(!asked_v2(&served));
+}
+
+#[tokio::test]
+async fn a_v3_copy_below_the_floor_marks_nothing_and_a_later_404_reads_v2() {
+    use warren_sdk::{GenerationStore, InMemoryGenerationStore};
+
+    let fleet = Fleet::new();
+    let served = routes(Some(fleet.v3(&fleet.server, 7)), fleet.v2(10));
+    let floor = Arc::new(InMemoryGenerationStore::default());
+    floor.store_floor(9);
+    let (identity, _m) = WarrenIdentity::generate();
+    let client = WarrenClient::builder()
+        .identity(identity)
+        .api_base("https://api.example.test")
+        .server_pubkey_pin(hex::encode(fleet.server_legacy.verifying_key().as_bytes()))
+        .multihop_root_pubkey_pin(hex::encode(fleet.root_legacy.verifying_key().as_bytes()))
+        .directory_trust_v3(fleet.trust())
+        .multihop_generation_store(floor)
+        .build_with_transport(served.clone())
+        .expect("build");
+    let refused = client.fetch_multihop_directory_full().await;
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::RolledBackMultihopDirectory { got: 7, floor: 9 })
+        ),
+        "{:?}",
+        refused.err()
+    );
+
+    served.fail_v3_with(404);
+    let dir = client
+        .fetch_multihop_directory_full()
+        .await
+        .expect("the /v2 directory");
+
+    assert_eq!(dir.generation, 10);
+    assert!(asked_v2(&served));
+}
+
+#[tokio::test]
 async fn a_v3_copy_below_the_generation_floor_is_refused_and_teaches_nothing() {
     use warren_sdk::{GenerationStore, InMemoryGenerationStore};
 

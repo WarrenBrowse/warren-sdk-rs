@@ -55,9 +55,29 @@ the pre-release `0.0.x` line.
   anchor at the generation followed (`CompositeServer::learned_followed`).
   `WarrenApiClient::read_v3` takes any other `/v3` document under the same
   anchors, and `exit_offers_seal_at` is re-exported at the crate root.
+- The `/v3` fallback is sticky (`warren_contract::v3_read::read_v3_sticky`,
+  contract `ad4ca5a`). Once a client has verified and taken a document from
+  a `/v3` route, a later `404` there is `ClientError::DocumentWithdrawn`,
+  never a read of the legacy route. One mark per route, set only by a
+  document that passed its verifier and the caller's policy (expiry,
+  generation floor), and never cleared. The marks sit beside the followed
+  anchors, one set per environment (`FollowedAnchors::v3_seen`), and the
+  anchor store keeps them (`AnchorStore::load_seen` and `store_seen`;
+  `FileAnchorStore` writes them to `<path>.v3-seen` under an advisory lock,
+  so processes sharing a state directory lose none). A `404` also asks the
+  store, for a mark another process set since. A marked route the client
+  holds no anchor for any more is `ClientError::DocumentRefused`.
+  `FollowedAnchors::held_with_store` keeps the marks of a held trust, and
+  the builder hands it its `anchor_store`.
 
 ### Changed
 
+- `WarrenApiClient::read_v3`, `relay_list_v3` and `multihop_directory_v3`
+  take the caller's acceptance policy (`accept`) and answer a
+  `V3Document` (`Accepted`, `NotAccepted`, `Legacy`) instead of an
+  `Option`. `AnchorStore` gains `load_seen` and `store_seen`, with no
+  default: every store says how long its `/v3` marks live. The side file
+  of every SDK file store is now named per writer.
 - A `/v3` multi-hop directory that does not verify, an expired one, or a
   `/v3` route answering a status other than `200` and `404`, is now an
   error rather than a reason to read `/v2`, which handed whoever could spoil

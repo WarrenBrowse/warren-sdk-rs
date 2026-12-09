@@ -108,10 +108,18 @@ impl ServerKeyStore for FileServerKeyStore {
 /// start, which then follows the served chain again. Each write starts from
 /// the file as it is, so processes sharing one state directory never move
 /// an anchor back.
+///
+/// The `/v3` routes a document was verified from
+/// ([`AnchorStore::store_seen`]) sit beside it, in `<path>.v3-seen`: one
+/// sorted list of route paths per API environment, which only grows, also
+/// when several processes mark at once (each rewrite holds an advisory lock
+/// on `<path>.v3-seen.lock`). A marks file that cannot be read counts as no
+/// mark; one that cannot be written leaves the marks to the process.
 #[derive(Debug)]
 pub struct FileAnchorStore {
     path: PathBuf,
     kept: Mutex<Vec<AnchorSuccessionChain>>,
+    seen: Mutex<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
 impl FileAnchorStore {
@@ -131,7 +139,30 @@ impl FileAnchorStore {
         Ok(Self {
             path,
             kept: Mutex::new(kept),
+            seen: Mutex::default(),
         })
+    }
+
+    /// `<path>.v3-seen`, the file of the `/v3` marks.
+    fn seen_path(&self) -> PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(".v3-seen");
+        PathBuf::from(name)
+    }
+
+    /// `<path>.v3-seen.lock`, held while the marks file is rewritten.
+    fn seen_lock_path(&self) -> PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(".v3-seen.lock");
+        PathBuf::from(name)
+    }
+
+    /// The marks file as it is now, empty when it cannot be read.
+    fn seen_on_disk(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        std::fs::read(self.seen_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -168,6 +199,44 @@ impl AnchorStore for FileAnchorStore {
             let _ = write_whole(&self.path, &json);
         }
         *kept = merged;
+    }
+
+    fn load_seen(&self, scope: &str) -> Vec<String> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        for (kept_scope, routes) in self.seen_on_disk() {
+            warren_api::followed::keep_seen(&mut seen, &kept_scope, &routes);
+        }
+        seen.get(scope).cloned().unwrap_or_default()
+    }
+
+    fn store_seen(&self, scope: &str, routes: &[String]) {
+        use warren_api::followed::keep_seen;
+
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        // Another process on the same state directory may be marking too:
+        // the read, the merge and the write run under an advisory lock on
+        // `<path>.v3-seen.lock`, so neither drops the other's marks. A lock
+        // that cannot be taken does not hold the write back.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.seen_lock_path());
+        let _held = lock.as_ref().ok().filter(|file| file.lock().is_ok());
+        // As for the chains: start from the file, add what this process
+        // holds, and write when the file lacks any of it.
+        let on_disk = self.seen_on_disk();
+        let mut merged = on_disk.clone();
+        for (kept_scope, kept_routes) in seen.iter() {
+            keep_seen(&mut merged, kept_scope, kept_routes);
+        }
+        keep_seen(&mut merged, scope, routes);
+        if merged != on_disk
+            && let Ok(json) = serde_json::to_vec(&merged)
+        {
+            let _ = write_whole(&self.seen_path(), &json);
+        }
+        *seen = merged;
     }
 }
 
@@ -257,11 +326,22 @@ fn read_device_identity(path: &Path) -> Option<DeviceIdentity> {
 }
 
 /// Writes `bytes` to a side file then renames it over `path`, because a torn
-/// write would still parse as another value.
+/// write would still parse as another value. The side file is this
+/// writer's own (process id and a counter), so two writers of one path,
+/// in one process or two, never write into each other's.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
-    std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path))
+    partial.push(format!(
+        ".partial.{}.{}",
+        std::process::id(),
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
 }
 
 /// Reads a persisted pin, treating a missing file as "no pin yet".
