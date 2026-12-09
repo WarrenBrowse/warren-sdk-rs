@@ -299,8 +299,11 @@ fn wallet_manager<T: HttpTransport>(
     key: BlindingKey,
     rotation: Option<u64>,
     device: Option<DeviceRegistration>,
+    composite_server: warren_api::CompositeServer,
 ) -> TokenManager<T> {
-    let mut manager = TokenManager::new(Arc::clone(api), key).with_mint_horizon(MINT_HORIZON);
+    let mut manager = TokenManager::new(Arc::clone(api), key)
+        .with_mint_horizon(MINT_HORIZON)
+        .with_composite_server(composite_server);
     if let Some(rotation) = rotation {
         manager = manager.with_rotation(rotation);
     }
@@ -336,6 +339,7 @@ impl SessionTokens {
         key: BlindingKey,
         rotation: Option<u64>,
         device: Option<Arc<crate::device::Device>>,
+        composite_server: warren_api::CompositeServer,
     ) -> Self {
         let registry_key = crate::device::registry_key(registry_key, device.as_deref());
         let mut registry = REGISTRY
@@ -351,6 +355,7 @@ impl SessionTokens {
                     key,
                     rotation,
                     device.as_ref().map(|d| d.registration()),
+                    composite_server,
                 );
                 let inner = Inner::new(Arc::new(manager), Arc::new(now_unix_secs), device);
                 registry.insert(registry_key, Arc::downgrade(&inner));
@@ -995,8 +1000,13 @@ mod tests {
         )
         .expect("a bundle");
         let lead = || {
-            let manager =
-                super::wallet_manager(&api, BlindingKey::session(&[0x7c; 32]), Some(41), None);
+            let manager = super::wallet_manager(
+                &api,
+                BlindingKey::session(&[0x7c; 32]),
+                Some(41),
+                None,
+                warren_api::CompositeServer::default(),
+            );
             manager.restore_persisted(&bundle);
             manager.session_stack(100 * 3600 + 5)[0]
         };
@@ -1018,6 +1028,7 @@ mod tests {
                 BlindingKey::session(&[0x7c; 32]),
                 None,
                 None,
+                warren_api::CompositeServer::default(),
             )
         };
         let first = open();

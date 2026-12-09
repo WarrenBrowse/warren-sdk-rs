@@ -551,6 +551,7 @@ impl WarrenClientBuilder {
             identity,
             transport,
         ));
+        let composite_server = warren_api::CompositeServer::default();
         let session_tokens = session_blinding.map(|key| {
             crate::session_tokens::SessionTokens::for_wallet(
                 entitlements_key.clone(),
@@ -558,6 +559,7 @@ impl WarrenClientBuilder {
                 key,
                 self.token_rotation,
                 device.clone(),
+                composite_server.clone(),
             )
         });
         let port_entitlements = entitlement_blinding.map(|key| {
@@ -590,6 +592,7 @@ impl WarrenClientBuilder {
             server_pubkey_pins: pins,
             multihop_root_pubkey_pins: self.multihop_root_pubkey_pins,
             directory_trust_v3: self.directory_trust_v3,
+            composite_server,
             auto_local_ip: self.auto_local_ip,
             wants_ipv6: self.wants_ipv6,
             daita: self.daita,
@@ -642,6 +645,10 @@ pub struct WarrenClient<T> {
     /// The composite anchors the `/v3` directory is verified under (`None`
     /// = read `/v2` alone).
     pub(crate) directory_trust_v3: Option<warren_discovery::DirectoryTrustV3>,
+    /// The composite server anchor, learned from the first `/v3` directory
+    /// this client verifies; from then on the wallet's token manager refuses
+    /// a route KEM key without its `route-kem-key/v2` envelope.
+    pub(crate) composite_server: warren_api::CompositeServer,
     /// Pin the QUIC endpoint to the default-route source IP for each exit.
     pub(crate) auto_local_ip: bool,
     /// Request a dual-stack IPv6 allocation from the exit on multihop tunnels.
@@ -1001,6 +1008,16 @@ impl<T: HttpTransport> WarrenClient<T> {
         Ok(self.fetch_multihop_directory_full().await?.exits)
     }
 
+    /// `true` once this client has verified a `/v3` directory under the
+    /// composite anchors: its route admission then refuses a route KEM key
+    /// that arrives without a valid `route-kem-key/v2` envelope. Before
+    /// that, the frozen Ed25519 signature alone admits the key, as a stack
+    /// that serves no `/v3` routes requires.
+    #[must_use]
+    pub fn requires_route_kem_envelope(&self) -> bool {
+        self.composite_server.required().is_some()
+    }
+
     /// Like [`Self::fetch_multihop_directory`] but returns the whole verified
     /// directory, including the [`VerifiedEntry`](warren_discovery::VerifiedEntry)
     /// view used to compose entry-selected circuits with
@@ -1064,7 +1081,10 @@ impl<T: HttpTransport> WarrenClient<T> {
             }
         };
         match warren_discovery::verify_multihop_directory_v3(&json, trust) {
-            Ok(verified) if now_unix_secs() < verified.expires_at => Ok(Some(verified)),
+            Ok(verified) if now_unix_secs() < verified.expires_at => {
+                self.composite_server.learned(trust.server.clone());
+                Ok(Some(verified))
+            }
             Ok(_) => {
                 tracing::warn!("multihop directory: /v3 copy expired, reading /v2");
                 Ok(None)

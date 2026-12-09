@@ -174,6 +174,7 @@ async fn a_client_holding_the_composite_anchors_reads_v3() {
     // The /v2 copy carries another generation, so the result names its source.
     let served = routes(Some(fleet.v3(&fleet.server, 7)), fleet.v2(3));
     let client = fleet.client(served.clone(), true);
+    assert!(!client.requires_route_kem_envelope());
 
     let dir = client
         .fetch_multihop_directory_full()
@@ -183,6 +184,10 @@ async fn a_client_holding_the_composite_anchors_reads_v3() {
     assert_eq!(dir.generation, 7);
     assert_eq!(dir.exits.len(), 2);
     assert!(!asked_v2(&served), "a verified /v3 copy is enough");
+    assert!(
+        client.requires_route_kem_envelope(),
+        "a stack that serves /v3 envelopes its route KEM key too"
+    );
 }
 
 #[tokio::test]
@@ -198,6 +203,7 @@ async fn a_backend_without_v3_leaves_the_client_on_v2() {
 
     assert_eq!(dir.generation, 3);
     assert!(asked_v2(&served));
+    assert!(!client.requires_route_kem_envelope());
 }
 
 #[tokio::test]
@@ -213,6 +219,7 @@ async fn a_v3_copy_signed_outside_the_anchor_is_set_aside_for_v2() {
         .expect("a directory");
 
     assert_eq!(dir.generation, 3, "the /v3 copy was not believed");
+    assert!(!client.requires_route_kem_envelope());
 }
 
 #[tokio::test]
@@ -240,6 +247,7 @@ async fn an_expired_v3_copy_is_set_aside_for_a_fresh_v2_one() {
         .expect("a directory");
 
     assert_eq!(dir.generation, 3);
+    assert!(!client.requires_route_kem_envelope());
 }
 
 #[tokio::test]
