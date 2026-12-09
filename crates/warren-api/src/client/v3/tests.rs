@@ -806,21 +806,199 @@ async fn a_succession_body_longer_than_an_envelope_is_too_large() {
     );
 }
 
-#[test]
-fn the_store_never_trades_a_chain_for_one_it_extends() {
-    let store = InMemoryAnchorStore::default();
-    let kept = |statements: &[&str]| AnchorSuccessionChain {
+/// The chain of [`SUBJECT`] kept as `statements`.
+fn kept(statements: &[&String]) -> AnchorSuccessionChain {
+    AnchorSuccessionChain {
         subject: SUBJECT.to_owned(),
-        statements_hex: statements.iter().map(|s| (*s).to_owned()).collect(),
-    };
+        statements_hex: statements.iter().map(|s| (*s).clone()).collect(),
+    }
+}
 
-    store.store(&kept(&["aa", "bb"]));
-    store.store(&kept(&["aa"]));
+/// The statements that take the anchor shipped at generation 1 under
+/// `key(1)` to generations 2 to 5, under `key(2)` to `key(5)`.
+fn served_chain() -> [String; 4] {
+    [
+        statement(&key(1), &key(2), 2),
+        statement(&key(2), &key(3), 3),
+        statement(&key(3), &key(4), 4),
+        statement(&key(4), &key(5), 5),
+    ]
+}
+
+#[test]
+fn the_store_never_trades_a_chain_for_one_behind_it() {
+    let store = InMemoryAnchorStore::default();
+    let [s2, s3, s4, _] = served_chain();
+
+    store.store(&kept(&[&s2, &s3]));
+    store.store(&kept(&[&s2]));
+    store.store(&kept(&[&s3]));
     store.store(&kept(&[]));
-    assert_eq!(store.load(SUBJECT), Some(kept(&["aa", "bb"])));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3])));
+    let mut chains = vec![kept(&[&s2, &s3])];
+    assert!(
+        !crate::followed::keep_reached(&mut chains, &kept(&[&s2, &s3])),
+        "the same chain changes nothing"
+    );
 
-    store.store(&kept(&["aa", "bb", "cc"]));
-    assert_eq!(store.load(SUBJECT), Some(kept(&["aa", "bb", "cc"])));
+    store.store(&kept(&[&s2, &s3, &s4]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4])));
+}
+
+#[test]
+fn a_fork_never_replaces_the_kept_chain() {
+    let store = InMemoryAnchorStore::default();
+    let [s2, s3, s4, s5] = served_chain();
+    let (f3, f4, f5) = (
+        statement(&key(2), &key(9), 3),
+        statement(&key(9), &key(10), 4),
+        statement(&key(10), &key(11), 5),
+    );
+    store.store(&kept(&[&s2, &s3, &s4]));
+
+    // A follower that started from the shipped generation (its kept copy
+    // could not be read) and was served a fork, shorter or further, from
+    // the shipped generation or from a later one.
+    store.store(&kept(&[&s2, &f3]));
+    store.store(&kept(&[&s2, &f3, &f4, &f5]));
+    store.store(&kept(&[&f3, &f4, &f5]));
+    // Another anchor's statements claim nothing about this one.
+    let other = SuccessionStatement {
+        subject: b"warren/test/other".to_vec(),
+        generation: 9,
+        keys: vec![signs_objects(&key(12))],
+    };
+    let other = hex::encode(
+        SignedSuccession::sign(&other, &[(&key(4), [7; 32])])
+            .unwrap()
+            .encode(),
+    );
+    store.store(&kept(&[&other]));
+
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4])));
+    let mut chains = vec![kept(&[&s2, &s3, &s4])];
+    assert!(!crate::followed::keep_reached(
+        &mut chains,
+        &kept(&[&s2, &f3, &f4, &f5])
+    ));
+    assert!(crate::followed::keep_reached(
+        &mut chains,
+        &kept(&[&s2, &s3, &s4, &s5])
+    ));
+    assert_eq!(chains, vec![kept(&[&s2, &s3, &s4, &s5])]);
+}
+
+#[test]
+fn a_chain_that_starts_at_a_later_shipped_generation_moves_the_kept_one_forward() {
+    let store = InMemoryAnchorStore::default();
+    let [s2, s3, s4, s5] = served_chain();
+    // Kept by a build that ships generation 1.
+    store.store(&kept(&[&s2, &s3]));
+
+    // A build that ships generation 2 keeps only what lies above it; the
+    // store keeps what the older build needs below it.
+    store.store(&kept(&[&s3, &s4]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4])));
+
+    // And the older build, sharing the store, moves it on again.
+    store.store(&kept(&[&s2, &s3]));
+    store.store(&kept(&[&s2, &s3, &s4, &s5]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4, &s5])));
+
+    // A build that ships generation 3 next to a store left at generation
+    // 2: nothing kept leads up to its chain.
+    let store = InMemoryAnchorStore::default();
+    store.store(&kept(&[&s2]));
+    store.store(&kept(&[&s4, &s5]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s4, &s5])));
+}
+
+#[test]
+fn an_older_build_reaching_the_kept_generation_from_lower_takes_the_store() {
+    let store = InMemoryAnchorStore::default();
+    let [s2, s3, s4, s5] = served_chain();
+    // Kept by a build that ships generation 3. An older build cannot
+    // replay it from generation 1, and follows the served chain instead.
+    store.store(&kept(&[&s4, &s5]));
+
+    store.store(&kept(&[&s2, &s3, &s4, &s5]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4, &s5])));
+
+    // The later build, at the same generation, takes nothing back.
+    store.store(&kept(&[&s4, &s5]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4, &s5])));
+}
+
+#[test]
+fn the_same_statement_under_other_signatures_is_the_same_chain() {
+    let store = InMemoryAnchorStore::default();
+    let [s2, s3, _, _] = served_chain();
+    let cosigned = hex::encode(
+        SignedSuccession::sign(
+            &SuccessionStatement {
+                subject: SUBJECT.as_bytes().to_vec(),
+                generation: 2,
+                keys: vec![signs_objects(&key(2))],
+            },
+            &[(&key(1), [7; 32]), (&key(8), [7; 32])],
+        )
+        .unwrap()
+        .encode(),
+    );
+    assert_ne!(cosigned, s2);
+    store.store(&kept(&[&s2]));
+    store.store(&kept(&[&cosigned]));
+    assert_eq!(
+        store.load(SUBJECT),
+        Some(kept(&[&s2])),
+        "the same generation under other signatures is no further"
+    );
+
+    store.store(&kept(&[&cosigned, &s3]));
+
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&cosigned, &s3])));
+}
+
+#[test]
+fn an_entry_damaged_past_decoding_is_replaced_by_the_next_chain_verified() {
+    let [s2, s3, s4, _] = served_chain();
+    let torn = s3[..s3.len() / 4 * 2].to_owned();
+    let not_hex = "zz".to_owned();
+    for damaged in [torn, not_hex] {
+        let store = InMemoryAnchorStore::default();
+        store.store(&kept(&[&s2, &damaged, &s4]));
+
+        // A restarted follower holds generation 2, the entries before the
+        // damage, and verifies the served chain from there, up to the
+        // generation the damaged copy already names.
+        store.store(&kept(&[&s2, &s3, &s4]));
+
+        assert_eq!(
+            store.load(SUBJECT),
+            Some(kept(&[&s2, &s3, &s4])),
+            "{damaged}"
+        );
+    }
+
+    // A copy whose entries all claim nothing claims no generation.
+    let store = InMemoryAnchorStore::default();
+    store.store(&kept(&[&"zz".to_owned()]));
+    store.store(&kept(&[&s2]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2])));
+}
+
+#[test]
+fn an_entry_out_of_sequence_claims_nothing() {
+    let [s2, s3, _, _] = served_chain();
+    // A statement whose generation was damaged into one far ahead: no
+    // follower replays past it.
+    let ahead = statement(&key(2), &key(3), 68);
+    let store = InMemoryAnchorStore::default();
+    store.store(&kept(&[&s2, &ahead]));
+
+    store.store(&kept(&[&s2, &s3]));
+
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3])));
 }
 
 #[test]
@@ -1071,6 +1249,7 @@ async fn a_marked_route_with_no_anchor_to_verify_under_is_refused() {
 #[derive(Default)]
 struct Counting {
     inner: InMemoryAnchorStore,
+    loaded_seen: Mutex<usize>,
     stored_seen: Mutex<usize>,
 }
 
@@ -1084,6 +1263,7 @@ impl AnchorStore for Counting {
     }
 
     fn load_seen(&self, scope: &str) -> Vec<String> {
+        *self.loaded_seen.lock().unwrap() += 1;
         self.inner.load_seen(scope)
     }
 
@@ -1103,4 +1283,83 @@ fn a_mark_reaches_the_store_once() {
     anchors.mark_seen("/v3/exits");
 
     assert_eq!(*store.stored_seen.lock().unwrap(), 1);
+}
+
+/// Asks the anchors for a generation from another thread while it stores,
+/// as a reader of another task would.
+#[derive(Default)]
+struct Probing {
+    inner: InMemoryAnchorStore,
+    anchors: std::sync::OnceLock<FollowedAnchors>,
+    read_while_storing: Mutex<Option<bool>>,
+}
+
+impl AnchorStore for Probing {
+    fn load(&self, subject: &str) -> Option<AnchorSuccessionChain> {
+        self.inner.load(subject)
+    }
+
+    fn store(&self, reached: &AnchorSuccessionChain) {
+        if let Some(anchors) = self.anchors.get().cloned() {
+            let (read, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = read.send(anchors.generation(Anchor::ServerKey));
+            });
+            *self.read_while_storing.lock().unwrap() =
+                Some(done.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+        }
+        self.inner.store(reached);
+    }
+
+    fn load_seen(&self, scope: &str) -> Vec<String> {
+        self.inner.load_seen(scope)
+    }
+
+    fn store_seen(&self, scope: &str, routes: &[String]) {
+        self.inner.store_seen(scope, routes);
+    }
+}
+
+#[test]
+fn a_store_that_waits_holds_up_no_reader_of_the_anchors() {
+    let (a, b) = (key(1), key(2));
+    let store = Arc::new(Probing::default());
+    let anchors = anchors_with(&a, store.clone());
+    assert!(store.anchors.set(anchors.clone()).is_ok());
+
+    assert!(
+        anchors
+            .apply_chain(
+                Anchor::ServerKey,
+                &serde_json::from_str(&chain(&[&statement(&a, &b, 2)])).unwrap()
+            )
+            .advanced
+    );
+
+    assert_eq!(*store.read_while_storing.lock().unwrap(), Some(true));
+    assert!(store.load(SUBJECT).is_some(), "the reached chain is kept");
+}
+
+#[tokio::test]
+async fn a_client_without_a_root_anchor_reads_the_stored_marks_once() {
+    let store = Arc::new(Counting::default());
+    let routes = Routes::default();
+    let client = client(&routes, Some(anchors_with(&key(1), store.clone())));
+    assert_eq!(*store.loaded_seen.lock().unwrap(), 1, "at construction");
+
+    for _ in 0..3 {
+        let read = client
+            .multihop_directory_v3(
+                |_, _| Err::<(), _>(std::io::Error::other("never verified")),
+                |_: &()| Ok::<(), Infallible>(()),
+            )
+            .await;
+        assert!(matches!(read, Ok(V3Document::Legacy)), "{read:?}");
+    }
+
+    assert_eq!(
+        *store.loaded_seen.lock().unwrap(),
+        1,
+        "no multi-hop read goes back to the store"
+    );
 }

@@ -5842,6 +5842,7 @@ dependencies = [
  "warrenguard-multihop",
  "warrenguard-natpmp-protocol",
  "warrenguard-route-split",
+ "warrenguard-suite",
  "warrenguard-transport",
  "warrenguard-wire",
  "webpki-roots",

@@ -220,7 +220,12 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         if trust(anchors).is_none() {
             // A route verified from once stays refused to the legacy read,
             // also for a client that no longer holds the anchor it needs.
-            if anchors.is_marked(path) {
+            // The marks held here, restored from the store when the anchors
+            // were built: this read asks nothing, so it reads no file
+            // either. A mark another process sets meanwhile counts for this
+            // client from its next start; it has nothing to verify `/v3`
+            // under, so its legacy read is the one it makes alone.
+            if anchors.holds_mark(path) {
                 return Err(ClientError::DocumentRefused {
                     route: path.to_owned(),
                     reason: Box::new(NoAnchorToVerifyUnder),

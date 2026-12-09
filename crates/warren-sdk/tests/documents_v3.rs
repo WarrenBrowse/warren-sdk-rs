@@ -95,6 +95,34 @@ fn composite(seed: u8) -> SigningKey {
     .unwrap()
 }
 
+/// The statement that moves `subject` to `generation`, held by the key of
+/// seed `next` and signed by the key of seed `signer`, as a store keeps it.
+fn statement(subject: &str, signer: u8, next: u8, generation: u64) -> String {
+    use warrenguard_suite::signature::{SignedSuccession, SuccessionStatement};
+
+    let statement = SuccessionStatement {
+        subject: subject.as_bytes().to_vec(),
+        generation,
+        keys: vec![AnchorKey {
+            key: composite(next).public_key().clone(),
+            purpose: KeyPurpose::Objects,
+        }],
+    };
+    hex::encode(
+        SignedSuccession::sign(&statement, &[(&composite(signer), [7; 32])])
+            .unwrap()
+            .encode(),
+    )
+}
+
+/// The chain of `subject` kept as `statements`.
+fn chain_of(subject: &str, statements: &[&String]) -> AnchorSuccessionChain {
+    AnchorSuccessionChain {
+        subject: subject.to_owned(),
+        statements_hex: statements.iter().map(|s| (*s).clone()).collect(),
+    }
+}
+
 fn row() -> PolicyRow {
     PolicyRow::new(
         SigPolicy::Hybrid,
@@ -429,35 +457,25 @@ fn the_shipped_anchors_of_the_channel_are_followed_from_the_anchor_store() {
 fn a_file_anchor_store_keeps_each_anchor_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anchors");
-    let server = AnchorSuccessionChain {
-        subject: "warren/beta/server".to_owned(),
-        statements_hex: vec!["aa".to_owned(), "bb".to_owned()],
-    };
-    let root = AnchorSuccessionChain {
-        subject: "warren/beta/multihop_root".to_owned(),
-        statements_hex: vec!["cc".to_owned()],
-    };
+    let (server, root) = ("warren/beta/server", "warren/beta/multihop_root");
+    let [s2, s3, s4] = [2, 3, 4].map(|g| statement(server, g - 1, g, u64::from(g)));
+    let r2 = statement(root, 1, 2, 2);
     {
         let store = FileAnchorStore::new(&path).expect("opens");
-        store.store(&server);
-        store.store(&root);
-        store.store(&AnchorSuccessionChain {
-            statements_hex: vec!["aa".to_owned(), "bb".to_owned(), "dd".to_owned()],
-            ..server.clone()
-        });
-        // A chain the kept one extends is behind it, and never replaces it.
-        store.store(&server);
+        store.store(&chain_of(server, &[&s2, &s3]));
+        store.store(&chain_of(root, &[&r2]));
+        store.store(&chain_of(server, &[&s2, &s3, &s4]));
+        // A chain behind the kept one never replaces it.
+        store.store(&chain_of(server, &[&s2, &s3]));
     }
 
     let restarted = FileAnchorStore::new(&path).expect("reopens");
 
     assert_eq!(
-        restarted
-            .load("warren/beta/server")
-            .map(|c| c.statements_hex.len()),
-        Some(3)
+        restarted.load(server),
+        Some(chain_of(server, &[&s2, &s3, &s4]))
     );
-    assert_eq!(restarted.load("warren/beta/multihop_root"), Some(root));
+    assert_eq!(restarted.load(root), Some(chain_of(root, &[&r2])));
     assert_eq!(restarted.load("warren/prod/server"), None);
 }
 
@@ -465,22 +483,41 @@ fn a_file_anchor_store_keeps_each_anchor_across_restarts() {
 fn two_stores_sharing_an_anchor_file_never_move_it_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anchors");
-    let chain = |statements: &[&str]| AnchorSuccessionChain {
-        subject: "warren/beta/server".to_owned(),
-        statements_hex: statements.iter().map(|s| (*s).to_owned()).collect(),
-    };
+    let server = "warren/beta/server";
+    let [s2, s3] = [2, 3].map(|g| statement(server, g - 1, g, u64::from(g)));
     // Two processes on one state directory, both opened before either wrote.
     let first = FileAnchorStore::new(&path).expect("opens");
     let second = FileAnchorStore::new(&path).expect("opens");
 
-    first.store(&chain(&["aa", "bb"]));
-    second.store(&chain(&["aa"]));
+    first.store(&chain_of(server, &[&s2, &s3]));
+    second.store(&chain_of(server, &[&s2]));
 
     assert_eq!(
-        FileAnchorStore::new(&path)
-            .expect("reopens")
-            .load("warren/beta/server"),
-        Some(chain(&["aa", "bb"]))
+        FileAnchorStore::new(&path).expect("reopens").load(server),
+        Some(chain_of(server, &[&s2, &s3]))
+    );
+}
+
+#[test]
+fn a_file_anchor_store_moves_forward_on_the_chain_of_a_build_that_ships_a_later_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let server = "warren/beta/server";
+    let [s2, s3, s4] = [2, 3, 4].map(|g| statement(server, g - 1, g, u64::from(g)));
+    // Kept by a build that ships generation 1.
+    FileAnchorStore::new(&path)
+        .expect("opens")
+        .store(&chain_of(server, &[&s2, &s3]));
+
+    // A build that ships generation 2 keeps what lies above it, and reached
+    // generation 4.
+    let upgraded = FileAnchorStore::new(&path).expect("opens");
+    upgraded.store(&chain_of(server, &[&s3, &s4]));
+
+    assert_eq!(
+        FileAnchorStore::new(&path).expect("reopens").load(server),
+        Some(chain_of(server, &[&s2, &s3, &s4])),
+        "the older build still finds the statements it replays"
     );
 }
 
@@ -517,6 +554,225 @@ fn a_file_anchor_store_keeps_the_v3_marks_of_each_environment_across_restarts() 
 }
 
 #[test]
+fn a_file_anchor_store_never_trades_its_chain_for_a_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let server = "warren/beta/server";
+    let [s2, s3, s4] = [2, 3, 4].map(|g| statement(server, g - 1, g, u64::from(g)));
+    let [f3, f4, f5] = [3, 4, 5].map(|g| {
+        let signer = if g == 3 { 2 } else { g + 6 };
+        statement(server, signer, g + 7, u64::from(g))
+    });
+    // Two processes; the second started before the first kept anything,
+    // so its follower started from the shipped generation.
+    let first = FileAnchorStore::new(&path).expect("opens");
+    let second = FileAnchorStore::new(&path).expect("opens");
+    first.store(&chain_of(server, &[&s2, &s3, &s4]));
+
+    // And was served a fork, further than the kept chain.
+    second.store(&chain_of(server, &[&s2, &f3, &f4, &f5]));
+
+    assert_eq!(
+        FileAnchorStore::new(&path).expect("reopens").load(server),
+        Some(chain_of(server, &[&s2, &s3, &s4]))
+    );
+}
+
+#[test]
+fn an_anchor_store_whose_directory_is_missing_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let opened = FileAnchorStore::new(dir.path().join("missing").join("anchors"));
+
+    assert!(
+        opened.is_err(),
+        "a store that cannot keep a mark is refused"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_anchor_store_in_a_read_only_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // A superuser writes through the mode: nothing to prove there.
+    let writable = std::fs::write(state.join("probe"), "x").is_ok();
+
+    let opened = FileAnchorStore::new(state.join("anchors"));
+
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !writable {
+        assert!(opened.is_err());
+    }
+}
+
+#[test]
+fn processes_storing_one_anchor_file_at_once_lose_no_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let writers = 16;
+    let subject = |i: usize| format!("warren/env-{i:02}/server");
+    let start = Arc::new(std::sync::Barrier::new(writers));
+    let threads: Vec<_> = (0..writers)
+        .map(|i| {
+            let (start, subject) = (start.clone(), subject(i));
+            // One store each, opened before any wrote: one process each.
+            let store = FileAnchorStore::new(&path).expect("opens");
+            std::thread::spawn(move || {
+                start.wait();
+                store.store(&AnchorSuccessionChain {
+                    subject,
+                    statements_hex: vec!["aa".to_owned()],
+                });
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+
+    let restarted = FileAnchorStore::new(&path).expect("reopens");
+    let lost: Vec<_> = (0..writers)
+        .map(subject)
+        .filter(|subject| restarted.load(subject).is_none())
+        .collect();
+
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// The names in `dir` that hold `.partial`.
+fn side_files(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".partial"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Writes `name` in `dir` as a writer that died an hour ago left it.
+fn left_an_hour_ago(dir: &std::path::Path, name: &str) {
+    let path = dir.join(name);
+    std::fs::write(&path, "x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+}
+
+/// Holds the advisory lock on each of `names` in `dir`, as a writer at work.
+fn hold_locks(dir: &std::path::Path, names: &[&str]) -> Vec<std::fs::File> {
+    names
+        .iter()
+        .map(|name| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.lock().unwrap();
+            file
+        })
+        .collect()
+}
+
+#[test]
+fn side_files_a_dead_writer_left_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    // A crash between the write and the rename, of each of the two files,
+    // and the side file of another store in the same directory.
+    left_an_hour_ago(dir.path(), "anchors.partial.4242.0");
+    left_an_hour_ago(dir.path(), "anchors.v3-seen.partial.4242.1");
+    left_an_hour_ago(dir.path(), "token_rotation.partial.4242.2");
+
+    let store = FileAnchorStore::new(&path).expect("opens");
+
+    assert_eq!(
+        side_files(dir.path()),
+        vec!["token_rotation.partial.4242.2"]
+    );
+
+    // And at a write, for one left after the store opened.
+    left_an_hour_ago(dir.path(), "anchors.partial.4242.3");
+    left_an_hour_ago(dir.path(), "anchors.v3-seen.partial.4242.4");
+    store.store(&AnchorSuccessionChain {
+        subject: "warren/beta/server".to_owned(),
+        statements_hex: vec!["aa".to_owned()],
+    });
+    store.store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
+
+    assert_eq!(
+        side_files(dir.path()),
+        vec!["token_rotation.partial.4242.2"]
+    );
+}
+
+#[test]
+fn the_side_files_of_a_writer_holding_the_lock_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    // Another process, in the middle of its writes: it holds both locks.
+    // Its side files are old enough to be a dead writer's: the lock alone
+    // keeps them.
+    let held = hold_locks(dir.path(), &["anchors.lock", "anchors.v3-seen.lock"]);
+    left_an_hour_ago(dir.path(), "anchors.partial.4242.0");
+    left_an_hour_ago(dir.path(), "anchors.v3-seen.partial.4242.1");
+
+    let _store = FileAnchorStore::new(&path).expect("opens without waiting");
+
+    assert_eq!(
+        side_files(dir.path()),
+        vec!["anchors.partial.4242.0", "anchors.v3-seen.partial.4242.1"]
+    );
+    drop(held);
+}
+
+#[test]
+fn each_file_is_cleared_under_its_own_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    // Another process writing the marks, and only the marks.
+    let held = hold_locks(dir.path(), &["anchors.v3-seen.lock"]);
+    left_an_hour_ago(dir.path(), "anchors.partial.4242.0");
+    left_an_hour_ago(dir.path(), "anchors.v3-seen.partial.4242.1");
+
+    let _store = FileAnchorStore::new(&path).expect("opens");
+
+    assert_eq!(
+        side_files(dir.path()),
+        vec!["anchors.v3-seen.partial.4242.1"]
+    );
+    drop(held);
+}
+
+#[test]
+fn a_fresh_side_file_is_kept_even_with_its_lock_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    // A writer that could not take the lock (a lock file it may not open,
+    // a mount without file locks) writes anyway: its side file is seconds
+    // old, and stays.
+    std::fs::write(dir.path().join("anchors.partial.4242.0"), "[").unwrap();
+    std::fs::write(dir.path().join("anchors.v3-seen.partial.4242.1"), "{").unwrap();
+
+    let store = FileAnchorStore::new(&path).expect("opens");
+    store.store(&AnchorSuccessionChain {
+        subject: "warren/beta/server".to_owned(),
+        statements_hex: vec!["aa".to_owned()],
+    });
+    store.store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
+
+    assert_eq!(
+        side_files(dir.path()),
+        vec!["anchors.partial.4242.0", "anchors.v3-seen.partial.4242.1"]
+    );
+}
+
+#[test]
 fn processes_marking_one_file_at_once_lose_no_mark() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anchors");
@@ -524,10 +780,10 @@ fn processes_marking_one_file_at_once_lose_no_mark() {
     let start = Arc::new(std::sync::Barrier::new(writers));
     let threads: Vec<_> = (0..writers)
         .map(|i| {
-            let (path, start) = (path.clone(), start.clone());
+            let start = start.clone();
+            // One store each, opened before any wrote: one process each.
+            let store = FileAnchorStore::new(&path).expect("opens");
             std::thread::spawn(move || {
-                // One store each, opened before any wrote: one process each.
-                let store = FileAnchorStore::new(&path).expect("opens");
                 start.wait();
                 store.store_seen("warren/beta/server", &[format!("/v3/route-{i:02}")]);
             })

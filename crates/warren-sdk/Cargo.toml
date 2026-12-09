@@ -113,6 +113,8 @@ warrenguard-multihop = { workspace = true }
 warrenguard-natpmp-protocol = { workspace = true }
 warrenguard-backoff = { workspace = true }
 warren-discovery-core = { workspace = true }
+# Signs the succession statements the anchor store tests keep.
+warrenguard-suite = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 webpki-roots = "1"

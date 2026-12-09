@@ -50,9 +50,10 @@ the pre-release `0.0.x` line.
   generation it reached in an `AnchorStore` (`FileAnchorStore`, or
   `InMemoryAnchorStore` by default) set with
   `WarrenClientBuilder::anchor_store`; a store never trades a chain for one
-  it extends (`warren_api::followed::keep_reached`). A fresh `/v3` relay list
-  or directory makes the route KEM key envelope required under the server
-  anchor at the generation followed (`CompositeServer::learned_followed`).
+  behind it or a fork of it (`warren_api::followed::keep_reached`). A fresh
+  `/v3` relay list or directory makes the route KEM key envelope required
+  under the server anchor at the generation followed
+  (`CompositeServer::learned_followed`).
   `WarrenApiClient::read_v3` takes any other `/v3` document under the same
   anchors, and `exit_offers_seal_at` is re-exported at the crate root.
 - The `/v3` fallback is sticky (`warren_contract::v3_read::read_v3_sticky`,
@@ -69,15 +70,62 @@ the pre-release `0.0.x` line.
   holds no anchor for any more is `ClientError::DocumentRefused`.
   `FollowedAnchors::held_with_store` keeps the marks of a held trust, and
   the builder hands it its `anchor_store`.
+- `warren-sdk-ffi`: `FfiError::DocumentWithdrawn { route }` and
+  `FfiError::DocumentRefused { route }`, declared last, in place of the
+  generic `FfiError::Client` for those two refusals of a `/v3` document.
+  The verifier's reason stays on the Rust side.
 
 ### Changed
 
+- `FileAnchorStore` rewrites its chain file under an advisory lock on
+  `<path>.lock`, as it does its marks file, so processes sharing a state
+  directory drop none of each other's chains. The side files a writer
+  left when it died between its write and its rename are removed at the
+  next open or write that takes that file's lock, once a minute old; a
+  writer still at work holds the lock or wrote its side file seconds ago,
+  so its own stay. `FollowedAnchors` hands the store a chain with its
+  anchors released, so a store waiting on another process holds up no
+  reader.
+- `keep_reached`, the rule of every anchor store, replaces the chain kept
+  for a subject only with one that goes further along it, and compares
+  chains by generation instead of by position. A chain claims the run of
+  its entries from the first one, each decoding to the statement of the
+  generation after the one before; an entry that does not decode, names
+  another subject or breaks the sequence ends the run, and the chain is
+  then damaged. The new chain goes further when every generation both
+  runs claim carries the same statement bytes (signatures aside) and its
+  run ends higher, or ends at the same generation while starting lower
+  or while the kept chain is damaged. The store then keeps the new run
+  preceded by the kept statements below it that lead up to it, so builds
+  that ship different generations, and so keep different starts of one
+  chain, share one store. A chain at or behind the kept generation, and a
+  fork (another statement at a generation both claim, however far it
+  goes), leave the kept chain as it is. A follower whose kept copy could
+  not be read and that was served a fork no longer overwrites the chain
+  another process kept.
+- `FileAnchorStore::new` refuses a store whose directory does not take a
+  new file (missing, read-only): its `/v3` marks would last for the
+  process only, and a restarted client would take a forged `404` for a
+  route the API does not serve. Side files are created new, never
+  through a file or a link already there, under a name with 64 random
+  bits, so a process id that comes back (a container's first process)
+  never meets the side files of an earlier start. `warren-bolthole`
+  refuses to start on that refusal, as on an unreadable anchor file,
+  instead of running on its own memory.
+- The anchor store, the token rotation and the device identity sync their
+  side file before renaming it over the file, and the directory after the
+  rename on Unix, so a power loss leaves the old file or the new one,
+  never a torn one that reads as nothing kept.
 - `WarrenApiClient::read_v3`, `relay_list_v3` and `multihop_directory_v3`
   take the caller's acceptance policy (`accept`) and answer a
   `V3Document` (`Accepted`, `NotAccepted`, `Legacy`) instead of an
   `Option`. `AnchorStore` gains `load_seen` and `store_seen`, with no
   default: every store says how long its `/v3` marks live. The side file
   of every SDK file store is now named per writer.
+- A client holding no anchor for a `/v3` route checks that route's mark in
+  the marks it restored at start, and no longer reads `<path>.v3-seen` at
+  each read of it. A mark another process sets meanwhile counts for that
+  client from its next start. A `404` still asks the store once.
 - A `/v3` multi-hop directory that does not verify, an expired one, or a
   `/v3` route answering a status other than `200` and `404`, is now an
   error rather than a reason to read `/v2`, which handed whoever could spoil

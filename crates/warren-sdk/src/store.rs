@@ -106,8 +106,9 @@ impl ServerKeyStore for FileServerKeyStore {
 /// has no error channel) and whole, through a side file: a store that
 /// cannot write leaves the anchor at its shipped generation at the next
 /// start, which then follows the served chain again. Each write starts from
-/// the file as it is, so processes sharing one state directory never move
-/// an anchor back.
+/// the file as it is and holds an advisory lock on `<path>.lock`, so
+/// processes sharing one state directory never move an anchor back nor
+/// drop each other's.
 ///
 /// The `/v3` routes a document was verified from
 /// ([`AnchorStore::store_seen`]) sit beside it, in `<path>.v3-seen`: one
@@ -115,6 +116,11 @@ impl ServerKeyStore for FileServerKeyStore {
 /// when several processes mark at once (each rewrite holds an advisory lock
 /// on `<path>.v3-seen.lock`). A marks file that cannot be read counts as no
 /// mark; one that cannot be written leaves the marks to the process.
+///
+/// A side file a writer left when it died between its write and its rename
+/// is removed at the next open, or the next write, that takes that file's
+/// lock, once it is a minute old. A writer still at work holds the lock, or
+/// wrote its side file seconds ago, so its own stays.
 #[derive(Debug)]
 pub struct FileAnchorStore {
     path: PathBuf,
@@ -128,7 +134,10 @@ impl FileAnchorStore {
     ///
     /// # Errors
     ///
-    /// [`std::io::Error`] if `path` exists but cannot be read.
+    /// [`std::io::Error`] if `path` exists but cannot be read, or if its
+    /// directory does not take a new file (missing, read-only) or does not
+    /// let one be removed: such a store would keep the `/v3` marks for the
+    /// process only.
     pub fn new(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let kept = match std::fs::read(&path) {
@@ -136,25 +145,64 @@ impl FileAnchorStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        Ok(Self {
+        let store = Self {
             path,
             kept: Mutex::new(kept),
             seen: Mutex::default(),
-        })
+        };
+        // Side files a writer that died between its write and its rename
+        // left behind. A writer still at work holds the lock: its files
+        // stay, and this open does not wait for it.
+        for (target, lock) in [
+            (store.path.clone(), store.chain_lock_path()),
+            (store.seen_path(), store.seen_lock_path()),
+        ] {
+            if let Some(_held) = locked(&lock, false) {
+                remove_side_files(&target);
+            }
+        }
+        // A store that cannot write keeps its `/v3` marks for the process
+        // only, and a restarted client would take a forged `404` for a
+        // route the API does not serve: refuse it here, where the caller
+        // can still choose.
+        store.probe_writable()?;
+        Ok(store)
+    }
+
+    /// Creates and removes a side file beside the chains: the directory
+    /// takes the files every write renames into it. A side file of its own
+    /// ([`side_file`]), created new ([`create_side_file`]), so stores
+    /// opening at once never share it, and one a crash leaves behind is
+    /// cleared as one.
+    fn probe_writable(&self) -> std::io::Result<()> {
+        let probe = side_file(&self.path);
+        create_side_file(&probe)?;
+        match std::fs::remove_file(&probe) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// `<path><suffix>`, a file beside the chains.
+    fn beside(&self, suffix: &str) -> PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    /// `<path>.lock`, held while the chain file is rewritten.
+    fn chain_lock_path(&self) -> PathBuf {
+        self.beside(".lock")
     }
 
     /// `<path>.v3-seen`, the file of the `/v3` marks.
     fn seen_path(&self) -> PathBuf {
-        let mut name = self.path.clone().into_os_string();
-        name.push(".v3-seen");
-        PathBuf::from(name)
+        self.beside(".v3-seen")
     }
 
     /// `<path>.v3-seen.lock`, held while the marks file is rewritten.
     fn seen_lock_path(&self) -> PathBuf {
-        let mut name = self.path.clone().into_os_string();
-        name.push(".v3-seen.lock");
-        PathBuf::from(name)
+        self.beside(".v3-seen.lock")
     }
 
     /// The marks file as it is now, empty when it cannot be read.
@@ -180,9 +228,17 @@ impl AnchorStore for FileAnchorStore {
         use warren_api::followed::keep_reached;
 
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        // Another process on the same state directory may have written a
-        // longer chain since this one opened the file: start from the file,
-        // so the store only ever moves each anchor forward.
+        // Another process on the same state directory may be storing too:
+        // the read, the merge and the write run under an advisory lock on
+        // `<path>.lock`, so neither drops the other's chain. A lock that
+        // cannot be taken does not hold the write back.
+        let held = locked(&self.chain_lock_path(), true);
+        if held.is_some() {
+            remove_side_files(&self.path);
+        }
+        // Another process may have written a longer chain since this one
+        // opened the file: start from the file, so the store only ever
+        // moves each anchor forward.
         let on_disk: Vec<AnchorSuccessionChain> = std::fs::read(&self.path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -217,12 +273,10 @@ impl AnchorStore for FileAnchorStore {
         // the read, the merge and the write run under an advisory lock on
         // `<path>.v3-seen.lock`, so neither drops the other's marks. A lock
         // that cannot be taken does not hold the write back.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.seen_lock_path());
-        let _held = lock.as_ref().ok().filter(|file| file.lock().is_ok());
+        let held = locked(&self.seen_lock_path(), true);
+        if held.is_some() {
+            remove_side_files(&self.seen_path());
+        }
         // As for the chains: start from the file, add what this process
         // holds, and write when the file lacks any of it.
         let on_disk = self.seen_on_disk();
@@ -325,23 +379,139 @@ fn read_device_identity(path: &Path) -> Option<DeviceIdentity> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// The advisory lock on `lock`, created if missing: waited for when `wait`,
+/// tried once otherwise. `None` when it cannot be taken (no such directory,
+/// a read-only one, a platform without file locks, or, when not waiting,
+/// another holder). Released when the file drops.
+fn locked(lock: &Path, wait: bool) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)
+        .ok()?;
+    let taken = if wait {
+        file.lock().is_ok()
+    } else {
+        file.try_lock().is_ok()
+    };
+    taken.then_some(file)
+}
+
+/// How old a side file is before it counts as a dead writer's: a write and
+/// its rename take milliseconds.
+const SIDE_FILE_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Removes the side files [`write_whole`] leaves beside `target` when a
+/// writer dies between its write and its rename. Called under the lock
+/// every writer of `target` takes while it writes, so no writer holding it
+/// is live; a side file younger than [`SIDE_FILE_AGE`] also stays, for a
+/// writer that could not take the lock and wrote anyway.
+fn remove_side_files(target: &Path) {
+    let Some(name) = target.file_name() else {
+        return;
+    };
+    let mut prefix = name.to_owned();
+    prefix.push(".partial.");
+    let dir = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_encoded_bytes())
+        {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= SIDE_FILE_AGE);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Writes `bytes` to a side file then renames it over `path`, because a torn
 /// write would still parse as another value. The side file is this
-/// writer's own (process id and a counter), so two writers of one path,
-/// in one process or two, never write into each other's.
+/// writer's own ([`side_file`]), and created new
+/// ([`create_side_file`]), so two writers of one path, in one process or
+/// two, never write into each other's. The side file is
+/// synced before the rename, and the directory after it on Unix, so a
+/// power loss leaves the old file or the new one.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(format!(
-        ".partial.{}.{}",
+    write_whole_syncing(path, &side_file(path), bytes, &std::fs::File::sync_all)
+}
+
+/// A side file of `path` no other writer names:
+/// `<path>.partial.<pid>.<n>.<random>`, the process id, a counter of this
+/// process and 64 random bits. The random part because a process id comes
+/// back: a container's first process has the same one at every start, and
+/// counts from zero again past the side files a crash left.
+fn side_file(path: &Path) -> PathBuf {
+    static SIDE_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(
+        ".partial.{}.{}.{:016x}",
         std::process::id(),
-        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        SIDE_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        rand::random::<u64>()
     ));
-    let written = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path));
+    PathBuf::from(name)
+}
+
+/// Creates the side file `partial`, refused when anything is already there:
+/// a file a dead writer left under a reused process id, or a link someone
+/// planted to have the write land elsewhere. Never followed, never
+/// truncated.
+fn create_side_file(partial: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(partial)
+}
+
+/// [`write_whole`] through the side file `partial`, `sync` standing for
+/// `fsync`.
+fn write_whole_syncing(
+    path: &Path,
+    partial: &Path,
+    bytes: &[u8],
+    sync: &dyn Fn(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    // What is already at that name is not this writer's to remove.
+    let mut file = create_side_file(partial)?;
+    // The bytes reach the disk before the rename makes them the file: a
+    // crash then leaves the old file or the new one, never a torn one.
+    let synced = file.write_all(bytes).and_then(|()| sync(&file));
+    // Closed before the rename, which Windows refuses on an open file.
+    drop(file);
+    let written = synced.and_then(|()| std::fs::rename(partial, path));
     if written.is_err() {
-        let _ = std::fs::remove_file(&partial);
+        let _ = std::fs::remove_file(partial);
+        return written;
     }
-    written
+    // And the rename itself, where a directory can be synced. A sync that
+    // fails here leaves a whole file, old or new.
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(
+        path.parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    ) {
+        let _ = sync(&dir);
+    }
+    Ok(())
 }
 
 /// Reads a persisted pin, treating a missing file as "no pin yet".
@@ -359,6 +529,99 @@ fn read_pin(path: &Path) -> std::io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_write_reaches_the_disk_before_it_replaces_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchors");
+        std::fs::write(&path, "old").unwrap();
+        // At each sync: whether `path` already holds the new bytes.
+        let syncs = Mutex::new(Vec::new());
+
+        write_whole_syncing(&path, &side_file(&path), b"new", &|_| {
+            syncs
+                .lock()
+                .unwrap()
+                .push(std::fs::read(&path).unwrap() == b"new");
+            Ok(())
+        })
+        .expect("writes");
+
+        // The side file before the rename; then, where a directory can be
+        // synced, the directory that names the file.
+        let expected = if cfg!(unix) {
+            vec![false, true]
+        } else {
+            vec![false]
+        };
+        assert_eq!(*syncs.lock().unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_whole_write_that_cannot_sync_leaves_the_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchors");
+        std::fs::write(&path, "old").unwrap();
+
+        let written = write_whole_syncing(&path, &side_file(&path), b"new", &|_| {
+            Err(std::io::Error::other("the disk refused"))
+        });
+
+        assert!(written.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "anchors")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn side_files_a_writer_of_an_earlier_start_left_never_block_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token_rotation");
+        // A writer under the same process id (a container's first process)
+        // died after creating side files; this one counts from zero again.
+        let taken = side_file(&path);
+        let counted: u64 = taken
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split('.').nth(3))
+            .and_then(|count| count.parse().ok())
+            .expect("the side file names its count");
+        for count in counted + 1..counted + 200 {
+            let left = format!("token_rotation.partial.{}.{count}", std::process::id());
+            std::fs::write(dir.path().join(left), "left").unwrap();
+        }
+
+        write_whole(&path, b"new").expect("a side file of its own");
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_write_never_writes_through_a_link_at_its_side_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchors");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::write(&elsewhere, "someone else's").unwrap();
+        let partial = side_file(&path);
+        std::os::unix::fs::symlink(&elsewhere, &partial).unwrap();
+
+        let written = write_whole_syncing(&path, &partial, b"new", &|_| Ok(()));
+
+        assert!(written.is_err(), "a name already taken is refused");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"someone else's");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(
+            std::fs::symlink_metadata(&partial).is_ok(),
+            "what was there is not this writer's to remove"
+        );
+    }
 
     #[test]
     fn a_kept_token_rotation_is_read_back_by_the_next_process() {

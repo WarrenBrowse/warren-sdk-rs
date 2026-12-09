@@ -160,6 +160,27 @@ pub enum FfiError {
     /// variant keeps its position.
     #[error("this account moved to another recovery phrase")]
     AccountClosed,
+    /// A `/v3` route this client took a verified document from answered
+    /// `404` (the sticky `/v3` rule): the client does not fall back to the
+    /// legacy route. Either the API withdrew a document it served, or
+    /// someone on the path answers for it; retrying later is the remedy,
+    /// never a client without its anchors. Declared last so every earlier
+    /// variant keeps its position.
+    #[error("{route} answered 404 after a verified document")]
+    DocumentWithdrawn {
+        /// The `/v3` route, a public path.
+        route: String,
+    },
+    /// A signed `/v3` document the anchors this client follows refuse (a
+    /// signature that does not verify under them, another document's
+    /// schema, or a marked route no anchor is held for). The legacy route
+    /// is not read. Declared last so every earlier variant keeps its
+    /// position.
+    #[error("the signed document of {route} is refused")]
+    DocumentRefused {
+        /// The `/v3` route, a public path.
+        route: String,
+    },
 }
 
 /// Why an account is banned. Mirrors the contract's `BanReasonCode` across
@@ -1897,6 +1918,10 @@ fn map_client_error(e: ClientError) -> FfiError {
         ClientError::NotSubscribed => FfiError::NotSubscribed,
         ClientError::UpdateRequired => FfiError::UpdateRequired,
         ClientError::AccountClosed => FfiError::AccountClosed,
+        ClientError::DocumentWithdrawn { route } => FfiError::DocumentWithdrawn { route },
+        // The verifier's reason stays on this side: the route says which
+        // document, and a host has nothing to do with why.
+        ClientError::DocumentRefused { route, .. } => FfiError::DocumentRefused { route },
         other => FfiError::Client {
             message: other.to_string(),
         },
@@ -2527,6 +2552,31 @@ mod tests {
         let err = map_sdk_error(SdkError::Api(ClientError::AccountClosed));
 
         assert!(matches!(err, FfiError::AccountClosed), "{err:?}");
+    }
+
+    #[test]
+    fn a_withdrawn_v3_document_crosses_the_ffi_as_its_own_error() {
+        let err = map_sdk_error(SdkError::Api(ClientError::DocumentWithdrawn {
+            route: "/v3/exits".to_owned(),
+        }));
+
+        assert!(
+            matches!(&err, FfiError::DocumentWithdrawn { route } if route == "/v3/exits"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_v3_document_crosses_the_ffi_as_its_own_error() {
+        let err = map_sdk_error(SdkError::Api(ClientError::DocumentRefused {
+            route: "/v3/multihop/directory".to_owned(),
+            reason: Box::new(std::io::Error::other("does not verify")),
+        }));
+
+        assert!(
+            matches!(&err, FfiError::DocumentRefused { route } if route == "/v3/multihop/directory"),
+            "{err:?}"
+        );
     }
 
     #[test]

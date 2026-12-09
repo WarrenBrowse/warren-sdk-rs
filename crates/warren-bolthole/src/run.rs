@@ -132,7 +132,7 @@ pub async fn run(env: GatewayEnv) -> anyhow::Result<i32> {
         &env.state_dir,
         env.ipv6,
         env.api_base.as_deref(),
-    )
+    )?
     .build()
     .context("client construction failed")?;
 
@@ -598,13 +598,17 @@ fn shut(device: &GatewayDevice, egress_verified: &AtomicBool) {
 /// The gateway's client. Its sessions are admitted on the wallet's anonymous
 /// tokens only (the SDK default): a start without a token contacts no exit,
 /// and one whose account has no subscription stops on that refusal.
+///
+/// # Errors
+///
+/// An anchor store the state directory cannot hold.
 fn client_builder(
     identity: WarrenIdentity,
     anchors: &warren_sdk::product::TrustAnchors,
     state_dir: &std::path::Path,
     ipv6: bool,
     api_base: Option<&str>,
-) -> warren_sdk::WarrenClientBuilder {
+) -> anyhow::Result<warren_sdk::WarrenClientBuilder> {
     let mut builder = WarrenClient::builder()
         .identity(identity)
         .trust_anchors(anchors)
@@ -623,21 +627,21 @@ fn client_builder(
             env!("CARGO_PKG_VERSION"),
         );
     // A restarted gateway verifies the signed documents under the anchor
-    // generation it reached. An unreadable file keeps the process's own
-    // memory, and the anchors follow the served chain again.
-    match warren_sdk::FileAnchorStore::new(state_dir.join("anchors")) {
-        Ok(store) => builder = builder.anchor_store(std::sync::Arc::new(store)),
-        Err(_) => LOG.error(
-            "the anchor store cannot be read: the anchors start from their shipped generation",
-        ),
-    }
+    // generation it reached, and refuses a 404 on a /v3 route it took a
+    // document from. A file it cannot read, or a state directory it cannot
+    // write, stops the start: on its own memory a restarted gateway would
+    // take a forged 404 for a route the API does not serve, and read the
+    // legacy route.
+    let store = warren_sdk::FileAnchorStore::new(state_dir.join("anchors"))
+        .context("the anchor store in the state directory cannot be read or written")?;
+    builder = builder.anchor_store(std::sync::Arc::new(store));
     if ipv6 {
         builder = builder.request_ipv6();
     }
     if let Some(base) = api_base {
         builder = builder.api_base(base.to_owned());
     }
-    builder
+    Ok(builder)
 }
 
 /// Installs the pinned forward and starts the watcher that keeps the hooks and
@@ -770,6 +774,7 @@ mod tests {
             false,
             Some("https://api.example.test"),
         )
+        .expect("the state directory holds the anchor store")
         .build()
         .expect("build");
         let _ = std::fs::remove_dir_all(&state);
@@ -777,6 +782,32 @@ mod tests {
         assert_eq!(
             client.session_admission(),
             &warren_sdk::SessionAdmission::TokensOnly
+        );
+    }
+
+    #[test]
+    fn a_gateway_whose_state_directory_cannot_hold_the_anchor_store_does_not_start() {
+        let anchors = warren_sdk::product::TrustAnchors::resolve(
+            warren_sdk::product::Channel::Beta,
+            None,
+            None,
+        )
+        .expect("beta is provisioned");
+        let missing = std::env::temp_dir()
+            .join(format!("warren-bolthole-missing-{}", std::process::id()))
+            .join("state");
+
+        let built = client_builder(
+            WarrenIdentity::from_seed(&[0x52; 32]),
+            &anchors,
+            &missing,
+            false,
+            Some("https://api.example.test"),
+        );
+
+        assert!(
+            built.is_err(),
+            "on its own memory a restarted gateway would read a legacy route on a forged 404"
         );
     }
 
