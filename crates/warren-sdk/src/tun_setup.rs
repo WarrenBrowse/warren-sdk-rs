@@ -251,8 +251,9 @@ pub(crate) struct Assigned {
 /// The commands that move the device `dev` from the assignment of the last
 /// epoch (`None` for the first one, which brings the device up) to `to`.
 /// A changed address is added before the old one is deleted, so the device
-/// is never without one; a changed budget sets the MTU. Pure (no exec);
-/// unit-tested.
+/// is never without one; a changed budget sets the MTU, and a change of
+/// budget alone touches nothing but the MTU. Other platforms issue nothing
+/// here. Pure (no exec); unit-tested.
 pub(crate) fn readdress_argv(dev: &str, from: Option<Assigned>, to: Assigned) -> Vec<Vec<String>> {
     let Some(from) = from else {
         #[cfg(target_os = "macos")]
@@ -266,13 +267,18 @@ pub(crate) fn readdress_argv(dev: &str, from: Option<Assigned>, to: Assigned) ->
     let mut cmds = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        if from.ipv4 != to.ipv4 || from.mtu != to.mtu {
+        let mtu = to.mtu.to_string();
+        if from.ipv4 != to.ipv4 {
             // `ifconfig ... inet` without `alias` replaces the utun's address.
             let gateway = warrenguard_config::TUNNEL_GATEWAY_IP.to_string();
-            let (v4, mtu) = (to.ipv4.to_string(), to.mtu.to_string());
+            let v4 = to.ipv4.to_string();
             cmds.push(argv(&[
                 "ifconfig", dev, "inet", &v4, &gateway, "mtu", &mtu, "up",
             ]));
+        } else if from.mtu != to.mtu {
+            // The address stays: setting it again would replace it for a
+            // change that concerns the packet size alone.
+            cmds.push(argv(&["ifconfig", dev, "mtu", &mtu]));
         }
         if from.ipv6 != to.ipv6 {
             if let Some(v6) = to.ipv6 {
@@ -440,6 +446,35 @@ mod tests {
                 "ifconfig utun7 inet6 fd66::7/128".to_owned(),
                 "ifconfig utun7 inet6 fd66::2 delete".to_owned(),
             ]
+        );
+    }
+
+    /// A redial to the same exit hands the same addresses back and often a
+    /// path budget of another size: only the MTU moves. Setting the utun's
+    /// address again deletes it first, and with it the interface and peer
+    /// routes, for a change that concerns the packet size alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_budget_change_alone_sets_only_the_utun_mtu_on_macos() {
+        let before = assigned([10, 66, 0, 2], Some("fd66::2"), 1309);
+        let after = assigned([10, 66, 0, 2], Some("fd66::2"), 1331);
+        assert_eq!(
+            joined(readdress_argv("utun7", Some(before), after)),
+            ["ifconfig utun7 mtu 1331"]
+        );
+        assert!(
+            readdress_argv("utun7", Some(after), after).is_empty(),
+            "the same assignment again changes nothing"
+        );
+        let new_v6 = assigned([10, 66, 0, 2], Some("fd66::7"), 1288);
+        assert_eq!(
+            joined(readdress_argv("utun7", Some(after), new_v6)),
+            [
+                "ifconfig utun7 mtu 1288",
+                "ifconfig utun7 inet6 fd66::7/128",
+                "ifconfig utun7 inet6 fd66::2 delete",
+            ],
+            "the IPv4 address stays when only the IPv6 one and the budget move"
         );
     }
 
