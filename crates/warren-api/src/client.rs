@@ -131,6 +131,13 @@ pub enum ClientError {
     /// app ends it; the app shows "Update required".
     #[error("this client's authentication is no longer accepted: update the app")]
     UpdateRequired,
+    /// The account moved to another recovery phrase (decision D17, HTTP
+    /// 401 `{"error":"account_closed"}`): its subscription, devices and
+    /// sanctions now belong to the new account. Terminal for this identity:
+    /// the client sends nothing more under it and answers every later call
+    /// with this error at once; the app asks for the new phrase.
+    #[error("this account moved to another recovery phrase")]
+    AccountClosed,
     /// A login under authentication `/v2` could not be signed, or the
     /// session the API granted is malformed or for another audience.
     #[error("the authentication /v2 login failed")]
@@ -201,6 +208,15 @@ pub use warren_contract::auth_v2::HEADER_CLIENT;
 /// embedding app names itself ([`WarrenApiClient::with_client_label`]).
 pub const DEFAULT_CLIENT_LABEL: &str = concat!("warren-sdk-rs/", env!("CARGO_PKG_VERSION"));
 
+/// How long a client that could not register its key set (the API answered
+/// a `5xx`) stays on `/v1` before it tries again. Each further failure
+/// doubles the wait, up to [`REGISTRATION_RETRY_MAX_SECS`]; a new process
+/// tries at its first signed call.
+pub const REGISTRATION_RETRY_FIRST_SECS: u64 = 60;
+
+/// The longest wait between two registration attempts of one process.
+pub const REGISTRATION_RETRY_MAX_SECS: u64 = 3600;
+
 const REGISTER_PATH: &str = "/v2/keys/register";
 const LOGIN_PATH: &str = "/v2/auth/login";
 
@@ -216,8 +232,18 @@ enum Auth {
     /// registration: `/v1` until the process ends or the API refuses `/v1`
     /// with `update_required`, which asks again.
     V1,
+    /// The API could not register the key set (it answered a `5xx`): `/v1`
+    /// until `retry_at`, when the next signed call registers again; `wait`
+    /// is the delay that led there, doubled at the next failure.
+    V1UntilRetry {
+        retry_at: tokio::time::Instant,
+        wait: std::time::Duration,
+    },
     /// A session granted by `POST /v2/auth/login`.
     Session(SessionCredential),
+    /// The account moved to another phrase (`account_closed`): every later
+    /// call answers [`ClientError::AccountClosed`] without being sent.
+    Closed,
 }
 
 /// What a login answered.
@@ -227,6 +253,18 @@ enum Login {
     NoV2,
     /// The account has no registered key set.
     NotRegistered(HttpResponse),
+}
+
+/// What a registration of the account's key set answered.
+enum Registration {
+    /// The API holds a key set for the account (`200`, or `409` for one
+    /// registered from another device).
+    Held,
+    /// The API has no `/v2`, or refused the statement: no retry in this
+    /// process.
+    Refused,
+    /// The API could not decide (`5xx`): retry after a backoff.
+    Unavailable,
 }
 
 impl<T: HttpTransport> WarrenApiClient<T> {
@@ -1037,34 +1075,71 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     /// there is none or it ends within
     /// [`SESSION_RENEW_MARGIN_SECS`](auth_v2::SESSION_RENEW_MARGIN_SECS).
     /// `None` when the call goes out under `/v1`.
+    ///
+    /// A login that fails is tried once more at once. When the second one
+    /// fails too, a session that has not ended yet (a renewal attempted
+    /// inside the margin) carries the call, and the next call renews again;
+    /// with none, the call fails with the login's error. A closed account
+    /// fails every call at once ([`ClientError::AccountClosed`]).
     async fn session(&self) -> Result<Option<SessionCredential>, ClientError> {
         let mut auth = self.auth.lock().await;
+        if matches!(*auth, Auth::Closed) {
+            return Err(ClientError::AccountClosed);
+        }
         let Some(keys) = self.identity.account_keys() else {
             return Ok(None);
         };
         match &*auth {
             Auth::Off | Auth::V1 => return Ok(None),
-            Auth::Session(session) if !session.needs_renewal(self.clock.stamp(now_secs()?)) => {
+            Auth::V1UntilRetry { retry_at, .. } if tokio::time::Instant::now() < *retry_at => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let now = self.clock.stamp(now_secs()?);
+        let mut previous_wait = None;
+        let mut running = None;
+        match &*auth {
+            Auth::Off | Auth::V1 | Auth::Closed => return Ok(None),
+            Auth::V1UntilRetry { wait, .. } => previous_wait = Some(*wait),
+            Auth::Session(session) if !session.needs_renewal(now) => {
                 return Ok(Some(session.clone()));
+            }
+            Auth::Session(session) if now < session.expires_at_unix_secs() => {
+                running = Some(session.clone());
             }
             Auth::Unknown | Auth::Session(_) => {}
         }
-        let next = self.log_in(keys).await?;
+        let mut attempt = self.log_in(keys, previous_wait).await;
+        if matches!(&attempt, Err(error) if !matches!(error, ClientError::AccountClosed)) {
+            attempt = self.log_in(keys, previous_wait).await;
+        }
+        let next = match attempt {
+            Ok(next) => next,
+            Err(ClientError::AccountClosed) => {
+                *auth = Auth::Closed;
+                return Err(ClientError::AccountClosed);
+            }
+            Err(error) => return running.ok_or(error).map(Some),
+        };
         let session = match &next {
             Auth::Session(session) => Some(session.clone()),
-            Auth::Off | Auth::Unknown | Auth::V1 => None,
+            Auth::Off | Auth::Unknown | Auth::V1 | Auth::V1UntilRetry { .. } | Auth::Closed => None,
         };
-        self.v1_revocations_believed
-            .store(matches!(next, Auth::V1), Ordering::Release);
+        self.v1_revocations_believed.store(
+            matches!(next, Auth::V1 | Auth::V1UntilRetry { .. }),
+            Ordering::Release,
+        );
         *auth = next;
         Ok(session)
     }
 
     /// Forgets the session or the `/v1` fallback the API refused, so the
-    /// next call logs in again. `false` when `/v2` is off: nothing to ask.
+    /// next call logs in again. `false` when `/v2` is off or the account is
+    /// closed: nothing to ask.
     async fn ask_again(&self) -> bool {
         let mut auth = self.auth.lock().await;
-        if matches!(*auth, Auth::Off) {
+        if matches!(*auth, Auth::Off | Auth::Closed) {
             return false;
         }
         *auth = Auth::Unknown;
@@ -1072,18 +1147,42 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         true
     }
 
+    /// Records that the API closed the account, so no later call is sent.
+    async fn close(&self) {
+        *self.auth.lock().await = Auth::Closed;
+    }
+
     /// Logs in, registering the account's key set first when the API says
-    /// it holds none. Falls back to `/v1` on an API without `/v2`, and on a
-    /// registration it refuses: the account then stays as it was, and the
-    /// next start asks again.
-    async fn log_in(&self, keys: &AccountKeys) -> Result<Auth, ClientError> {
+    /// it holds none. Falls back to `/v1` on an API without `/v2` and on a
+    /// registration it refuses, until the next start; and on one it could
+    /// not decide (`5xx`), until a backoff that starts at
+    /// [`REGISTRATION_RETRY_FIRST_SECS`] and doubles from `previous_wait` up
+    /// to [`REGISTRATION_RETRY_MAX_SECS`].
+    async fn log_in(
+        &self,
+        keys: &AccountKeys,
+        previous_wait: Option<std::time::Duration>,
+    ) -> Result<Auth, ClientError> {
         match self.post_login(keys).await? {
             Login::Granted(session) => return Ok(Auth::Session(session)),
             Login::NoV2 => return Ok(Auth::V1),
             Login::NotRegistered(_) => {}
         }
-        if !self.register_keys(keys).await? {
-            return Ok(Auth::V1);
+        match self.register_keys(keys).await? {
+            Registration::Held => {}
+            Registration::Refused => return Ok(Auth::V1),
+            Registration::Unavailable => {
+                let wait = previous_wait.map_or(
+                    std::time::Duration::from_secs(REGISTRATION_RETRY_FIRST_SECS),
+                    |wait| {
+                        (wait * 2).min(std::time::Duration::from_secs(REGISTRATION_RETRY_MAX_SECS))
+                    },
+                );
+                return Ok(Auth::V1UntilRetry {
+                    retry_at: tokio::time::Instant::now() + wait,
+                    wait,
+                });
+            }
         }
         match self.post_login(keys).await? {
             Login::Granted(session) => Ok(Auth::Session(session)),
@@ -1130,10 +1229,11 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     }
 
     /// `POST /v2/keys/register`: generation 1 of the account's key set,
-    /// signed by the address key and by the new login key. `false` when the
-    /// API has no `/v2` or refuses the statement; a `409` (another statement
-    /// already registered) and a `200` both mean the account has a key set.
-    async fn register_keys(&self, keys: &AccountKeys) -> Result<bool, ClientError> {
+    /// signed by the address key and by the new login key. A `409` (another
+    /// statement already registered) and a `200` both mean the account has a
+    /// key set; a `5xx` is [`Registration::Unavailable`], any other answer
+    /// (no `/v2`, a refused statement) [`Registration::Refused`].
+    async fn register_keys(&self, keys: &AccountKeys) -> Result<Registration, ClientError> {
         let address_key = Zeroizing::new(self.identity.signing_key().to_bytes());
         let statement = keys
             .holder_keys()
@@ -1150,7 +1250,11 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         })?;
         let request = self.unsigned_request(Method::Post, REGISTER_PATH, body);
         let resp = self.send_through_fallback(request).await?;
-        Ok(resp.status == 409 || (200..300).contains(&resp.status))
+        Ok(match resp.status {
+            409 | 200..300 => Registration::Held,
+            500..600 => Registration::Unavailable,
+            _ => Registration::Refused,
+        })
     }
 
     /// Sends a request through the anti-censorship fallback sequence: the
@@ -1224,7 +1328,11 @@ impl<T: HttpTransport> WarrenApiClient<T> {
                 logged_in_again = true;
                 continue;
             }
-            return self.finish(resp);
+            let answer = self.finish(resp);
+            if matches!(answer, Err(ClientError::AccountClosed)) {
+                self.close().await;
+            }
+            return answer;
         }
     }
 
@@ -1312,6 +1420,9 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     fn finish(&self, resp: HttpResponse) -> Result<HttpResponse, ClientError> {
         if resp.status == 401 && refusal_of(&resp) == Some(AuthRefusal::UpdateRequired) {
             return Err(ClientError::UpdateRequired);
+        }
+        if resp.status == 401 && refusal_of(&resp) == Some(AuthRefusal::AccountClosed) {
+            return Err(ClientError::AccountClosed);
         }
         if !(200..300).contains(&resp.status) {
             return Err(ClientError::ServerStatus {

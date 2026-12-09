@@ -58,6 +58,13 @@ struct FakeApi {
     session_ttl: AtomicU64,
     /// Answers every session request `session_expired`.
     expire_every_session: AtomicBool,
+    /// The account moved away (decision D17): its sessions are gone, and a
+    /// login or a `/v1` request answers `account_closed`.
+    closed: AtomicBool,
+    /// How many of the next logins answer `503`.
+    failing_logins: AtomicU64,
+    /// How many of the next registrations answer `503`.
+    failing_registrations: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -67,8 +74,23 @@ impl FakeApi {
             v2: AtomicBool::new(v2),
             session_ttl: AtomicU64::new(SESSION_TTL_SECS),
             expire_every_session: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            failing_logins: AtomicU64::new(0),
+            failing_registrations: AtomicU64::new(0),
             state: Mutex::default(),
         })
+    }
+
+    /// Takes one from `counter` when it is above zero.
+    fn take_one(counter: &AtomicU64) -> bool {
+        counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.forget_sessions();
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -118,8 +140,16 @@ impl FakeApi {
         if path.starts_with("/v2/") && !self.v2.load(Ordering::SeqCst) {
             return reply(404, "");
         }
+        let closed = reply(401, r#"{"error":"account_closed"}"#);
         match path {
+            "/v2/keys/register" if Self::take_one(&self.failing_registrations) => {
+                return reply(503, r#"{"error":"store_unavailable"}"#);
+            }
             "/v2/keys/register" => return self.register(request, seen),
+            "/v2/auth/login" if Self::take_one(&self.failing_logins) => {
+                return reply(503, r#"{"error":"store_unavailable"}"#);
+            }
+            "/v2/auth/login" if self.closed.load(Ordering::SeqCst) => return closed,
             "/v2/auth/login" => return self.login(request, seen),
             _ => {}
         }
@@ -127,6 +157,8 @@ impl FakeApi {
             if let Some(refusal) = self.refuse_session(request, path, session, header) {
                 return refusal;
             }
+        } else if seen.v1_signature && self.closed.load(Ordering::SeqCst) {
+            return closed;
         } else if seen.v1_signature && self.state.lock().unwrap().key_set.is_some() {
             return reply(401, r#"{"error":"update_required"}"#);
         }
@@ -551,4 +583,171 @@ async fn a_registered_account_believes_only_the_revocation_its_key_set_signed() 
         Err(DeviceRevocationError::Unsigned),
         "the address key authenticates nothing once the key set is registered"
     );
+}
+
+#[tokio::test]
+async fn a_closed_account_is_terminal_and_never_logs_in_again() {
+    let api = FakeApi::new(true);
+    let client = client(&api);
+    client.subscription().await.expect("served");
+    api.close();
+
+    let err = client.subscription().await.expect_err("the account moved");
+    assert!(matches!(err, ClientError::AccountClosed), "{err:?}");
+    let asked = api.seen().len();
+    let again = client.subscription().await.expect_err("still moved");
+
+    assert!(matches!(again, ClientError::AccountClosed), "{again:?}");
+    assert_eq!(
+        api.seen().len(),
+        asked,
+        "a closed account sends nothing more"
+    );
+}
+
+#[tokio::test]
+async fn an_older_build_of_a_closed_account_is_told_the_account_closed() {
+    let api = FakeApi::new(true);
+    client(&api).subscription().await.expect("registers");
+    api.close();
+
+    let err = older_client(&api)
+        .subscription()
+        .await
+        .expect_err("refused under /v1");
+
+    assert!(matches!(err, ClientError::AccountClosed), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_failed_renewal_logs_in_once_more_before_the_call() {
+    let api = FakeApi::new(true);
+    api.session_ttl
+        .store(SESSION_RENEW_MARGIN_SECS - 20, Ordering::SeqCst);
+    let client = client(&api);
+    client.subscription().await.expect("served");
+    api.failing_logins.store(1, Ordering::SeqCst);
+
+    client
+        .subscription()
+        .await
+        .expect("served under the second login");
+
+    let seen = api.seen();
+    assert_eq!(api.grants(), 2);
+    assert_eq!(
+        paths(&seen)[4..],
+        ["/v2/auth/login", "/v2/auth/login", "/v1/subscription"]
+    );
+    assert_ne!(seen[6].session, seen[3].session);
+}
+
+#[tokio::test]
+async fn a_renewal_failing_twice_keeps_the_session_that_still_runs() {
+    let api = FakeApi::new(true);
+    api.session_ttl
+        .store(SESSION_RENEW_MARGIN_SECS - 20, Ordering::SeqCst);
+    let client = client(&api);
+    client.subscription().await.expect("served");
+    api.failing_logins.store(2, Ordering::SeqCst);
+
+    client
+        .subscription()
+        .await
+        .expect("served under the session that has not ended");
+
+    let seen = api.seen();
+    assert_eq!(api.grants(), 1);
+    assert_eq!(
+        paths(&seen)[4..],
+        ["/v2/auth/login", "/v2/auth/login", "/v1/subscription"]
+    );
+    assert_eq!(seen[6].session, seen[3].session);
+}
+
+#[tokio::test]
+async fn a_login_failing_twice_with_no_running_session_fails_the_call() {
+    let api = FakeApi::new(true);
+    client(&api).subscription().await.expect("registers");
+    api.failing_logins.store(2, Ordering::SeqCst);
+    let before = api.seen().len();
+
+    let err = client(&api)
+        .subscription()
+        .await
+        .expect_err("no session to run under");
+
+    assert!(
+        matches!(err, ClientError::ServerStatus { status: 503, .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        paths(&api.seen())[before..],
+        ["/v2/auth/login", "/v2/auth/login"],
+        "one login more, not a loop"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_the_api_failed_is_retried_after_a_backoff_on_v1_meanwhile() {
+    let api = FakeApi::new(true);
+    api.failing_registrations.store(1, Ordering::SeqCst);
+    let client = client(&api);
+
+    client.subscription().await.expect("served under /v1");
+    client
+        .subscription()
+        .await
+        .expect("still /v1, no new attempt");
+    tokio::time::advance(std::time::Duration::from_secs(
+        warren_api::REGISTRATION_RETRY_FIRST_SECS,
+    ))
+    .await;
+    client.subscription().await.expect("served under a session");
+
+    let seen = api.seen();
+    assert_eq!(
+        paths(&seen),
+        [
+            "/v2/auth/login",
+            "/v2/keys/register",
+            "/v1/subscription",
+            "/v1/subscription",
+            "/v2/auth/login",
+            "/v2/keys/register",
+            "/v2/auth/login",
+            "/v1/subscription",
+        ]
+    );
+    assert!(seen[2].v1_signature && seen[3].v1_signature);
+    assert!(seen[7].session.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_failing_again_waits_twice_as_long() {
+    let api = FakeApi::new(true);
+    api.failing_registrations.store(2, Ordering::SeqCst);
+    let client = client(&api);
+    let first = std::time::Duration::from_secs(warren_api::REGISTRATION_RETRY_FIRST_SECS);
+
+    client.subscription().await.expect("served under /v1");
+    tokio::time::advance(first).await;
+    client
+        .subscription()
+        .await
+        .expect("second attempt fails, /v1");
+    tokio::time::advance(first).await;
+    client.subscription().await.expect("backing off, /v1");
+    tokio::time::advance(first).await;
+    client
+        .subscription()
+        .await
+        .expect("third attempt registers");
+
+    let registrations = paths(&api.seen())
+        .into_iter()
+        .filter(|path| *path == "/v2/keys/register")
+        .count();
+    assert_eq!(registrations, 3);
+    assert!(api.seen().last().unwrap().session.is_some());
 }

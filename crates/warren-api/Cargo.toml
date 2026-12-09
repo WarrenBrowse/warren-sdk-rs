@@ -98,7 +98,8 @@ marked-transport = [
 ]
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "sync"] }
+# `test-util`: the registration retry tests run on paused time.
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "sync", "time", "test-util"] }
 # A local TLS server that issues session tickets, for the reqwest transport's
 # no-resumption test.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

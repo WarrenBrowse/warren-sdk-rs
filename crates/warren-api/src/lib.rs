@@ -24,7 +24,10 @@ pub mod reqwest_transport;
 #[cfg(feature = "marked-transport")]
 pub mod marked_transport;
 
-pub use client::{ClientError, DEFAULT_CLIENT_LABEL, HEADER_CLIENT, WarrenApiClient};
+pub use client::{
+    ClientError, DEFAULT_CLIENT_LABEL, HEADER_CLIENT, REGISTRATION_RETRY_FIRST_SECS,
+    REGISTRATION_RETRY_MAX_SECS, WarrenApiClient,
+};
 pub use clock::ServerClock;
 pub use device::DeviceIdentity;
 pub use dto::{
