@@ -134,6 +134,12 @@ fn row() -> PolicyRow {
 }
 
 fn anchors(server: &SigningKey) -> FollowedAnchors {
+    anchors_in(server, Arc::new(InMemoryAnchorStore::default()))
+}
+
+/// The anchor of `warren/test/server` shipped at generation 1 under
+/// `server`, restored from `store` and kept there.
+fn anchors_in(server: &SigningKey, store: Arc<dyn AnchorStore>) -> FollowedAnchors {
     FollowedAnchors::new(
         FollowedAnchor::new(
             TrustAnchor::new(
@@ -148,7 +154,7 @@ fn anchors(server: &SigningKey) -> FollowedAnchors {
             row(),
         ),
         None,
-        Arc::new(InMemoryAnchorStore::default()),
+        store,
     )
 }
 
@@ -579,6 +585,104 @@ fn a_file_anchor_store_never_trades_its_chain_for_a_fork() {
 }
 
 #[test]
+fn a_kept_entry_with_damaged_signatures_is_repaired_and_no_copy_read_back_undoes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let (server, root) = ("warren/beta/server", "warren/beta/multihop_root");
+    let [s2, s3] = [2, 3].map(|g| statement(server, g - 1, g, u64::from(g)));
+    // The statement of `s3` under signatures no follower verifies.
+    let damaged = statement(server, 8, 3, 3);
+    assert_ne!(damaged, s3);
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&vec![chain_of(server, &[&s2, &damaged])]).unwrap(),
+    )
+    .unwrap();
+    // A process that read the damaged copy and holds it.
+    let holding = FileAnchorStore::new(&path).expect("opens");
+
+    // Another process's follower replayed up to generation 2, then
+    // verified the served chain from there.
+    FileAnchorStore::new(&path)
+        .expect("opens")
+        .store(&chain_of(server, &[&s2, &s3]));
+    assert_eq!(
+        FileAnchorStore::new(&path).expect("reopens").load(server),
+        Some(chain_of(server, &[&s2, &s3])),
+        "the entry a follower verified replaces the damaged one"
+    );
+
+    // The first process writes the file again, its own copies with it.
+    holding.store(&chain_of(root, &[&statement(root, 1, 2, 2)]));
+
+    assert_eq!(
+        FileAnchorStore::new(&path).expect("reopens").load(server),
+        Some(chain_of(server, &[&s2, &s3])),
+        "a copy read back never replaces signatures"
+    );
+}
+
+#[test]
+fn a_kept_statement_damaged_into_another_one_is_repaired_by_the_next_follower() {
+    use warrenguard_suite::signature::{SignedSuccession, SuccessionStatement};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let subject = "warren/test/server";
+    let [s2, s3] = [2, 3].map(|g| statement(subject, g - 1, g, u64::from(g)));
+    // The signatures of `s3` over another statement of generation 3: it
+    // decodes, and no key verifies it.
+    let signatures = SignedSuccession::decode(&hex::decode(&s3).unwrap())
+        .unwrap()
+        .signatures()
+        .encode()
+        .unwrap();
+    let other = SuccessionStatement {
+        subject: subject.as_bytes().to_vec(),
+        generation: 3,
+        keys: vec![AnchorKey {
+            key: composite(9).public_key().clone(),
+            purpose: KeyPurpose::Objects,
+        }],
+    }
+    .encode();
+    let mut damaged = vec![u8::try_from(other.len() & 0x7f).unwrap() | 0x80];
+    damaged.push(u8::try_from(other.len() >> 7).unwrap());
+    assert!(other.len() >> 14 == 0, "a two-byte length");
+    damaged.extend_from_slice(&other);
+    damaged.extend_from_slice(&signatures);
+    let damaged = hex::encode(damaged);
+    assert!(SignedSuccession::decode(&hex::decode(&damaged).unwrap()).is_ok());
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&vec![chain_of(subject, &[&s2, &damaged])]).unwrap(),
+    )
+    .unwrap();
+
+    let restarted = anchors_in(
+        &composite(1),
+        Arc::new(FileAnchorStore::new(&path).expect("opens")),
+    );
+    assert_eq!(
+        restarted.generation(warren_contract::product::Anchor::ServerKey),
+        Some(2)
+    );
+    assert!(
+        restarted
+            .apply_chain(
+                warren_contract::product::Anchor::ServerKey,
+                &chain_of(subject, &[&s2, &s3])
+            )
+            .advanced
+    );
+
+    assert_eq!(
+        FileAnchorStore::new(&path).expect("reopens").load(subject),
+        Some(chain_of(subject, &[&s2, &s3]))
+    );
+}
+
+#[test]
 fn an_anchor_store_whose_directory_is_missing_is_refused() {
     let dir = tempfile::tempdir().unwrap();
 
@@ -804,9 +908,10 @@ fn processes_marking_one_file_at_once_lose_no_mark() {
 fn a_marks_file_that_cannot_be_written_leaves_the_marks_to_the_process() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anchors");
-    // A directory where the marks file goes: no rename lands there.
-    std::fs::create_dir(dir.path().join("anchors.v3-seen")).unwrap();
     let store = FileAnchorStore::new(&path).expect("opens");
+    // A directory where the marks file goes, once the store is open: no
+    // rename lands there.
+    std::fs::create_dir(dir.path().join("anchors.v3-seen")).unwrap();
 
     store.store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
 
@@ -823,14 +928,53 @@ fn a_marks_file_that_cannot_be_written_leaves_the_marks_to_the_process() {
 }
 
 #[test]
-fn a_damaged_v3_marks_file_reads_as_no_mark() {
+fn a_v3_marks_file_that_does_not_parse_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anchors");
+    let marks = dir.path().join("anchors.v3-seen");
+    // Damaged, or of another shape: read as no mark, it would turn every
+    // sticky route back into one that falls back.
+    for damaged in ["not json", "{\"warren/beta/server\":\"/v3/exits\"}"] {
+        std::fs::write(&marks, damaged).unwrap();
+
+        let opened = FileAnchorStore::new(&path);
+
+        assert_eq!(
+            opened.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidData),
+            "{damaged}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marks).unwrap(),
+            damaged,
+            "left for whoever repairs it"
+        );
+    }
+}
+
+#[test]
+fn a_v3_marks_path_that_cannot_be_read_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("anchors.v3-seen")).unwrap();
+
+    assert!(FileAnchorStore::new(dir.path().join("anchors")).is_err());
+}
+
+#[test]
+fn the_v3_marks_read_at_open_hold_for_the_process_once_the_file_is_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    FileAnchorStore::new(&path)
+        .expect("opens")
+        .store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
+    let store = FileAnchorStore::new(&path).expect("reopens");
+
     std::fs::write(dir.path().join("anchors.v3-seen"), "not json").unwrap();
 
-    let store = FileAnchorStore::new(&path).expect("opens");
-
-    assert!(store.load_seen("warren/beta/server").is_empty());
+    assert_eq!(
+        store.load_seen("warren/beta/server"),
+        vec!["/v3/exits".to_owned()]
+    );
 }
 
 #[test]

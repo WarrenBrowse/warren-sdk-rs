@@ -11,10 +11,12 @@
 //! keeps the `/v3` routes a document was verified from, whose later `404`
 //! is a refusal (`warren_contract::v3_read::read_v3_sticky`).
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use warren_contract::envelope::EnvelopeTrust;
+use warren_contract::envelope::{EnvelopeTrust, MAX_ENVELOPE_LEN};
 use warren_contract::product::{Anchor, AnchorSuccessionChain, Environment};
 use warren_contract::v3_read::{Followed, FollowedAnchor, V3Seen};
 use warren_discovery_core::DirectoryTrustV3;
@@ -31,23 +33,42 @@ use warrenguard_suite::signature::{KeyPurpose, SignedSuccession, SuccessionState
 pub trait AnchorStore: Send + Sync {
     /// The statements kept for the anchor named `subject`, if any.
     fn load(&self, subject: &str) -> Option<AnchorSuccessionChain>;
-    /// Keeps `reached` for its subject, in place of what was kept before
-    /// only when `reached` goes further, never for a fork of it, and with
-    /// the kept statements below it that lead up to it ([`keep_reached`]). A store that cannot write keeps the process
-    /// going: the anchor then starts from its shipped generation at the
-    /// next start and follows the served chain again. Called only when an
-    /// anchor advanced, with the anchors released, so two calls of one
-    /// subject may come in either order: the rule above keeps the further
-    /// chain. Called on the thread of the read that advanced the anchor: a
+    /// Joins `reached`, the chain a follower verified, to what was kept
+    /// for its subject: every generation either one claims, the entries of
+    /// `reached` at the generations both claim, and nothing for a fork of
+    /// the kept chain ([`keep_reached`]). A store that cannot write keeps
+    /// the process going: the anchor then starts from its shipped
+    /// generation at the next start and follows the served chain again.
+    /// Called only when an anchor advanced, with the anchors released, so
+    /// two calls of one subject may come in either order: the join keeps
+    /// both. Called on the thread of the read that advanced the anchor: a
     /// store that waits (for another process, for the disk) holds that
     /// thread, and on a current-thread runtime every task with it.
     fn store(&self, reached: &AnchorSuccessionChain);
+
+    /// [`Self::store`], with `verifies` to tell a kept entry that conflicts
+    /// with `reached` and verifies (a fork, refused) from one that was
+    /// damaged (which yields to `reached`): [`keep_verified`].
+    /// [`FollowedAnchors`] calls this one, answering with the follower that
+    /// verified `reached`. The default ignores `verifies` and calls
+    /// [`Self::store`]: a store whose `store` follows [`keep_reached`] then
+    /// refuses both as a fork.
+    fn store_verified(
+        &self,
+        reached: &AnchorSuccessionChain,
+        verifies: &dyn Fn(&AnchorSuccessionChain) -> bool,
+    ) {
+        let _ = verifies;
+        self.store(reached);
+    }
 
     /// The `/v3` routes this client verified a document from
     /// (`warren_contract::v3_read::V3Seen::persisted`), kept for the API
     /// whose server anchor is named `scope`: one set per environment. A
     /// `404` on one of them is a refusal, never a read of the legacy route.
-    /// A set that cannot be read is no set. No default: a store that keeps
+    /// What a set that cannot be read gives is each store's to say: the
+    /// SDK's file store refuses to open on one, since read as no set it
+    /// would give the legacy reads back. No default: a store that keeps
     /// nothing gives a restarted client its legacy reads back, so every
     /// store says how long its marks live.
     fn load_seen(&self, scope: &str) -> Vec<String>;
@@ -80,163 +101,245 @@ pub fn keep_seen(
     true
 }
 
-/// Keeps in `kept` the chain of the subject of `reached` when `reached`
-/// goes further than the chain kept for that subject (the first one kept
-/// for it). `reached` is a chain a follower verified
-/// (`FollowedAnchor::persisted`), or a copy a store merges back in, which
-/// may be damaged. `true` when `kept` changed. The rule of every
-/// [`AnchorStore`] of this crate and of the SDK.
+/// Joins `reached`, a chain a follower verified
+/// (`FollowedAnchor::persisted`), to the chain `kept` holds for its
+/// subject. `true` when `kept` changed. The rule of every [`AnchorStore`]
+/// of this crate and of the SDK. A store handed a way to verify a kept
+/// entry joins with [`keep_verified`]; one that merges back a copy it read
+/// and could not verify joins it with [`keep_read_back`].
 ///
 /// What a chain claims. An entry claims the generation its statement
 /// establishes, with the statement bytes its signatures cover. An entry
 /// claims nothing when it is not hex (either case), when it does not
 /// decode as a signed succession statement whose statement decodes too, or
 /// when that statement's subject is not the UTF-8 bytes of the chain's
-/// subject. A chain claims the run of
-/// its entries from the first one, each claiming the generation after the
-/// one before it. The run stops at the first entry that claims nothing or
-/// breaks that sequence, and a chain with entries past its run is damaged.
-/// A follower's own chain is never damaged; a copy read back from a file
-/// may be.
+/// subject. A chain claims its entries from the first one, each at a
+/// generation above the one before it, next to it or past a gap. The
+/// claims stop at the first entry that claims nothing or does not rise,
+/// and at the first entry that takes the hex read past
+/// `MAX_ENVELOPE_LEN`, the most a succession route serves: the entries
+/// from there on are damage, dropped by the next join of that subject that
+/// is not refused, which then returns `true` even when it adds no claim.
+/// Claims are looked up by generation, so a forged chain costs one pass
+/// over that much hex at most.
 ///
-/// When `reached` goes further. Its run is not empty, every generation
-/// both runs claim carries the same statement bytes (signatures aside, so
-/// the same statement under other signatures agrees), and one of these
-/// holds:
+/// The join. When both chains carry the same statement bytes at every
+/// generation they both claim, the kept chain becomes every generation
+/// either one claims, in rising order, so a store drops no generation it
+/// held. At a generation both claim, the entry of `reached` takes the
+/// place of the kept one: the same statement, under signatures a follower
+/// verified. A kept entry whose signatures were damaged stops each restart
+/// one generation below it only until a follower verifies that generation
+/// again. A chain that starts lower, or one past a gap, adds its
+/// generations to the kept ones: a follower keeps only the statements
+/// above the generation its build ships, so builds that ship different
+/// generations keep different parts of one chain, and one store serves
+/// them all. A follower replays a kept chain up to its first gap, and
+/// follows the served chain from there. Chains that share no generation
+/// are joined with nothing to compare. A subject with no chain kept takes
+/// `reached` as it is.
 ///
-/// - the kept run is empty;
-/// - the run of `reached` ends at a higher generation than the kept run;
-/// - both runs end at the same generation, and the run of `reached`
-///   starts at a lower one, or the kept chain is damaged.
+/// Another statement at a generation both claim. The kept entry there
+/// either verifies or was damaged: its signatures cover its statement, so
+/// a statement damaged into another one verifies under no key. A kept
+/// entry verifies when the follower that verified `reached` replays it
+/// after the entries of `reached` below its generation. That follower
+/// judges it only when the kept chain holds the generation before it with
+/// the statement `reached` holds there, or when it is the first generation
+/// of `reached` (the one after the generation the follower's build ships).
+/// Otherwise the kept entry may come from a build whose history the
+/// follower does not hold, or be damage past a gap: the follower cannot
+/// tell the two apart, and the entry counts as verified. [`keep_verified`] asks its
+/// caller, once per join at most, at the first such generation;
+/// `keep_reached` has no follower to ask, and counts every kept entry as
+/// verified.
 ///
-/// What is kept then: the run of `reached`, preceded by the entries of the
-/// kept run below its first generation when they lead up to it with no
-/// gap. A follower keeps only the statements above the generation its
-/// build ships, so builds that ship different generations keep different
-/// starts of one chain, and one store serves them all this way. A subject
-/// with no chain kept takes `reached` as it is.
-///
-/// Anything else leaves the kept chain as it is: a chain behind the kept
-/// generation, one at it that starts no lower while the kept chain is
-/// undamaged, and a fork (another statement at a generation both runs
-/// claim), however far it goes. A chain that shares no generation with the
-/// kept run is taken when it goes higher, with nothing to compare: a build
-/// that ships a generation above the kept one. So a store only ever moves
-/// an anchor forward, also when a follower whose kept copy could not be
-/// read is served a fork, and two followers of one subject sharing a
-/// store never move it back.
-///
-/// A kept entry whose signatures are damaged while its statement decodes
-/// intact, or whose statement was damaged into another one of the same
-/// generation, still claims that generation: at every start a follower
-/// holds the generation before it, and follows the served chain again,
-/// until a chain ending above the kept one is stored.
+/// - A kept entry that was damaged yields: from its generation on, the
+///   entry of `reached` takes the place of the kept one at every
+///   generation both claim, and the kept entries above `reached` stay. A
+///   restart stops one generation below it only until a follower that can
+///   judge it verifies that generation again. A statement damaged into a
+///   later generation, past a gap, waits for a build that ships the
+///   generation before it.
+/// - A kept entry that verifies, or that the follower cannot judge, makes
+///   a fork, refused by choice: the kept chain stays as it is, however far
+///   `reached` goes. Two statements of one generation that both verify
+///   need the key of the generation before it to sign both, so a judged
+///   kept entry that verifies means a retired key was compromised, and a
+///   store cannot tell which side the API follows: it keeps the chain it
+///   held first. An entry the follower cannot judge is kept for the same
+///   reason, whether another build verified it or it is damage. A follower
+///   served the other side holds it for its process, and replays the kept
+///   chain at its next start. The way out of a fork is a build that ships
+///   a generation above it, whose followers keep only statements past the
+///   fork, or the removal of the store's file while no process holds a
+///   copy of it, after which the next chain a follower verifies is kept.
 pub fn keep_reached(
     kept: &mut Vec<AnchorSuccessionChain>,
     reached: &AnchorSuccessionChain,
 ) -> bool {
-    let further = match kept.iter().find(|chain| chain.subject == reached.subject) {
-        None => Some(reached.clone()),
-        Some(chain) => further_chain(chain, reached).filter(|further| further != chain),
+    join_kept(kept, reached, Tie::Joined, None)
+}
+
+/// [`keep_reached`], with `verifies` telling a kept entry that verifies
+/// from one that was damaged: `verifies(candidate)` is whether the
+/// follower that verified `reached` replays every entry of `candidate`,
+/// which holds the entries of `reached` below the first generation where
+/// the kept chain carries another statement, then the kept entry there.
+/// `true` when `kept` changed.
+pub fn keep_verified(
+    kept: &mut Vec<AnchorSuccessionChain>,
+    reached: &AnchorSuccessionChain,
+    verifies: &dyn Fn(&AnchorSuccessionChain) -> bool,
+) -> bool {
+    join_kept(kept, reached, Tie::Joined, Some(verifies))
+}
+
+/// Joins `copy`, a chain a store read back and could not verify (its file
+/// as another process left it, the chains it holds in memory), to the
+/// chain `kept` holds for its subject, under the rule of [`keep_reached`]
+/// but one: at a generation both claim with the same statement, the kept
+/// entry stays, so a copy never replaces signatures a follower verified.
+/// Another statement there is refused, as a fork. `true` when `kept`
+/// changed.
+pub fn keep_read_back(kept: &mut Vec<AnchorSuccessionChain>, copy: &AnchorSuccessionChain) -> bool {
+    join_kept(kept, copy, Tie::Kept, None)
+}
+
+/// The entry a generation both chains claim with one statement keeps
+/// ([`keep_reached`], [`keep_read_back`]).
+#[derive(Clone, Copy)]
+enum Tie {
+    Kept,
+    Joined,
+}
+
+/// Whether a follower replays every entry of a chain ([`keep_verified`]).
+type Verifies<'a> = &'a dyn Fn(&AnchorSuccessionChain) -> bool;
+
+fn join_kept(
+    kept: &mut Vec<AnchorSuccessionChain>,
+    joined: &AnchorSuccessionChain,
+    tie: Tie,
+    verifies: Option<Verifies<'_>>,
+) -> bool {
+    let changed = match kept.iter().find(|chain| chain.subject == joined.subject) {
+        None => Some(joined.clone()),
+        Some(chain) => join(chain, joined, tie, verifies).filter(|changed| changed != chain),
     };
-    let Some(further) = further else {
+    let Some(changed) = changed else {
         return false;
     };
-    kept.retain(|chain| chain.subject != reached.subject);
-    kept.push(further);
+    kept.retain(|chain| chain.subject != joined.subject);
+    kept.push(changed);
     true
 }
 
-/// The run of claims of a chain ([`keep_reached`]): each claim's
-/// generation, signed statement bytes and entry, and whether entries lie
-/// past the run.
-struct Run<'a> {
-    claims: Vec<(u64, Vec<u8>, &'a String)>,
-    damaged: bool,
+/// What one entry of a chain claims ([`keep_reached`]): the signed
+/// statement bytes of its generation, and the entry.
+#[derive(Clone)]
+struct Claim<'a> {
+    statement: Vec<u8>,
+    entry: &'a String,
 }
 
-impl<'a> Run<'a> {
-    /// Unverified: the store keeps what followers verified, and only
-    /// compares it.
-    fn of(chain: &'a AnchorSuccessionChain) -> Self {
-        let claim = |entry: &String| {
-            let signed = SignedSuccession::decode(&hex::decode(entry).ok()?).ok()?;
-            let statement = SuccessionStatement::decode(signed.statement_bytes()).ok()?;
-            (statement.subject == chain.subject.as_bytes())
-                .then(|| (statement.generation, signed.statement_bytes().to_vec()))
+/// The claims of `chain` by generation ([`keep_reached`]). Unverified: the
+/// store keeps what followers verified, and only compares it.
+fn claims_of(chain: &AnchorSuccessionChain) -> BTreeMap<u64, Claim<'_>> {
+    let claim = |entry: &String| {
+        let signed = SignedSuccession::decode(&hex::decode(entry).ok()?).ok()?;
+        let statement = SuccessionStatement::decode(signed.statement_bytes()).ok()?;
+        (statement.subject == chain.subject.as_bytes())
+            .then(|| (statement.generation, signed.statement_bytes().to_vec()))
+    };
+    let mut claims = BTreeMap::new();
+    let mut read = 0_usize;
+    for entry in &chain.statements_hex {
+        read = read.saturating_add(entry.len());
+        if read > MAX_ENVELOPE_LEN {
+            break;
+        }
+        let Some((generation, statement)) = claim(entry) else {
+            break;
         };
-        let mut run = Self {
-            claims: Vec::new(),
-            damaged: false,
-        };
-        for entry in &chain.statements_hex {
-            let next = run
-                .claims
-                .last()
-                .map(|(generation, _, _)| generation.checked_add(1));
-            match claim(entry) {
-                Some((generation, statement))
-                    if !run.damaged && next.is_none_or(|next| next == Some(generation)) =>
-                {
-                    run.claims.push((generation, statement, entry));
+        if claims
+            .last_key_value()
+            .is_some_and(|(before, _)| *before >= generation)
+        {
+            break;
+        }
+        claims.insert(generation, Claim { statement, entry });
+    }
+    claims
+}
+
+/// The chain a store keeps in place of `kept` once `joined`, a chain of
+/// the same subject, is joined to it; `None` for a fork
+/// ([`keep_reached`]).
+fn join(
+    kept: &AnchorSuccessionChain,
+    joined: &AnchorSuccessionChain,
+    tie: Tie,
+    verifies: Option<Verifies<'_>>,
+) -> Option<AnchorSuccessionChain> {
+    let kept_claims = claims_of(kept);
+    let mut claims = kept_claims.clone();
+    let joined_claims = claims_of(joined);
+    let joined_lowest = joined_claims.first_key_value().map(|(lowest, _)| *lowest);
+    // Set at the first kept entry found damaged: from there on, the joined
+    // chain is the record.
+    let mut damaged = false;
+    for (generation, claim) in &joined_claims {
+        match claims.entry(*generation) {
+            Entry::Vacant(slot) => {
+                slot.insert(claim.clone());
+            }
+            Entry::Occupied(mut slot) => {
+                let other = slot.get().statement != claim.statement;
+                if other && !damaged {
+                    // The follower judges the kept entry from its own
+                    // history: the kept chain must hold the generation
+                    // before it as the joined chain does, or that
+                    // generation must be the one the follower's build
+                    // ships. Otherwise the kept entry came from a build
+                    // whose history the follower does not hold, and counts
+                    // as verified.
+                    let before = generation.checked_sub(1);
+                    let judged = joined_lowest == Some(*generation)
+                        || before.is_some_and(|before| {
+                            kept_claims.get(&before).is_some_and(|kept| {
+                                joined_claims
+                                    .get(&before)
+                                    .is_some_and(|joined| joined.statement == kept.statement)
+                            })
+                        });
+                    if !judged {
+                        return None;
+                    }
+                    let candidate = AnchorSuccessionChain {
+                        subject: joined.subject.clone(),
+                        statements_hex: joined_claims
+                            .range(..*generation)
+                            .map(|(_, below)| below.entry.clone())
+                            .chain(std::iter::once(slot.get().entry.clone()))
+                            .collect(),
+                    };
+                    if verifies.is_none_or(|verifies| verifies(&candidate)) {
+                        return None;
+                    }
+                    damaged = true;
                 }
-                _ => run.damaged = true,
+                if other || matches!(tie, Tie::Joined) {
+                    slot.insert(claim.clone());
+                }
             }
         }
-        run
     }
-
-    fn lowest(&self) -> Option<u64> {
-        self.claims.first().map(|(generation, _, _)| *generation)
-    }
-
-    fn highest(&self) -> Option<u64> {
-        self.claims.last().map(|(generation, _, _)| *generation)
-    }
-}
-
-/// The chain a store keeps in place of `kept` for `reached`, a chain of the
-/// same subject, `None` when `reached` does not go further
-/// ([`keep_reached`]).
-fn further_chain(
-    kept: &AnchorSuccessionChain,
-    reached: &AnchorSuccessionChain,
-) -> Option<AnchorSuccessionChain> {
-    let (kept_run, reached_run) = (Run::of(kept), Run::of(reached));
-    let (reached_lowest, reached_highest) = (reached_run.lowest()?, reached_run.highest()?);
-    let further = match (kept_run.lowest(), kept_run.highest()) {
-        (Some(kept_lowest), Some(kept_highest)) => {
-            reached_highest > kept_highest
-                || (reached_highest == kept_highest
-                    && (reached_lowest < kept_lowest || kept_run.damaged))
-        }
-        _ => true,
-    };
-    let agrees = kept_run.claims.iter().all(|(generation, statement, _)| {
-        reached_run
-            .claims
-            .iter()
-            .filter(|(named, _, _)| named == generation)
-            .all(|(_, other, _)| other == statement)
-    });
-    if !further || !agrees {
-        return None;
-    }
-    let below: Vec<_> = kept_run
-        .claims
-        .iter()
-        .take_while(|(generation, _, _)| *generation < reached_lowest)
-        .collect();
-    let leads_up = below
-        .last()
-        .is_some_and(|(generation, _, _)| generation.checked_add(1) == Some(reached_lowest));
-    let below = if leads_up { below } else { Vec::new() };
     Some(AnchorSuccessionChain {
-        subject: reached.subject.clone(),
-        statements_hex: below
-            .into_iter()
-            .chain(&reached_run.claims)
-            .map(|(_, _, entry)| (*entry).clone())
+        subject: kept.subject.clone(),
+        statements_hex: claims
+            .into_values()
+            .map(|claim| claim.entry.clone())
             .collect(),
     })
 }
@@ -266,6 +369,18 @@ impl AnchorStore for InMemoryAnchorStore {
         );
     }
 
+    fn store_verified(
+        &self,
+        reached: &AnchorSuccessionChain,
+        verifies: &dyn Fn(&AnchorSuccessionChain) -> bool,
+    ) {
+        keep_verified(
+            &mut self.chains.lock().unwrap_or_else(PoisonError::into_inner),
+            reached,
+            verifies,
+        );
+    }
+
     fn load_seen(&self, scope: &str) -> Vec<String> {
         self.seen
             .lock()
@@ -292,6 +407,10 @@ pub struct FollowedAnchors(Arc<Inner>);
 
 struct Inner {
     held: Mutex<Held>,
+    /// The anchors as the build ships them, before anything kept was
+    /// replayed: what tells the store a kept entry that verifies from one
+    /// that was damaged ([`AnchorStore::store_verified`]).
+    shipped: Held,
     store: Arc<dyn AnchorStore>,
     /// `false` for a trust handed as is ([`FollowedAnchors::held`]): its
     /// succession is never fetched.
@@ -360,6 +479,10 @@ impl FollowedAnchors {
         mut root: Option<FollowedAnchor>,
         store: Arc<dyn AnchorStore>,
     ) -> Self {
+        let shipped = Held {
+            server: server.clone(),
+            root: root.clone(),
+        };
         for followed in std::iter::once(&mut server).chain(root.as_mut()) {
             // A kept copy that fails its replay keeps the generations
             // verified before the refused statement, and the next fetch of
@@ -373,6 +496,7 @@ impl FollowedAnchors {
         seen.restore(&store.load_seen(&seen_scope));
         Self(Arc::new(Inner {
             held: Mutex::new(Held { server, root }),
+            shipped,
             store,
             follows: true,
             started: AtomicBool::new(false),
@@ -396,15 +520,19 @@ impl FollowedAnchors {
     pub fn held_with_store(trust: DirectoryTrustV3, store: Arc<dyn AnchorStore>) -> Self {
         let unfollowed =
             |trust: EnvelopeTrust| FollowedAnchor::new(trust.anchor, trust.row.clone(), trust.row);
-        let server = unfollowed(trust.server);
-        let seen_scope = server.persisted().subject;
+        let held = Held {
+            server: unfollowed(trust.server),
+            root: Some(unfollowed(trust.root)),
+        };
+        let seen_scope = held.server.persisted().subject;
         let mut seen = V3Seen::new();
         seen.restore(&store.load_seen(&seen_scope));
         Self(Arc::new(Inner {
-            held: Mutex::new(Held {
-                server,
-                root: Some(unfollowed(trust.root)),
-            }),
+            shipped: Held {
+                server: held.server.clone(),
+                root: held.root.clone(),
+            },
+            held: Mutex::new(held),
             store,
             follows: false,
             started: AtomicBool::new(true),
@@ -497,11 +625,23 @@ impl FollowedAnchors {
         };
         // With the anchors released: a store waiting on another process
         // holds up no reader here. Two readers advancing at once may hand
-        // the store their chains in either order; a store only trades a
-        // chain for one that goes further along it (`keep_reached`), so
-        // the further stays.
-        if let Some(reached) = reached {
-            self.0.store.store(&reached);
+        // the store their chains in either order; a store joins them and
+        // drops no generation it holds (`keep_reached`), so the further
+        // stays. A kept entry that conflicts with the chain reached is
+        // replayed from the shipped anchor, after the chain reached below
+        // it: one that verifies is a fork, one that does not was damaged.
+        let shipped = match anchor {
+            Anchor::ServerKey => Some(&self.0.shipped.server),
+            Anchor::MultihopRoot => self.0.shipped.root.as_ref(),
+            _ => None,
+        };
+        if let (Some(reached), Some(shipped)) = (reached, shipped) {
+            let verifies = |candidate: &AnchorSuccessionChain| {
+                let mut probe = shipped.clone();
+                let _ = probe.restore(candidate);
+                probe.persisted().statements_hex.len() == candidate.statements_hex.len()
+            };
+            self.0.store.store_verified(&reached, &verifies);
         }
         followed
     }

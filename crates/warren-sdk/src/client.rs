@@ -455,9 +455,14 @@ impl WarrenClientBuilder {
     /// fails with [`ClientError::NotSubscribed`](warren_api::ClientError::NotSubscribed)
     /// when the issuer found the account without a subscription (fatal, see
     /// [`WarrenClient::not_subscribed`]), with
-    /// [`ClientError::DeviceLimitReached`](warren_api::ClientError::DeviceLimitReached)
+    /// [`ClientError::DeviceRevoked`](warren_api::ClientError::DeviceRevoked),
+    /// [`ClientError::DeviceLimitReached`](warren_api::ClientError::DeviceLimitReached),
+    /// [`ClientError::Banned`](warren_api::ClientError::Banned)
     /// or [`ClientError::ClockSkew`](warren_api::ClientError::ClockSkew) when
-    /// the issuer refused for those, and otherwise with
+    /// the issuer refused for those, with
+    /// [`ClientError::DocumentRefused`](warren_api::ClientError::DocumentRefused)
+    /// or [`ClientError::DocumentWithdrawn`](warren_api::ClientError::DocumentWithdrawn)
+    /// when the refresh stopped on the issuer directory, and otherwise with
     /// [`MultihopError::NoSessionToken`](warren_transport::MultihopError::NoSessionToken),
     /// which a supervised datapath retries. A client with no token source at
     /// all (an identity without a seed and no blinding key) never sets up a

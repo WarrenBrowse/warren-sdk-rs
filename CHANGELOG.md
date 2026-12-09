@@ -114,23 +114,63 @@ the pre-release `0.0.x` line.
   so its own stay. `FollowedAnchors` hands the store a chain with its
   anchors released, so a store waiting on another process holds up no
   reader.
-- `keep_reached`, the rule of every anchor store, replaces the chain kept
-  for a subject only with one that goes further along it, and compares
-  chains by generation instead of by position. A chain claims the run of
-  its entries from the first one, each decoding to the statement of the
-  generation after the one before; an entry that does not decode, names
-  another subject or breaks the sequence ends the run, and the chain is
-  then damaged. The new chain goes further when every generation both
-  runs claim carries the same statement bytes (signatures aside) and its
-  run ends higher, or ends at the same generation while starting lower
-  or while the kept chain is damaged. The store then keeps the new run
-  preceded by the kept statements below it that lead up to it, so builds
-  that ship different generations, and so keep different starts of one
-  chain, share one store. A chain at or behind the kept generation, and a
-  fork (another statement at a generation both claim, however far it
-  goes), leave the kept chain as it is. A follower whose kept copy could
-  not be read and that was served a fork no longer overwrites the chain
-  another process kept.
+- `keep_reached`, the rule of every anchor store, joins the chain a
+  follower verified to the chain kept for its subject, and compares chains
+  by generation instead of by position. A chain claims its entries from
+  the first one, each decoding to a statement of a generation above the
+  one before, next to it or past a gap; an entry that does not decode,
+  names another subject or does not rise ends the claims. When both
+  chains carry the same statement bytes at every generation they both
+  claim, the store keeps every generation either one claims: a chain that
+  starts lower, or one past a gap, adds its generations and drops none of
+  the kept ones, so builds that ship different generations, and so keep
+  different parts of one chain, share one store. At a generation both
+  claim, the entry the follower verified replaces the kept one, so a kept
+  entry with damaged signatures no longer stops every restart one
+  generation below it. Another statement at a generation both claim is
+  checked once: the kept entry there is replayed from the shipped anchor
+  after the chain reached below it (`keep_verified`). `FollowedAnchors`
+  hands that check to the new `AnchorStore::store_verified`, which
+  `InMemoryAnchorStore` and `FileAnchorStore` implement with
+  `keep_verified`; its default calls `store`. The follower judges a kept
+  entry only when the kept chain holds the generation before it as the
+  chain reached does, or when it is the first generation of the chain
+  reached; an entry from a build whose history it does not hold counts as
+  verified. A kept entry that does not verify was damaged, a statement
+  damaged into another one included, and yields to the chain reached from
+  there on. A kept entry that verifies, or that the follower cannot judge,
+  makes a fork, which leaves the kept chain as it is, however far the
+  other goes, by choice: it needs a compromised
+  retired key, the store cannot tell which side the API follows, and it
+  keeps the chain its followers verified first. The way out is a build
+  that ships a generation above the fork, or the removal of the anchors
+  file while no process holds a copy of it. A follower whose kept copy could not be read and that was served
+  a fork no longer overwrites the chain another process kept.
+  `keep_reached`, with no follower to ask, counts every kept entry as
+  verified. `keep_read_back` joins a copy a store read back and could not
+  verify under the same rule, except that it never replaces an entry's
+  signatures and refuses every other statement; `FileAnchorStore` joins
+  the chains it holds in memory that way. Claims are looked up by
+  generation, and a chain claims no more hex than `MAX_ENVELOPE_LEN`, the
+  most a succession route serves, so a forged store file costs one bounded
+  pass instead of a quadratic one.
+- `FileAnchorStore::new` refuses a `<path>.v3-seen` that cannot be read,
+  or that does not parse (`std::io::ErrorKind::InvalidData`, the file left
+  as it is), as it refuses a chain file it cannot read: a marks file read
+  as no mark would turn every sticky `/v3` route back into one that falls
+  back to the legacy route. The marks read at open hold for the process,
+  also when the file is damaged afterwards. `warren-sdk-ffi` names
+  `anchors.v3-seen` in the `FfiError::Client` message of that refusal, so
+  a host can deal with that file alone.
+- `FileGenerationStore` and `FileServerKeyStore` write whole, through a
+  side file synced before its rename, under an advisory lock on
+  `<path>.lock`, and remove the side files a writer that died left, as
+  `FileAnchorStore` does. Each write starts from the file as it is:
+  processes sharing a state directory never lower each other's floor in
+  the file (a process adopts a higher one at its next store), and of two
+  that learn a server pin at once the first one kept is the pin of both.
+  A floor or pin file that exists but cannot be read is never written
+  over. No lock file of these stores is opened through a link on Unix.
 - `FileAnchorStore::new` refuses a store whose directory does not take a
   new file (missing, read-only): its `/v3` marks would last for the
   process only, and a restarted client would take a forged `404` for a

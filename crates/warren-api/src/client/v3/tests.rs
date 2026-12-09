@@ -906,11 +906,290 @@ fn a_chain_that_starts_at_a_later_shipped_generation_moves_the_kept_one_forward(
     assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4, &s5])));
 
     // A build that ships generation 3 next to a store left at generation
-    // 2: nothing kept leads up to its chain.
-    let store = InMemoryAnchorStore::default();
+    // 2 by a build that ships generation 1: the store keeps both chains,
+    // across the gap between them.
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
     store.store(&kept(&[&s2]));
     store.store(&kept(&[&s4, &s5]));
-    assert_eq!(store.load(SUBJECT), Some(kept(&[&s4, &s5])));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s4, &s5])));
+    // The older build replays up to the gap, and its next chain fills it.
+    let older = anchors_with(&key(1), store.clone());
+    assert_eq!(older.generation(Anchor::ServerKey), Some(2));
+    assert!(
+        older
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &s3, &s4, &s5]))
+            .advanced
+    );
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4, &s5])));
+}
+
+#[test]
+fn a_chain_that_starts_lower_joins_the_kept_one_and_drops_none_of_it() {
+    let store = InMemoryAnchorStore::default();
+    let [s2, s3, s4, s5] = served_chain();
+    // Kept by a build that ships generation 2, at generation 5.
+    store.store(&kept(&[&s3, &s4, &s5]));
+
+    // An older build, sharing the store, that reached generation 3 only.
+    store.store(&kept(&[&s2, &s3]));
+
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4, &s5])));
+}
+
+#[test]
+fn a_kept_entry_whose_signatures_were_damaged_holds_one_restart_back_only() {
+    let [s2, s3, _, _] = served_chain();
+    // The statement of `s3` under signatures no follower verifies.
+    let damaged = statement(&key(8), &key(3), 3);
+    assert_ne!(damaged, s3);
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    store.store(&kept(&[&s2, &damaged]));
+
+    // A restart replays up to the damaged entry, then verifies the served
+    // chain from there.
+    let restarted = anchors_with(&key(1), store.clone());
+    assert_eq!(restarted.generation(Anchor::ServerKey), Some(2));
+    assert!(
+        restarted
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &s3]))
+            .advanced
+    );
+
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3])));
+    assert_eq!(
+        anchors_with(&key(1), store).generation(Anchor::ServerKey),
+        Some(3),
+        "the next restart holds the generation reached"
+    );
+}
+
+#[test]
+fn a_copy_read_back_joins_the_kept_chain_and_never_replaces_its_signatures() {
+    use crate::followed::keep_read_back;
+
+    let [s2, s3, s4, _] = served_chain();
+    let damaged = statement(&key(8), &key(3), 3);
+    let mut chains = vec![kept(&[&s2, &s3])];
+
+    assert!(!keep_read_back(&mut chains, &kept(&[&s2, &damaged])));
+    assert!(keep_read_back(&mut chains, &kept(&[&damaged, &s4])));
+    assert_eq!(chains, vec![kept(&[&s2, &s3, &s4])]);
+    // A fork read back is refused as a fork reached is.
+    let forked = statement(&key(2), &key(9), 3);
+    assert!(!keep_read_back(&mut chains, &kept(&[&s2, &forked])));
+    assert_eq!(chains, vec![kept(&[&s2, &s3, &s4])]);
+}
+
+/// `statement` and `signatures` as one entry of a kept chain, in hex.
+fn entry_of(statement: &[u8], signatures: &[u8]) -> String {
+    // The statement as a length-prefixed byte string (a LEB128 length),
+    // then the signature set.
+    let mut bytes = Vec::new();
+    let mut length = statement.len();
+    while length >= 0x80 {
+        bytes.push(u8::try_from(length & 0x7f).unwrap() | 0x80);
+        length >>= 7;
+    }
+    bytes.push(u8::try_from(length).unwrap());
+    bytes.extend_from_slice(statement);
+    bytes.extend_from_slice(signatures);
+    hex::encode(bytes)
+}
+
+/// `signed` damaged into another statement of `generation`, held by
+/// `next`: it still decodes, under signatures that cover the statement it
+/// was.
+fn damaged_into(signed: &str, next: &SigningKey, generation: u64) -> String {
+    let signatures = SignedSuccession::decode(&hex::decode(signed).unwrap())
+        .unwrap()
+        .signatures()
+        .encode()
+        .unwrap();
+    let statement = SuccessionStatement {
+        subject: SUBJECT.as_bytes().to_vec(),
+        generation,
+        keys: vec![signs_objects(next)],
+    };
+    entry_of(&statement.encode(), &signatures)
+}
+
+#[test]
+fn a_kept_statement_damaged_into_another_one_yields_to_the_chain_a_follower_verified() {
+    let [s2, s3, s4, _] = served_chain();
+    let damaged = damaged_into(&s3, &key(9), 3);
+    assert!(SignedSuccession::decode(&hex::decode(&damaged).unwrap()).is_ok());
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    store.store(&kept(&[&s2, &damaged]));
+    assert_eq!(
+        store.load(SUBJECT),
+        Some(kept(&[&s2, &damaged])),
+        "a subject with nothing kept takes the chain as it is"
+    );
+
+    // A restart replays up to the damaged entry, then verifies the served
+    // chain from there.
+    let restarted = anchors_with(&key(1), store.clone());
+    assert_eq!(restarted.generation(Anchor::ServerKey), Some(2));
+    assert!(
+        restarted
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &s3, &s4]))
+            .advanced
+    );
+
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4])));
+    assert_eq!(
+        anchors_with(&key(1), store).generation(Anchor::ServerKey),
+        Some(4)
+    );
+}
+
+#[test]
+fn a_fork_a_follower_verified_never_replaces_a_kept_chain_that_verifies() {
+    let [s2, s3, _, _] = served_chain();
+    let (f3, f4) = (
+        statement(&key(2), &key(9), 3),
+        statement(&key(9), &key(10), 4),
+    );
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    // A follower that started before anything was kept.
+    let early = anchors_with(&key(1), store.clone());
+    // Another one keeps the chain the API serves.
+    assert!(
+        anchors_with(&key(1), store.clone())
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &s3]))
+            .advanced
+    );
+
+    // The first one is served a fork, further than the kept chain.
+    assert!(
+        early
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &f3, &f4]))
+            .advanced
+    );
+
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3])));
+}
+
+/// The anchor a build ships at `generation` under `key`, restored from
+/// `store` and kept there.
+fn shipped_at(generation: u64, key: &SigningKey, store: Arc<dyn AnchorStore>) -> FollowedAnchors {
+    FollowedAnchors::new(
+        FollowedAnchor::new(
+            TrustAnchor::new(
+                SUBJECT.as_bytes().to_vec(),
+                generation,
+                vec![signs_objects(key)],
+            ),
+            row(),
+            row(),
+        ),
+        None,
+        store,
+    )
+}
+
+#[test]
+fn a_kept_entry_the_follower_cannot_judge_counts_as_verified() {
+    let [s2, _, _, s5] = served_chain();
+    let (f3, f4, f5) = (
+        statement(&key(2), &key(9), 3),
+        statement(&key(9), &key(10), 4),
+        statement(&key(10), &key(11), 5),
+    );
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    // Kept by a build that ships generation 4: nothing below it.
+    store.store(&kept(&[&s5]));
+
+    // A build that ships generation 1 follows a fork from generation 3.
+    // Its own history says nothing about the key that signed the kept
+    // entry.
+    assert!(
+        shipped_at(1, &key(1), store.clone())
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &f3, &f4, &f5]))
+            .advanced
+    );
+
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s5])));
+}
+
+#[test]
+fn a_statement_damaged_into_a_later_generation_yields_to_the_build_that_ships_the_one_before() {
+    let [s2, s3, s4, _] = served_chain();
+    // A statement signed by the key of generation 2 that claims
+    // generation 4: no follower replays it.
+    let ahead = statement(&key(2), &key(3), 4);
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    store.store(&kept(&[&s2, &ahead]));
+
+    // A build that ships generation 1 cannot judge it: the kept chain
+    // lacks generation 3, which is not the one it ships.
+    let older = shipped_at(1, &key(1), store.clone());
+    assert_eq!(older.generation(Anchor::ServerKey), Some(2));
+    assert!(
+        older
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &s3, &s4]))
+            .advanced
+    );
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &ahead])));
+
+    // A build that ships generation 3 replays it from its own anchor.
+    let newer = shipped_at(3, &key(3), store.clone());
+    assert_eq!(newer.generation(Anchor::ServerKey), Some(3));
+    assert!(
+        newer
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &s3, &s4]))
+            .advanced
+    );
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s4])));
+
+    // The older build then fills the gap.
+    let older = shipped_at(1, &key(1), store.clone());
+    assert!(
+        older
+            .apply_chain(Anchor::ServerKey, &kept(&[&s2, &s3, &s4]))
+            .advanced
+    );
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3, &s4])));
+}
+
+#[test]
+fn a_forged_chain_claims_no_more_than_one_succession_route_serves() {
+    use warren_contract::envelope::MAX_ENVELOPE_LEN;
+
+    // Entries that decode, with no key and no signature, at generations
+    // whose encoding has one length.
+    let unsigned = |generation: u64| {
+        let statement = SuccessionStatement {
+            subject: SUBJECT.as_bytes().to_vec(),
+            generation,
+            keys: Vec::new(),
+        };
+        entry_of(
+            &statement.encode(),
+            &warrenguard_suite::signature::SignatureSet::default()
+                .encode()
+                .unwrap(),
+        )
+    };
+    let first: u64 = 1 << 21;
+    let fits = MAX_ENVELOPE_LEN / unsigned(first).len();
+    let count = u64::try_from(fits).unwrap() + 64;
+    let forged: Vec<String> = (first..first + count).map(unsigned).collect();
+    let next = unsigned(first + count + 1);
+    let store = InMemoryAnchorStore::default();
+    store.store(&AnchorSuccessionChain {
+        subject: SUBJECT.to_owned(),
+        statements_hex: forged.clone(),
+    });
+
+    store.store(&kept(&[&next]));
+
+    let mut claimed = forged[..fits].to_vec();
+    claimed.push(next);
+    assert_eq!(
+        store.load(SUBJECT).map(|kept| kept.statements_hex),
+        Some(claimed)
+    );
 }
 
 #[test]
@@ -950,13 +1229,13 @@ fn the_same_statement_under_other_signatures_is_the_same_chain() {
     store.store(&kept(&[&cosigned]));
     assert_eq!(
         store.load(SUBJECT),
-        Some(kept(&[&s2])),
-        "the same generation under other signatures is no further"
+        Some(kept(&[&cosigned])),
+        "the same statement, under the signatures a follower verified last"
     );
 
-    store.store(&kept(&[&cosigned, &s3]));
+    store.store(&kept(&[&s2, &s3]));
 
-    assert_eq!(store.load(SUBJECT), Some(kept(&[&cosigned, &s3])));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3])));
 }
 
 #[test]
@@ -988,17 +1267,16 @@ fn an_entry_damaged_past_decoding_is_replaced_by_the_next_chain_verified() {
 }
 
 #[test]
-fn an_entry_out_of_sequence_claims_nothing() {
-    let [s2, s3, _, _] = served_chain();
-    // A statement whose generation was damaged into one far ahead: no
-    // follower replays past it.
-    let ahead = statement(&key(2), &key(3), 68);
+fn an_entry_that_does_not_rise_claims_nothing() {
+    let [s2, s3, s4, _] = served_chain();
+    // An entry at or below the generation before it: no follower replays
+    // past it, and the copy is damaged from there.
     let store = InMemoryAnchorStore::default();
-    store.store(&kept(&[&s2, &ahead]));
+    store.store(&kept(&[&s3, &s2, &s4]));
 
-    store.store(&kept(&[&s2, &s3]));
+    store.store(&kept(&[&s3]));
 
-    assert_eq!(store.load(SUBJECT), Some(kept(&[&s2, &s3])));
+    assert_eq!(store.load(SUBJECT), Some(kept(&[&s3])));
 }
 
 #[test]

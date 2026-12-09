@@ -18,6 +18,16 @@ use crate::{GenerationStore, ServerKeyStore};
 /// A [`GenerationStore`] that persists the highest trusted generation to a file
 /// (decimal text). Writes are best-effort (the trait cannot report I/O errors);
 /// the in-memory cache always reflects the highest value seen this run.
+///
+/// Each write is whole, through a side file ([`write_whole`]), and starts
+/// from the file as it is under an advisory lock on `<path>.lock`, so
+/// processes sharing one state directory never lower each other's floor in
+/// the file; a process adopts a higher floor another one kept at its next
+/// store, and reads its own until then. A file that exists but cannot be
+/// read is never written over. A side file a writer left when it died is
+/// removed as the [`FileAnchorStore`] ones are. A store that raises the
+/// floor waits for another process holding the lock, on the thread that
+/// stores.
 #[derive(Debug)]
 pub struct FileGenerationStore {
     path: PathBuf,
@@ -34,6 +44,7 @@ impl FileGenerationStore {
     pub fn new(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let floor = read_u64(&path)?;
+        clear_side_files(&path, &beside(&path, ".lock"));
         Ok(Self {
             path,
             floor: Mutex::new(floor),
@@ -48,17 +59,41 @@ impl GenerationStore for FileGenerationStore {
 
     fn store_floor(&self, generation: u64) {
         let mut floor = self.floor.lock().unwrap_or_else(|e| e.into_inner());
-        if generation > *floor {
+        if generation <= *floor {
+            return;
+        }
+        // Another process on the same state directory may have kept a
+        // higher floor since this one read the file: the read, the
+        // comparison and the write run under its lock. A lock that cannot
+        // be taken does not hold the write back.
+        let held = locked(&beside(&self.path, ".lock"), true);
+        if held.is_some() {
+            remove_side_files(&self.path);
+        }
+        // A file that cannot be read may hold a higher floor: never write
+        // over it. This process still holds the floor it verified.
+        let Ok(on_disk) = read_u64(&self.path) else {
             *floor = generation;
+            return;
+        };
+        *floor = generation.max(on_disk);
+        if *floor > on_disk {
             // Best-effort: the trait has no error channel, and the in-memory cache
             // still guards anti-rollback for the rest of this run on a write failure.
-            let _ = std::fs::write(&self.path, generation.to_string());
+            let _ = write_whole(&self.path, floor.to_string().as_bytes());
         }
     }
 }
 
 /// A [`ServerKeyStore`] that persists the trust-on-first-use server pin (hex text)
 /// to a file, so the pin learned on the first fetch survives a restart.
+///
+/// The pin is written whole, through a side file ([`write_whole`]), under an
+/// advisory lock on `<path>.lock`: of processes sharing one state directory
+/// that learn a pin at once, the first one kept is the pin of every one. A
+/// file that exists but cannot be read is never written over. The first
+/// pin waits for another process holding the lock, on the thread that
+/// stores it.
 #[derive(Debug)]
 pub struct FileServerKeyStore {
     path: PathBuf,
@@ -75,6 +110,7 @@ impl FileServerKeyStore {
     pub fn new(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let pin = read_pin(&path)?;
+        clear_side_files(&path, &beside(&path, ".lock"));
         Ok(Self {
             path,
             pin: Mutex::new(pin),
@@ -89,9 +125,25 @@ impl ServerKeyStore for FileServerKeyStore {
 
     fn store_pin(&self, server_pubkey_hex: &str) {
         let mut pin = self.pin.lock().unwrap_or_else(|e| e.into_inner());
-        if pin.is_none() {
-            *pin = Some(server_pubkey_hex.to_owned());
-            let _ = std::fs::write(&self.path, server_pubkey_hex);
+        if pin.is_some() {
+            return;
+        }
+        // Another process on the same state directory may have pinned a
+        // key since this one read the file: that pin is the first one, and
+        // stays.
+        let held = locked(&beside(&self.path, ".lock"), true);
+        if held.is_some() {
+            remove_side_files(&self.path);
+        }
+        match read_pin(&self.path) {
+            Ok(Some(kept)) => *pin = Some(kept),
+            Ok(None) => {
+                *pin = Some(server_pubkey_hex.to_owned());
+                let _ = write_whole(&self.path, server_pubkey_hex.as_bytes());
+            }
+            // A file that cannot be read may hold another process's pin:
+            // never write over it. This process pins for itself.
+            Err(_) => *pin = Some(server_pubkey_hex.to_owned()),
         }
     }
 }
@@ -114,8 +166,11 @@ impl ServerKeyStore for FileServerKeyStore {
 /// ([`AnchorStore::store_seen`]) sit beside it, in `<path>.v3-seen`: one
 /// sorted list of route paths per API environment, which only grows, also
 /// when several processes mark at once (each rewrite holds an advisory lock
-/// on `<path>.v3-seen.lock`). A marks file that cannot be read counts as no
-/// mark; one that cannot be written leaves the marks to the process.
+/// on `<path>.v3-seen.lock`). A marks file that cannot be read or does not
+/// parse refuses the store at [`FileAnchorStore::new`]: read as no mark, it
+/// would turn every sticky route back into one that falls back. The marks
+/// read there hold for the process, also when the file is damaged later,
+/// and one that cannot be written leaves the marks to the process.
 ///
 /// A side file a writer left when it died between its write and its rename
 /// is removed at the next open, or the next write, that takes that file's
@@ -130,14 +185,17 @@ pub struct FileAnchorStore {
 
 impl FileAnchorStore {
     /// Opens (or initializes) the store at `path`, reading what it kept. A
-    /// missing file, or one that does not parse, keeps nothing.
+    /// missing chains file, or one that does not parse, keeps nothing; a
+    /// missing marks file keeps no mark.
     ///
     /// # Errors
     ///
-    /// [`std::io::Error`] if `path` exists but cannot be read, or if its
-    /// directory does not take a new file (missing, read-only) or does not
-    /// let one be removed: such a store would keep the `/v3` marks for the
-    /// process only.
+    /// [`std::io::Error`] if `path` exists but cannot be read, if
+    /// `<path>.v3-seen` exists but cannot be read, or does not parse
+    /// ([`std::io::ErrorKind::InvalidData`]; the file is left as it is), or
+    /// if its directory does not take a new file (missing, read-only) or
+    /// does not let one be removed: such a store would keep the `/v3` marks
+    /// for the process only.
     pub fn new(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let kept = match std::fs::read(&path) {
@@ -145,22 +203,25 @@ impl FileAnchorStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
+        let seen = match std::fs::read(beside(&path, ".v3-seen")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the /v3 marks file does not parse",
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::collections::BTreeMap::new(),
+            Err(e) => return Err(e),
+        };
         let store = Self {
             path,
             kept: Mutex::new(kept),
-            seen: Mutex::default(),
+            seen: Mutex::new(seen),
         };
         // Side files a writer that died between its write and its rename
-        // left behind. A writer still at work holds the lock: its files
-        // stay, and this open does not wait for it.
-        for (target, lock) in [
-            (store.path.clone(), store.chain_lock_path()),
-            (store.seen_path(), store.seen_lock_path()),
-        ] {
-            if let Some(_held) = locked(&lock, false) {
-                remove_side_files(&target);
-            }
-        }
+        // left behind.
+        clear_side_files(&store.path, &store.chain_lock_path());
+        clear_side_files(&store.seen_path(), &store.seen_lock_path());
         // A store that cannot write keeps its `/v3` marks for the process
         // only, and a restarted client would take a forged `404` for a
         // route the API does not serve: refuse it here, where the caller
@@ -183,29 +244,23 @@ impl FileAnchorStore {
         }
     }
 
-    /// `<path><suffix>`, a file beside the chains.
-    fn beside(&self, suffix: &str) -> PathBuf {
-        let mut name = self.path.clone().into_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    }
-
     /// `<path>.lock`, held while the chain file is rewritten.
     fn chain_lock_path(&self) -> PathBuf {
-        self.beside(".lock")
+        beside(&self.path, ".lock")
     }
 
     /// `<path>.v3-seen`, the file of the `/v3` marks.
     fn seen_path(&self) -> PathBuf {
-        self.beside(".v3-seen")
+        beside(&self.path, ".v3-seen")
     }
 
     /// `<path>.v3-seen.lock`, held while the marks file is rewritten.
     fn seen_lock_path(&self) -> PathBuf {
-        self.beside(".v3-seen.lock")
+        beside(&self.path, ".v3-seen.lock")
     }
 
-    /// The marks file as it is now, empty when it cannot be read.
+    /// The marks file as it is now, empty when it cannot be read: the
+    /// marks read at open stay in memory, and a rewrite carries them.
     fn seen_on_disk(&self) -> std::collections::BTreeMap<String, Vec<String>> {
         std::fs::read(self.seen_path())
             .ok()
@@ -225,7 +280,17 @@ impl AnchorStore for FileAnchorStore {
     }
 
     fn store(&self, reached: &AnchorSuccessionChain) {
-        use warren_api::followed::keep_reached;
+        // With nothing to verify a kept entry, each one counts as verified
+        // (`keep_reached`).
+        self.store_verified(reached, &|_| true);
+    }
+
+    fn store_verified(
+        &self,
+        reached: &AnchorSuccessionChain,
+        verifies: &dyn Fn(&AnchorSuccessionChain) -> bool,
+    ) {
+        use warren_api::followed::{keep_read_back, keep_verified};
 
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         // Another process on the same state directory may be storing too:
@@ -243,10 +308,14 @@ impl AnchorStore for FileAnchorStore {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        // What this process holds is a copy, unverified since it was read:
+        // it adds generations, and replaces no signatures. Only the chain
+        // the follower verified does.
         let mut merged = on_disk.clone();
-        for chain in kept.iter().chain(std::iter::once(reached)) {
-            keep_reached(&mut merged, chain);
+        for chain in kept.iter() {
+            keep_read_back(&mut merged, chain);
         }
+        keep_verified(&mut merged, reached, verifies);
         // Compared with the file rather than with memory, so a write that
         // failed is tried again at the next store.
         if merged != on_disk
@@ -379,17 +448,36 @@ fn read_device_identity(path: &Path) -> Option<DeviceIdentity> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// `<path><suffix>`, a file beside `path`.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Removes the side files a writer of `target` that died between its write
+/// and its rename left behind, when the lock `lock` its writers take is
+/// free. A writer still at work holds it: its files stay, and the open
+/// does not wait for it.
+fn clear_side_files(target: &Path, lock: &Path) {
+    if let Some(_held) = locked(lock, false) {
+        remove_side_files(target);
+    }
+}
+
 /// The advisory lock on `lock`, created if missing: waited for when `wait`,
 /// tried once otherwise. `None` when it cannot be taken (no such directory,
-/// a read-only one, a platform without file locks, or, when not waiting,
-/// another holder). Released when the file drops.
+/// a read-only one, a platform without file locks, a link at `lock` on
+/// Unix, or, when not waiting, another holder). Released when the file
+/// drops.
 fn locked(lock: &Path, wait: bool) -> Option<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock)
-        .ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    // A link planted at the lock is never followed: taking a lock never
+    // creates a file elsewhere. Such a lock cannot be taken.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, nix::libc::O_NOFOLLOW);
+    let file = options.open(lock).ok()?;
     let taken = if wait {
         file.lock().is_ok()
     } else {
@@ -741,5 +829,156 @@ mod tests {
 
         let reopened = FileServerKeyStore::new(&path).unwrap();
         assert_eq!(reopened.load_pin().as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn a_floor_another_process_kept_is_never_lowered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gen");
+        // Two processes on one state directory, both opened before either
+        // wrote.
+        let first = FileGenerationStore::new(&path).unwrap();
+        let second = FileGenerationStore::new(&path).unwrap();
+
+        first.store_floor(5);
+        second.store_floor(3);
+
+        assert_eq!(FileGenerationStore::new(&path).unwrap().load_floor(), 5);
+        assert_eq!(second.load_floor(), 5, "the floor read under the lock");
+    }
+
+    #[test]
+    fn the_first_pin_kept_wins_over_one_another_process_learns_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pin");
+        let first = FileServerKeyStore::new(&path).unwrap();
+        let second = FileServerKeyStore::new(&path).unwrap();
+
+        first.store_pin("ab");
+        second.store_pin("cd");
+
+        assert_eq!(
+            FileServerKeyStore::new(&path)
+                .unwrap()
+                .load_pin()
+                .as_deref(),
+            Some("ab")
+        );
+        assert_eq!(second.load_pin().as_deref(), Some("ab"));
+    }
+
+    /// Writes `name` in `dir` as a writer that died an hour ago left it.
+    fn left_an_hour_ago(dir: &Path, name: &str) {
+        let path = dir.join(name);
+        std::fs::write(&path, "x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+    }
+
+    /// The names in `dir` that hold `.partial`.
+    fn side_files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".partial"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn side_files_a_dead_writer_of_the_floor_or_the_pin_left_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        left_an_hour_ago(dir.path(), "gen.partial.4242.0");
+        left_an_hour_ago(dir.path(), "pin.partial.4242.1");
+
+        let floor = FileGenerationStore::new(dir.path().join("gen")).unwrap();
+        let pin = FileServerKeyStore::new(dir.path().join("pin")).unwrap();
+
+        assert!(side_files_in(dir.path()).is_empty());
+
+        // And at a write, for one left after the store opened.
+        left_an_hour_ago(dir.path(), "gen.partial.4242.2");
+        left_an_hour_ago(dir.path(), "pin.partial.4242.3");
+        floor.store_floor(4);
+        pin.store_pin("ab");
+
+        assert!(side_files_in(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_floor_or_a_pin_file_that_cannot_be_read_is_never_written_over() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (gen_path, pin_path) = (dir.path().join("gen"), dir.path().join("pin"));
+        std::fs::write(&gen_path, "1").unwrap();
+        let floor = FileGenerationStore::new(&gen_path).unwrap();
+        let pin = FileServerKeyStore::new(&pin_path).unwrap();
+        // Another process keeps a higher floor and a pin, and the files
+        // then cannot be read.
+        std::fs::write(&gen_path, "9").unwrap();
+        std::fs::write(&pin_path, "ab").unwrap();
+        for path in [&gen_path, &pin_path] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        // A superuser reads through the mode: nothing to prove there.
+        let unreadable = std::fs::read(&gen_path).is_err();
+
+        floor.store_floor(5);
+        pin.store_pin("cd");
+
+        for path in [&gen_path, &pin_path] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if unreadable {
+            assert_eq!(std::fs::read(&gen_path).unwrap(), b"9");
+            assert_eq!(std::fs::read(&pin_path).unwrap(), b"ab");
+        }
+        assert_eq!(floor.load_floor(), 5, "the process keeps what it verified");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_lock_file_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("gen.lock")).unwrap();
+
+        FileGenerationStore::new(dir.path().join("gen"))
+            .unwrap()
+            .store_floor(3);
+
+        assert!(std::fs::symlink_metadata(&elsewhere).is_err());
+        assert_eq!(std::fs::read(dir.path().join("gen")).unwrap(), b"3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_floor_and_the_pin_are_written_whole_never_through_the_file_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        // A link where each file goes: a write in place lands at the other
+        // end, a whole write puts a new file in its place.
+        let (gen_path, pin_path) = (dir.path().join("gen"), dir.path().join("pin"));
+        let (gen_target, pin_target) =
+            (dir.path().join("gen-target"), dir.path().join("pin-target"));
+        std::fs::write(&gen_target, "1").unwrap();
+        std::fs::write(&pin_target, "").unwrap();
+        std::os::unix::fs::symlink(&gen_target, &gen_path).unwrap();
+        std::os::unix::fs::symlink(&pin_target, &pin_path).unwrap();
+
+        FileGenerationStore::new(&gen_path).unwrap().store_floor(7);
+        FileServerKeyStore::new(&pin_path).unwrap().store_pin("ab");
+
+        assert_eq!(std::fs::read(&gen_target).unwrap(), b"1");
+        assert_eq!(std::fs::read(&pin_target).unwrap(), b"");
+        assert!(!std::fs::symlink_metadata(&gen_path).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&gen_path).unwrap(), b"7");
+        assert_eq!(std::fs::read(&pin_path).unwrap(), b"ab");
     }
 }

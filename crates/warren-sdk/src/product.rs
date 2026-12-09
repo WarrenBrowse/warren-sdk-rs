@@ -60,9 +60,10 @@ impl Channel {
 }
 
 /// The keys a client hands to [`crate::WarrenClientBuilder::trust_anchors`]:
-/// every server signing key and every multi-hop root its environment accepts.
-/// A set holds two keys during a rotation, and a signature by any of them
-/// verifies.
+/// every server signing key and every multi-hop root its environment accepts
+/// ([`Self::resolve`]), or the keys a client pinned itself
+/// ([`Self::from_pins`]). A set holds two keys during a rotation, and a
+/// signature by any of them verifies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustAnchors {
     /// Server signing keys (64-char hex) for the exit list and the directory
@@ -70,9 +71,11 @@ pub struct TrustAnchors {
     pub server_pubkeys_hex: Vec<String>,
     /// Offline multi-hop directory roots (64-char hex).
     pub multihop_root_pubkeys_hex: Vec<String>,
-    /// The environment whose composite anchors verify the `/v3` directory,
-    /// `None` when an override replaces a pinned key: that stack signs with
-    /// no anchor of this build, so its directory is read from `/v2` alone.
+    /// The environment whose composite anchors verify the `/v3` directory.
+    /// `None` when an override replaces a pinned key ([`Self::resolve`]):
+    /// that stack signs with no anchor of this build, so its directory is
+    /// read from `/v2` alone. `None` too when the pins of
+    /// [`Self::from_pins`] name no environment, or more than one.
     pub composite_environment: Option<Environment>,
 }
 

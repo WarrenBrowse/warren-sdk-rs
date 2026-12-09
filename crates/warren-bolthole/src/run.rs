@@ -628,12 +628,12 @@ fn client_builder(
         );
     // A restarted gateway verifies the signed documents under the anchor
     // generation it reached, and refuses a 404 on a /v3 route it took a
-    // document from. A file it cannot read, or a state directory it cannot
-    // write, stops the start: on its own memory a restarted gateway would
-    // take a forged 404 for a route the API does not serve, and read the
-    // legacy route.
+    // document from. A file it cannot read, a marks file that does not
+    // parse, or a state directory it cannot write, stops the start: on its
+    // own memory a restarted gateway would take a forged 404 for a route the
+    // API does not serve, and read the legacy route.
     let store = warren_sdk::FileAnchorStore::new(state_dir.join("anchors"))
-        .context("the anchor store in the state directory cannot be read or written")?;
+        .context("the anchor store in the state directory cannot be read, parsed or written")?;
     builder = builder.anchor_store(std::sync::Arc::new(store));
     if ipv6 {
         builder = builder.request_ipv6();

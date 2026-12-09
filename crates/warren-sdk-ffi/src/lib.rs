@@ -951,7 +951,19 @@ fn build_client_with_identity(
         let key_store = FileServerKeyStore::new(dir.join("server_key")).map_err(io_err)?;
         // The anchor generation reached, and the `/v3` routes a document
         // was verified from, whose `404` a restarted client still refuses.
-        let anchor_store = FileAnchorStore::new(dir.join("anchors")).map_err(io_err)?;
+        // A marks file that does not parse is named, so a host can deal
+        // with that one file and keep the rest of the state beside it.
+        let anchor_store = FileAnchorStore::new(dir.join("anchors")).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                FfiError::Client {
+                    message: "the /v3 marks file anchors.v3-seen in the persistence state \
+                              directory does not parse"
+                        .to_owned(),
+                }
+            } else {
+                io_err(e)
+            }
+        })?;
         builder = builder
             .generation_store(Arc::new(relay_gen))
             .multihop_generation_store(Arc::new(mh_gen))
@@ -1067,15 +1079,20 @@ impl WarrenFfiClient {
     }
 
     /// Like [`with_multihop_roots`](Self::with_multihop_roots) but also persists
-    /// the anti-rollback floors (signed list and multihop directory) and the
-    /// trust-on-first-use server pin under `state_dir`, so they survive a restart.
+    /// the anti-rollback floors (signed list and multihop directory), the
+    /// trust-on-first-use server pin, the anchor generation reached and the
+    /// `/v3` routes a document was verified from under `state_dir`
+    /// ([`FfiClientOptions::state_dir`]), so they survive a restart.
     /// Without persistence those reset every launch, letting a network attacker
     /// replay an older-but-valid list to a freshly started client.
     ///
     /// # Errors
     ///
     /// [`FfiError::InvalidMnemonic`] for a bad phrase, or [`FfiError::Client`] if
-    /// `state_dir` cannot be created or its existing state cannot be read.
+    /// `state_dir` cannot be created or its existing state cannot be read, or
+    /// if its `/v3` marks file `anchors.v3-seen` does not parse (the message
+    /// names that file). Removing that file is a choice: every route it
+    /// marked then falls back to its legacy route on a `404` again.
     #[uniffi::constructor]
     pub fn with_persistence(
         mnemonic: String,
@@ -1106,7 +1123,9 @@ impl WarrenFfiClient {
     /// # Errors
     ///
     /// [`FfiError::InvalidMnemonic`] for a bad phrase, or [`FfiError::Client`] if
-    /// a persistence `state_dir` cannot be created or read.
+    /// a persistence `state_dir` cannot be created or read, or if its `/v3`
+    /// marks file `anchors.v3-seen` does not parse (the message names that
+    /// file).
     #[uniffi::constructor]
     pub fn with_options(
         mnemonic: String,
@@ -1127,7 +1146,8 @@ impl WarrenFfiClient {
     /// # Errors
     ///
     /// [`FfiError::Client`] if a persistence `state_dir` cannot be created or
-    /// read.
+    /// read, or if its `/v3` marks file `anchors.v3-seen` does not parse (the
+    /// message names that file).
     #[uniffi::constructor]
     pub fn from_wallet(
         wallet: Arc<WarrenWallet>,
@@ -2747,6 +2767,32 @@ mod tests {
         assert!(
             matches!(built, Err(FfiError::Client { .. })),
             "a client whose marks would last for the process only is refused"
+        );
+    }
+
+    #[test]
+    fn a_damaged_v3_marks_file_refuses_the_build_and_names_the_file() {
+        let id = generate_identity();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("warren-state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("anchors.v3-seen"), "").unwrap();
+        let (server, root) = beta_pins();
+
+        let built = WarrenFfiClient::with_persistence(
+            id.mnemonic.clone(),
+            "https://api.example.test".to_owned(),
+            server,
+            vec![root],
+            state.to_string_lossy().into_owned(),
+        );
+
+        // The host can remove that one file, and keep the floors, the pin
+        // and the device identity beside it.
+        assert!(
+            matches!(&built, Err(FfiError::Client { message }) if message.contains("anchors.v3-seen")),
+            "{:?}",
+            built.err()
         );
     }
 
