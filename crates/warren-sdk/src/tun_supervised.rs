@@ -1016,6 +1016,22 @@ mod tests {
             2,
             "an epoch with the same assignment moves nothing"
         );
+
+        // A redial to the same exit whose path search has gone further: the
+        // same addresses, another budget. Only the MTU moves.
+        let _run4 = EpochDatapath::start(
+            &mut tun,
+            Arc::new(Budget(1331)),
+            &addressing(4, [10, 66, 0, 7]),
+        );
+        assert!(
+            iface.moves.lock().unwrap().last()
+                == Some(&(
+                    Some(assigned([10, 66, 0, 7], 1048)),
+                    assigned([10, 66, 0, 7], 1331)
+                )),
+            "a budget change alone keeps the addresses and moves the MTU"
+        );
     }
 
     /// A device that cannot take an epoch's assignment would carry packets
@@ -1180,10 +1196,25 @@ mod tests {
         .await
         .expect("the session is back");
         assert_eq!(observer.accepts(), 2, "a fresh dial to the same exit");
-        assert_eq!(
-            iface.moves.lock().unwrap().len(),
-            1,
-            "the same assignment again moves nothing"
+        // The same exit hands the same addresses again, so the redial never
+        // moves the device to other addresses. Its MTU may still move: each
+        // epoch takes the session's live budget, which the path's MTU search
+        // keeps moving after the handshake, so two dials sample it at
+        // different points (values ranging 1245 to 1331, up or down, on
+        // loopback under a loaded test run). The deterministic test above
+        // pins that a budget change alone moves only the MTU.
+        let moves = iface.moves.lock().unwrap().clone();
+        assert!(
+            moves.first().is_some_and(|(from, _)| from.is_none()),
+            "the first epoch brought the device up"
+        );
+        assert!(
+            moves
+                .iter()
+                .skip(1)
+                .all(|(from, to)| from
+                    .is_some_and(|from| from.ipv4 == to.ipv4 && from.ipv6 == to.ipv6)),
+            "the same exit again leaves the device's addresses where they were"
         );
         handle.close().await;
     }
