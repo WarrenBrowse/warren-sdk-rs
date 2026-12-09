@@ -40,6 +40,15 @@ pub use warrenguard_multihop::{
     verify_exit_descriptor_pq, xwing_combiner,
 };
 
+/// The exit string a self-hosted exit prints and its owner pastes: the
+/// engine's one reader and writer ([`exit_string::ExitString::read`]), which
+/// checks every key with the decoder of its registry number, so a client never
+/// parses the paste itself. The identity keys are listed under their
+/// [`SigAlg`] numbers. Pinned by `tests/custom_exit_string_v1.rs` against the
+/// shared `vectors/`.
+#[cfg(feature = "pq-hpke")]
+pub use warrenguard_multihop::{SigAlg, exit_string};
+
 /// Test-only PQ helpers re-exported so the SDK vector replays reach the same
 /// X-Wing reference flow the engine KATs use. Hidden from rendered docs.
 #[cfg(feature = "pq-hpke")]
