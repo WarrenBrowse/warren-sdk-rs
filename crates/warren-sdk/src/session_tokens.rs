@@ -319,6 +319,18 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The floors a client starts at: the seal floor it is built with and the
+/// classical key-exchange floor, which admits every exit until a signed
+/// directory raises it once the fleet negotiates the hybrid.
+pub(crate) fn compiled_floors(
+    min_suite: warren_transport::KemSuite,
+) -> warren_transport::SharedClientFloors {
+    warren_transport::SharedClientFloors::new(warren_transport::ClientFloors::compiled(
+        min_suite,
+        warren_transport::KxFloor::Classical,
+    ))
+}
+
 /// The wallet's session tokens as a client sees them. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct SessionTokens {
@@ -536,9 +548,11 @@ pub(crate) struct DialAuth {
     /// Where this client's sessions were placed, named on its next token
     /// dial to the same exit.
     pub(crate) placement: Arc<crate::placement::SessionPlacement>,
-    /// The seal floor every tunnel of the client dials with
-    /// ([`crate::WarrenClientBuilder::min_suite`]).
-    pub(crate) min_suite: warren_transport::KemSuite,
+    /// The floors every tunnel of the client dials at: the seal floor of
+    /// [`crate::WarrenClientBuilder::min_suite`] and the classical
+    /// key-exchange floor, each raised by the signed floor of a verified
+    /// `/v3` directory and never lowered.
+    pub(crate) floors: warren_transport::SharedClientFloors,
     /// The identity each dialed node must prove in band, as the last
     /// verified multi-hop directory names it. Shared by every clone, so a
     /// supervisor dialing on its own copy reads the directory the client
@@ -558,8 +572,39 @@ impl DialAuth {
             setup_clock: None,
             placement: Arc::default(),
             // The in-process fake exits publish no ML-KEM key.
-            min_suite: warren_transport::KemSuite::Dhkem,
+            floors: compiled_floors(warren_transport::KemSuite::Dhkem),
             node_identities: warren_transport::NodeIdentityBook::default(),
+        }
+    }
+
+    /// The seal floor a dial of this client starts at now.
+    pub(crate) fn seal_floor(&self) -> warren_transport::KemSuite {
+        self.floors.current().seal()
+    }
+
+    /// Apply the signed floor of a verified directory: a member above the
+    /// floor raises it for every later dial of the client, one at or below
+    /// it changes nothing, and one this build cannot read is refused alone.
+    pub(crate) fn apply_client_floor(&self, floor: Option<&warren_discovery::ClientFloorV3>) {
+        let Some(floor) = floor else {
+            return;
+        };
+        let outcome = self
+            .floors
+            .apply_signed(floor.min_seal_suite, floor.min_tls_kx.as_deref());
+        if outcome.refused() {
+            tracing::warn!(
+                "multihop directory: the signed client floor names a value this build cannot \
+                 read; that member is ignored, update the client"
+            );
+        }
+        if outcome.raised() {
+            let now = self.floors.current();
+            tracing::info!(
+                seal = ?now.seal(),
+                tls_kx = ?now.tls_kx(),
+                "multihop directory: the signed client floor raised this client's floors"
+            );
         }
     }
 
@@ -575,7 +620,8 @@ impl DialAuth {
     pub(crate) async fn tunnel(&self) -> MultihopClientTunnel {
         let mut tunnel = MultihopClientTunnel::new(self.signing.clone())
             .with_session_admission(self.admission.clone())
-            .with_min_suite(self.min_suite)
+            .with_min_suite(self.seal_floor())
+            .with_signed_floors(self.floors.clone())
             .with_node_identities(self.node_identities.clone());
         if let Some(clock) = &self.setup_clock {
             tunnel = tunnel.with_setup_clock(Arc::clone(clock));
@@ -602,6 +648,113 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    fn directory_floor(seal: Option<u16>, tls_kx: Option<&str>) -> warren_discovery::ClientFloorV3 {
+        warren_discovery::ClientFloorV3 {
+            min_seal_suite: seal,
+            min_tls_kx: tls_kx.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_floor_raise_is_applied_and_a_signed_floor_drop_is_ignored() {
+        let auth = DialAuth::wallet(warren_identity::ed25519_dalek::SigningKey::from_bytes(
+            &[3; 32],
+        ));
+        let before = auth.tunnel().await;
+        assert_eq!(
+            before.dial_floors(),
+            (
+                warren_transport::KemSuite::Dhkem,
+                warren_transport::KxFloor::Classical
+            )
+        );
+
+        auth.apply_client_floor(Some(&directory_floor(Some(2), Some("hybrid"))));
+        let expected = (
+            warren_transport::KemSuite::XWing768,
+            warren_transport::KxFloor::Hybrid,
+        );
+        assert_eq!(auth.tunnel().await.dial_floors(), expected, "the next dial");
+        assert_eq!(
+            before.dial_floors(),
+            expected,
+            "a tunnel built before it too"
+        );
+        assert_eq!(auth.seal_floor(), warren_transport::KemSuite::XWing768);
+
+        auth.apply_client_floor(Some(&directory_floor(Some(1), Some("classical"))));
+        auth.apply_client_floor(None);
+        assert_eq!(
+            auth.tunnel().await.dial_floors(),
+            expected,
+            "a later directory naming lower floors, or none, lowers nothing"
+        );
+    }
+
+    /// Replays the client cases of `vectors/client_floor_v1.json` through the
+    /// floors every tunnel of a client dials at.
+    #[tokio::test]
+    async fn every_client_floor_vector_case_leaves_the_tunnel_at_its_floors() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vectors/client_floor_v1.json"
+        );
+        let raw = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            panic!("read vectors/client_floor_v1.json: {e}; run `git submodule update --init`")
+        });
+        let file: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+        assert_eq!(file["schema"], "client_floor/v1");
+        let floors_of = |floors: &serde_json::Value| {
+            let seal = u16::try_from(floors["min_seal_suite"].as_u64().expect("a suite id"))
+                .expect("a u16");
+            (
+                warren_transport::KemSuite::try_from(seal).expect("an implemented suite"),
+                warren_transport::KxFloor::from_name(
+                    floors["min_tls_kx"].as_str().expect("a name"),
+                )
+                .expect("a known floor"),
+            )
+        };
+        let cases = file["cases"].as_array().expect("cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let (seal, tls_kx) = floors_of(&case["start"]);
+            let mut auth = DialAuth::wallet(
+                warren_identity::ed25519_dalek::SigningKey::from_bytes(&[3; 32]),
+            );
+            auth.floors = warren_transport::SharedClientFloors::new(
+                warren_transport::ClientFloors::compiled(seal, tls_kx),
+            );
+            for document in case["documents"].as_array().expect("documents") {
+                let floor: Option<warren_discovery::ClientFloorV3> = document["client_floor_json"]
+                    .as_str()
+                    .map(|text| serde_json::from_str(text).expect("a member"));
+                auth.apply_client_floor(floor.as_ref());
+                assert_eq!(
+                    auth.tunnel().await.dial_floors(),
+                    floors_of(&document["floors"]),
+                    "{}",
+                    case["name"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_floor_member_this_build_cannot_read_is_refused_alone() {
+        let auth = DialAuth::wallet(warren_identity::ed25519_dalek::SigningKey::from_bytes(
+            &[3; 32],
+        ));
+        auth.apply_client_floor(Some(&directory_floor(Some(0x7777), Some("hybrid"))));
+        assert_eq!(
+            auth.tunnel().await.dial_floors(),
+            (
+                warren_transport::KemSuite::Dhkem,
+                warren_transport::KxFloor::Hybrid
+            )
+        );
+    }
 
     /// A batch whose refresh answers after `delay` (never, for `None`) and
     /// stocks `stack` when it does.

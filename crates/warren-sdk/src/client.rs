@@ -611,7 +611,7 @@ impl WarrenClientBuilder {
                         .map(crate::placement::SessionPlacement::kept_at)
                         .unwrap_or_default(),
                 ),
-                min_suite: self.min_suite,
+                floors: crate::session_tokens::compiled_floors(self.min_suite),
                 node_identities: warren_transport::NodeIdentityBook::default(),
             },
             server_pubkey_pins: pins,
@@ -1075,6 +1075,7 @@ impl<T: HttpTransport> WarrenClient<T> {
         }
         self.multihop_generation_store
             .store_floor(verified.generation);
+        self.auth.apply_client_floor(verified.client_floor.as_ref());
         // Every dial of this client, the supervised ones included, requires a
         // node this directory names with a composite identity to prove it in
         // band. A directory that names none (`/v2`) empties the book.
@@ -1823,7 +1824,7 @@ impl<T: HttpTransport> WarrenClient<T> {
         }
         // An exit offering no seal at the client's floor is refused by every
         // dial, so the rotation never lands on one.
-        let exits = seal_capable_candidates(&exits, self.auth.min_suite);
+        let exits = seal_capable_candidates(&exits, self.auth.seal_floor());
         if exits.is_empty() {
             return Err(SdkError::Multihop(
                 warren_transport::MultihopError::PostQuantumUnavailable,
@@ -1956,7 +1957,7 @@ impl<T: HttpTransport> WarrenClient<T> {
         }
         // An exit offering no seal at the client's floor is refused by every
         // dial, so the rotation never lands on one.
-        let exits = seal_capable_candidates(&exits, self.auth.min_suite);
+        let exits = seal_capable_candidates(&exits, self.auth.seal_floor());
         if exits.is_empty() {
             return Err(SdkError::Multihop(
                 warren_transport::MultihopError::PostQuantumUnavailable,
@@ -2329,9 +2330,10 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
             pin,
             policy,
             dns_server.is_none(),
-            self.auth.min_suite,
+            self.auth.seal_floor(),
             fetch,
-        );
+        )
+        .with_signed_floors(self.auth.floors.clone());
         self.start_pinned_on(connector, listeners, dns_server, egress_probe)
             .await
     }

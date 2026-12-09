@@ -36,6 +36,9 @@ pub use signed::{
     JsonEgress, JsonEndpoint, JsonListener, JsonLocation, JsonNode, SIGNED_VERSION, SignedError,
     SignedRelayList, VerifiedRelayList, verify_signed_relay_list, verify_signed_relay_list_any,
 };
+/// The signed client floor a `/v3` directory carries
+/// ([`VerifiedDirectory::client_floor`]).
+pub use warren_discovery_core::ClientFloorV3;
 /// Wire identity types (ExitId, WarrenPubkey) for building test fixtures.
 pub use warren_discovery_core::warren_types;
 /// The contract's rule for whether a selection may dial a listed exit.

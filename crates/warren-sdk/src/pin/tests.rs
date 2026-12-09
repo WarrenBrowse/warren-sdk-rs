@@ -1583,3 +1583,50 @@ async fn automatic_selection_leaves_out_an_exit_without_a_suite_at_or_above_the_
         "a pinned exit is never replaced"
     );
 }
+
+#[cfg(feature = "pq-hpke")]
+#[tokio::test(start_paused = true)]
+async fn a_signed_seal_floor_raised_after_the_connector_is_built_reaches_its_next_choice() {
+    // Same fleet: NL 1 is heavier and classical only, NL 3 post-quantum.
+    let fetch: RosterFetch = Arc::new(|| {
+        Box::pin(async {
+            let heavy = VerifiedExit {
+                weight: 200,
+                ..exit(1, "NL")
+            };
+            Ok(Roster {
+                directory: vec![heavy, sealed(3, "NL")],
+                relays: vec![listed(1, true), listed(3, true)],
+                expires_at: u64::MAX,
+                signed_at: crate::pin::next_signed_at(),
+                generation: 1,
+                directory_generation: 1,
+            })
+        })
+    });
+    let signed =
+        warren_transport::SharedClientFloors::new(warren_transport::ClientFloors::compiled(
+            warren_transport::KemSuite::Dhkem,
+            warren_transport::KxFloor::Classical,
+        ));
+    let connector = PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        fetch,
+    )
+    .with_signed_floors(signed.clone());
+    assert_eq!(connector.next_exit().await.exit_id, [1; 16]);
+
+    let raised = signed.apply_signed(Some(warren_transport::KemSuite::XWing768.id()), None);
+    assert!(raised.raised());
+    connector
+        .roster_due
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        connector.next_exit().await.exit_id,
+        [3; 16],
+        "the classical-only exit is left out once a signed floor raised the seal"
+    );
+}

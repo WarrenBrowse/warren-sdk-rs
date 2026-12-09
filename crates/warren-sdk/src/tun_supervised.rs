@@ -617,7 +617,7 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         if exits.is_empty() {
             return Err(SdkError::ExitDnsDisabled);
         }
-        let exits = crate::client::seal_capable_candidates(&exits, self.auth.min_suite);
+        let exits = crate::client::seal_capable_candidates(&exits, self.auth.seal_floor());
         if exits.is_empty() {
             return Err(SdkError::Multihop(
                 warren_transport::MultihopError::PostQuantumUnavailable,
@@ -665,14 +665,17 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         policy: crate::PinPolicy,
         tun_name: &str,
     ) -> Result<SupervisedTunHandle, SdkError> {
-        let connector = Arc::new(crate::pin::PinnedConnector::new(
-            pin,
-            policy,
-            // The host's DNS is pushed to the exit's resolver.
-            true,
-            self.auth.min_suite,
-            self.roster_fetch(),
-        ));
+        let connector = Arc::new(
+            crate::pin::PinnedConnector::new(
+                pin,
+                policy,
+                // The host's DNS is pushed to the exit's resolver.
+                true,
+                self.auth.seal_floor(),
+                self.roster_fetch(),
+            )
+            .with_signed_floors(self.auth.floors.clone()),
+        );
         let epoch_ends = crate::pin::EpochEnds::default();
         let escape = Arc::new(Escape::default());
         let dialer = self.tun_dialer(&escape);

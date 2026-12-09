@@ -88,7 +88,7 @@ use crate::session_tokens::{
 use crate::tls;
 use warren_wire::{MAX_SESSION_TOKENS, SessionToken};
 use warrenguard_socket_bypass::SocketBypass;
-use warrenguard_transport::{KemSuite, KxFloor, NodeIdentity};
+use warrenguard_transport::{KemSuite, KxFloor, NodeIdentity, SharedClientFloors};
 
 /// DAITA dummy first byte (padding traffic), dropped on the receive path.
 const DAITA_DUMMY_FIRST_BYTE: u8 = 0xFF;
@@ -711,6 +711,9 @@ pub struct MultihopClientTunnel {
     /// The weakest TLS key exchange a dialed node may settle on. Set via
     /// [`Self::with_min_tls_kx`].
     min_tls_kx: KxFloor,
+    /// Floors raised by verified signed documents, read on every dial. Set
+    /// via [`Self::with_signed_floors`].
+    signed_floors: Option<SharedClientFloors>,
     /// Where the anonymous tokens this tunnel presents come from. `None`
     /// presents no token: the dial fails under the default admission and
     /// sends the wallet-signed request only under an opted-in
@@ -825,6 +828,7 @@ impl MultihopClientTunnel {
             // Every group the client offers, until an environment's signed
             // floor asks for the hybrid once its whole fleet negotiates it.
             min_tls_kx: KxFloor::Classical,
+            signed_floors: None,
             session_tokens: None,
             // Never the wallet by default: a request that names the wallet
             // tells the exit which account the session belongs to, so a
@@ -1114,6 +1118,30 @@ impl MultihopClientTunnel {
         self.min_tls_kx
     }
 
+    /// Reads `floors` on every dial: a dial seals and settles its key
+    /// exchange at the higher of [`Self::with_min_suite`] and the shared seal
+    /// floor, and of [`Self::with_min_tls_kx`] and the shared key-exchange
+    /// floor, so a floor a verified directory raises after this tunnel was
+    /// built reaches its next dial.
+    #[must_use]
+    pub fn with_signed_floors(mut self, floors: SharedClientFloors) -> Self {
+        self.signed_floors = Some(floors);
+        self
+    }
+
+    /// The seal floor and the key-exchange floor the next dial runs at.
+    #[must_use]
+    pub fn dial_floors(&self) -> (KemSuite, KxFloor) {
+        let Some(signed) = &self.signed_floors else {
+            return (self.min_suite, self.min_tls_kx);
+        };
+        let now = signed.current();
+        (
+            self.min_suite.max(now.seal()),
+            self.min_tls_kx.max(now.tls_kx()),
+        )
+    }
+
     /// Mark or bind the QUIC carrier socket before its first send
     /// (`SO_MARK` on Linux, `IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows).
     ///
@@ -1258,7 +1286,7 @@ impl MultihopClientTunnel {
     /// this build can seal at or above the floor ([`exit_offers_seal_at`]),
     /// over the key the verified directory carried for this exit.
     fn check_seal_floor(&self) -> Result<(), MultihopError> {
-        if exit_offers_seal_at(self.min_suite, self.exit_mlkem768.as_deref()) {
+        if exit_offers_seal_at(self.dial_floors().0, self.exit_mlkem768.as_deref()) {
             Ok(())
         } else {
             Err(MultihopError::PostQuantumUnavailable)
@@ -1591,7 +1619,8 @@ impl MultihopClientTunnel {
         // One check after every carrier: the group the handshake settled on
         // meets the floor, or the connection is closed before the setup frame
         // carries anything.
-        warrenguard_tls::enforce_kx_floor(&conn, self.min_tls_kx)
+        let (min_suite, min_tls_kx) = self.dial_floors();
+        warrenguard_tls::enforce_kx_floor(&conn, min_tls_kx)
             .map_err(|warrenguard_tls::KxBelowFloor| MultihopError::TlsKeyExchangeBelowFloor)?;
 
         // X.509 cover-domain mode (ADR-0004): `exit_pubkey` doubles as the
@@ -1614,10 +1643,14 @@ impl MultihopClientTunnel {
             ExitId::from_bytes(exit_id),
             &exit_x25519,
             self.exit_mlkem768.as_deref(),
-            self.min_suite,
+            min_suite,
             relay_auth_pubkey,
         )
         .map_err(map_engine_err)?;
+        // A build without the seal reaches only the classical session, which
+        // `check_seal_floor` already held to the floor.
+        #[cfg(not(feature = "pq-hpke"))]
+        let _ = min_suite;
         #[cfg(not(feature = "pq-hpke"))]
         let inner = MultiHopClient::from_established_connection(
             endpoint.clone(),

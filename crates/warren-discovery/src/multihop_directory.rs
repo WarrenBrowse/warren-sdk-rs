@@ -84,6 +84,9 @@ pub struct VerifiedDirectory {
     /// Empty for a directory read under `/v2`, which names none: its nodes
     /// are dialed on their TLS key alone, as before.
     pub node_identities: Vec<NodeIdentityKeys>,
+    /// The floors a `/v3` directory asks clients to dial at, under its server
+    /// envelope; `None` for a `/v2` directory and a `/v3` one without them.
+    pub client_floor: Option<warren_discovery_core::ClientFloorV3>,
 }
 
 impl VerifiedDirectory {
@@ -159,6 +162,7 @@ fn project(v: &warren_discovery_core::VerifiedMultiHopDirectory) -> VerifiedDire
         expires_at: v.expires_at,
         dropped: v.dropped,
         node_identities: Vec::new(),
+        client_floor: v.client_floor.clone(),
     }
 }
 

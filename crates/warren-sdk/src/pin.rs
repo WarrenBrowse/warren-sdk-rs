@@ -322,6 +322,9 @@ pub(crate) struct PinnedConnector {
     /// of every choice but a pin naming that one exit, which is never
     /// replaced.
     floor: warren_transport::KemSuite,
+    /// The client's shared floors, raised by verified signed directories:
+    /// each choice leaves out the exits below the higher of it and `floor`.
+    signed_floors: Option<warren_transport::SharedClientFloors>,
     /// Raised by a drain (an advisory, or a refused dial): the next pick
     /// re-reads the list first.
     roster_due: AtomicBool,
@@ -404,6 +407,7 @@ impl PinnedConnector {
             fetch,
             needs_exit_dns,
             floor,
+            signed_floors: None,
             roster_due: AtomicBool::new(true),
             inner: tokio::sync::Mutex::new(Inner {
                 roster: None,
@@ -427,6 +431,24 @@ impl PinnedConnector {
             #[cfg(test)]
             waits_said: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Choose under the client's shared floors as well: a seal floor a
+    /// verified directory raises later reaches the next choice.
+    #[must_use]
+    pub(crate) fn with_signed_floors(
+        mut self,
+        floors: warren_transport::SharedClientFloors,
+    ) -> Self {
+        self.signed_floors = Some(floors);
+        self
+    }
+
+    /// The seal floor a choice is made under now.
+    fn seal_floor(&self) -> warren_transport::KemSuite {
+        warren_transport::ClientFloors::compiled(self.floor, warren_transport::KxFloor::Classical)
+            .raised_by(self.signed_floors.as_ref())
+            .seal()
     }
 
     /// [`Self::new`] returning to its pin within seconds: a one-second hold,
@@ -661,7 +683,7 @@ impl PinnedConnector {
         let exits = if matches!(pin, Some(ExitPin::ExitId(_) | ExitPin::ExitKey(_))) {
             exits
         } else {
-            crate::client::seal_capable_candidates(&exits, self.floor)
+            crate::client::seal_capable_candidates(&exits, self.seal_floor())
         };
         (
             crate::client::dns_capable_candidates(&exits, !self.needs_exit_dns),

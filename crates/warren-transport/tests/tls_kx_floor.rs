@@ -63,6 +63,52 @@ async fn the_hybrid_floor_admits_an_exit_that_negotiates_the_hybrid() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_signed_floor_raise_reaches_the_next_dial_and_a_later_drop_does_not() {
+    let floors =
+        warren_transport::SharedClientFloors::new(warren_transport::ClientFloors::compiled(
+            warren_transport::KemSuite::Dhkem,
+            KxFloor::Classical,
+        ));
+    let tunnel = tunnel(None).with_signed_floors(floors.clone());
+    // A fresh classical exit per dial: the test exit serves one session.
+    let dial = || async {
+        let (exit_addr, keys) =
+            spawn_classical_multihop_exit(SigningKey::from_bytes(&[9u8; 32])).await;
+        tunnel
+            .connect(
+                keys.ed25519_pubkey,
+                keys.x25519_pubkey,
+                keys.exit_id,
+                exit_addr,
+            )
+            .await
+    };
+    dial()
+        .await
+        .expect("before any signed floor a classical exit is dialed");
+
+    assert!(floors.apply_signed(None, Some("hybrid")).raised());
+    assert_eq!(tunnel.dial_floors().1, KxFloor::Hybrid);
+    let Err(error) = dial().await else {
+        panic!("the raise reaches the next dial of the tunnel built before it");
+    };
+    assert!(
+        matches!(error, MultihopError::TlsKeyExchangeBelowFloor),
+        "got {error:?}"
+    );
+
+    assert!(!floors.apply_signed(None, Some("classical")).raised());
+    assert_eq!(tunnel.dial_floors().1, KxFloor::Hybrid);
+    let Err(error) = dial().await else {
+        panic!("a later directory naming the classical floor lowers nothing");
+    };
+    assert!(
+        matches!(error, MultihopError::TlsKeyExchangeBelowFloor),
+        "got {error:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_default_floor_still_dials_an_exit_built_before_the_hybrid() {
     assert_eq!(tunnel(None).min_tls_kx(), KxFloor::Classical);
     let (exit_addr, keys) = spawn_classical_multihop_exit(SigningKey::from_bytes(&[9u8; 32])).await;
