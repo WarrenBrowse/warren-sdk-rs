@@ -7,6 +7,23 @@ the pre-release `0.0.x` line.
 
 ## [Unreleased]
 
+### Added
+
+- Authentication `/v2` (warren-core doc 120). The wallet seed also derives
+  the account's post-quantum login key and the public half of its anchor
+  (`WarrenIdentity::account_keys`, frozen by `vectors/key_derivation_v1.json`).
+  A client built by `WarrenClient::builder` logs in at its first signed call,
+  registers the account's key set first when the API holds none, and signs
+  every call with the session the login granted, renewed before it ends and
+  replaced once when the API answers `session_expired`. The composite key
+  signs a login or a registration, never a request. An API without `/v2`
+  keeps the client on `/v1` for the process, naming its version in
+  `X-Warren-Client`. A `401 update_required` is `ClientError::UpdateRequired`
+  and `FfiError::UpdateRequired`. A device revocation is signed by the
+  account key set under `/v2`, and a client under `/v2` believes only that
+  statement. `account_public_keys_from_mnemonic` gives the FFI the two public
+  keys a phrase derives.
+
 ### Fixed
 
 - The userland dial's extra UDP handshake after a carrier win is the
