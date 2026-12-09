@@ -153,7 +153,7 @@ impl FakeIssuer {
         };
         TokenIssuerDirectory {
             issuer_name: ISSUER_NAME.to_owned(),
-            token_type: 2,
+            token_type: warrenguard_token::TokenSuite::ISSUED.id(),
             epoch_secs: EPOCH_SECS,
             context_label: CONTEXT_LABEL.to_owned(),
             quota_per_epoch: QUOTA,

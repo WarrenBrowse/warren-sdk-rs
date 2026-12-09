@@ -217,7 +217,7 @@ impl FakeIssuer {
         keys.sort_by_key(|k| k.epoch);
         TokenIssuerDirectory {
             issuer_name: ISSUER_NAME.to_owned(),
-            token_type: 2,
+            token_type: warrenguard_token::TokenSuite::ISSUED.id(),
             epoch_secs: EPOCH_SECS,
             context_label: CONTEXT_LABEL.to_owned(),
             quota_per_epoch: QUOTA,
@@ -441,6 +441,27 @@ async fn a_missing_directory_key_fails_before_any_network_issue() {
     assert!(
         c.transport().last_issue.lock().unwrap().is_none(),
         "no issue request may leave the device without a valid epoch key"
+    );
+}
+
+#[tokio::test]
+async fn a_directory_whose_token_type_names_no_token_suite_fails_before_any_network_issue() {
+    let c = client(FakeIssuer::new(&[100]));
+    let mut directory = c.token_keys().await.unwrap();
+    for token_type in [0x0000, 0x0001, 0x0003, 0xffff] {
+        directory.token_type = token_type;
+
+        let err = mint_tokens(&c, &directory, &[100], &session_key())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TokenClientError::BadDirectoryPolicy),
+            "token type {token_type:#06x} is outside the registry, got {err:?}"
+        );
+    }
+    assert!(
+        c.transport().last_issue.lock().unwrap().is_none(),
+        "no issue request may leave the device for a token type it cannot read"
     );
 }
 
@@ -721,7 +742,7 @@ async fn a_transient_mint_failure_is_never_read_as_no_subscription() {
 /// verifies, only the byte layout matters. `marker` distinguishes tokens.
 fn fake_token_bytes(marker: u8) -> [u8; warrenguard_token::TOKEN_LEN] {
     let mut bytes = [0u8; warrenguard_token::TOKEN_LEN];
-    bytes[0..2].copy_from_slice(&0x0002u16.to_be_bytes());
+    bytes[0..2].copy_from_slice(&warrenguard_token::TOKEN_TYPE_BLIND_RSA.to_be_bytes());
     bytes[2] = marker;
     bytes
 }

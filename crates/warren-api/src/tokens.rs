@@ -65,8 +65,8 @@ pub enum TokenClientError {
         /// The epoch whose entry failed validation.
         epoch: u64,
     },
-    /// The directory's policy fields are unusable (zero epoch length or a
-    /// zero batch quota).
+    /// The directory's policy fields are unusable (zero epoch length, a
+    /// zero batch quota, or a token type outside the token suite registry).
     #[error("issuer directory carries an unusable policy")]
     BadDirectoryPolicy,
     /// The issuer refused an epoch (not subscribed, already issued, out of
@@ -168,12 +168,16 @@ pub fn current_epoch(directory: &TokenIssuerDirectory, now_unix_secs: u64) -> Op
     (directory.epoch_secs > 0).then(|| now_unix_secs / directory.epoch_secs)
 }
 
-/// The validated public key for `epoch` from the directory: SPKI parsed and
-/// its `token_key_id` cross-checked against the published one, so a corrupt
-/// entry fails closed here rather than yielding tokens that never verify.
+/// The validated public key for `epoch` from the directory: SPKI parsed under
+/// the suite the directory's token type names (its modulus size read from the
+/// registry) and its `token_key_id` cross-checked against the published one,
+/// so a corrupt entry fails closed here rather than yielding tokens that never
+/// verify.
 ///
 /// # Errors
-/// [`TokenClientError::MissingEpochKey`] / [`TokenClientError::BadDirectoryKey`].
+/// [`TokenClientError::MissingEpochKey`] / [`TokenClientError::BadDirectoryKey`],
+/// and [`TokenClientError::BadDirectoryPolicy`] for a token type outside the
+/// registry.
 pub fn epoch_key(
     directory: &TokenIssuerDirectory,
     epoch: u64,
@@ -186,8 +190,10 @@ pub fn epoch_key(
     let spki = BASE64URL_NOPAD
         .decode(entry.spki_b64.as_bytes())
         .map_err(|_| TokenClientError::BadDirectoryKey { epoch })?;
-    let pk = IssuerPublicKey::from_spki(&spki)
-        .map_err(|_| TokenClientError::BadDirectoryKey { epoch })?;
+    let pk = IssuerPublicKey::for_token_type(directory.token_type, &spki).map_err(|e| match e {
+        TokenError::UnknownSuite => TokenClientError::BadDirectoryPolicy,
+        _ => TokenClientError::BadDirectoryKey { epoch },
+    })?;
     if pk.key_id().to_hex() != entry.token_key_id {
         return Err(TokenClientError::BadDirectoryKey { epoch });
     }
@@ -1442,7 +1448,7 @@ mod persistence_tests {
     // varies the nonce so distinct tokens are distinguishable.
     fn fake_token(marker: u8) -> Token {
         let mut bytes = [0u8; TOKEN_LEN];
-        bytes[0..2].copy_from_slice(&0x0002u16.to_be_bytes());
+        bytes[0..2].copy_from_slice(&warrenguard_token::TOKEN_TYPE_BLIND_RSA.to_be_bytes());
         bytes[2] = marker;
         Token::parse(&bytes).expect("well-formed token bytes parse")
     }
@@ -1572,7 +1578,7 @@ mod session_stack_tests {
     /// has its own serial.
     fn token(marker: u8) -> Token {
         let mut bytes = [0u8; TOKEN_LEN];
-        bytes[0..2].copy_from_slice(&0x0002u16.to_be_bytes());
+        bytes[0..2].copy_from_slice(&warrenguard_token::TOKEN_TYPE_BLIND_RSA.to_be_bytes());
         bytes[2] = marker;
         Token::parse(&bytes).expect("well-formed token bytes parse")
     }
@@ -1715,7 +1721,7 @@ mod port_entitlement_guard_tests {
 
     fn token() -> Token {
         let mut bytes = [0u8; TOKEN_LEN];
-        bytes[0..2].copy_from_slice(&0x0002u16.to_be_bytes());
+        bytes[0..2].copy_from_slice(&warrenguard_token::TOKEN_TYPE_BLIND_RSA.to_be_bytes());
         Token::parse(&bytes).expect("well-formed token bytes parse")
     }
 

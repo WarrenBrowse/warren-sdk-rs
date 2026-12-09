@@ -348,7 +348,7 @@ impl FakeEntitlementIssuer {
         keys.sort_by_key(|k| k.epoch);
         TokenIssuerDirectory {
             issuer_name: "api.warrenbrowse.com".to_owned(),
-            token_type: 2,
+            token_type: warrenguard_token::TokenSuite::ISSUED.id(),
             epoch_secs: EPOCH_SECS,
             context_label: "warren/session-token/v1".to_owned(),
             quota_per_epoch: self.quota,
