@@ -32,8 +32,19 @@ the pre-release `0.0.x` line.
   named by its Ed25519 key alone, and every node of a directory read under
   `/v2`, is dialed as before. `MultihopClientTunnel::with_node_identities`
   takes the book a client fills from each directory it verifies.
+- An account that moved to another recovery phrase (decision D17) answers
+  `401 account_closed`: `ClientError::AccountClosed` and
+  `FfiError::AccountClosed`. It is terminal: the client logs in no more and
+  every later signed call returns it at once.
 
 ### Fixed
+
+- A session renewal that fails is tried once more before the call fails, and
+  when both fail a session that has not ended yet still carries the call. A
+  registration the API could not decide (a `5xx`) keeps the client on `/v1`
+  until a retry, `REGISTRATION_RETRY_FIRST_SECS` after the first failure and
+  twice the last wait after each later one, up to
+  `REGISTRATION_RETRY_MAX_SECS`, rather than for the whole process.
 
 - The userland dial's extra UDP handshake after a carrier win is the
   engine's (`connect_with_fallback_then_udp_again`, engine `c1d52ed`) rather

@@ -154,6 +154,12 @@ pub enum FfiError {
     /// position.
     #[error("the exit does not negotiate the required key exchange; update the exit")]
     ExitUpdateRequired,
+    /// The account moved to another recovery phrase and is closed (decision
+    /// D17): the client signs nothing more for it, and the host signs the
+    /// user out and asks for the new phrase. Declared last so every earlier
+    /// variant keeps its position.
+    #[error("this account moved to another recovery phrase")]
+    AccountClosed,
 }
 
 /// Why an account is banned. Mirrors the contract's `BanReasonCode` across
@@ -1890,6 +1896,7 @@ fn map_client_error(e: ClientError) -> FfiError {
         ClientError::DeviceLimitReached => FfiError::DeviceLimitReached,
         ClientError::NotSubscribed => FfiError::NotSubscribed,
         ClientError::UpdateRequired => FfiError::UpdateRequired,
+        ClientError::AccountClosed => FfiError::AccountClosed,
         other => FfiError::Client {
             message: other.to_string(),
         },
@@ -2513,6 +2520,13 @@ mod tests {
         }));
 
         assert!(matches!(err, FfiError::DeviceRevoked), "{err:?}");
+    }
+
+    #[test]
+    fn an_account_that_moved_crosses_the_ffi_as_account_closed() {
+        let err = map_sdk_error(SdkError::Api(ClientError::AccountClosed));
+
+        assert!(matches!(err, FfiError::AccountClosed), "{err:?}");
     }
 
     #[test]
