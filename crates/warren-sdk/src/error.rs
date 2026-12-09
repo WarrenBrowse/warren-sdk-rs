@@ -150,6 +150,20 @@ impl SdkError {
             == warren_transport::Retryability::Fatal(warren_transport::FatalCause::UpdateRequired)
     }
 
+    /// Whether only an update of the dialed exit ends this failure: the
+    /// engine's verdict is
+    /// [`FatalCause::ExitUpdateRequired`](warren_transport::FatalCause::ExitUpdateRequired),
+    /// which an exit built before the post-quantum key exchange meets under a
+    /// hybrid floor ([`MultihopError::TlsKeyExchangeBelowFloor`](warren_transport::MultihopError::TlsKeyExchangeBelowFloor)).
+    /// A binding renders it as an update of that exit, never of the app.
+    #[must_use]
+    pub fn is_exit_update_required(&self) -> bool {
+        self.retryability()
+            == warren_transport::Retryability::Fatal(
+                warren_transport::FatalCause::ExitUpdateRequired,
+            )
+    }
+
     /// The engine's reconnect verdict for a (re)connect failure, mapped (never
     /// re-decided) from the transport error the engine classified. A supervisor
     /// consults it to STOP on a fatal business rejection, reselect a different

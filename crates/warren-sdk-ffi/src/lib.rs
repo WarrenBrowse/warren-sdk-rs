@@ -147,6 +147,13 @@ pub enum FfiError {
         /// The number the host passed.
         id: u16,
     },
+    /// The dialed exit does not negotiate the post-quantum key exchange this
+    /// client requires: the host tells the user to update that exit (a custom
+    /// exit is updated by its owner). Neither the app, the account nor the
+    /// network is at fault. Declared last so every earlier variant keeps its
+    /// position.
+    #[error("the exit does not negotiate the required key exchange; update the exit")]
+    ExitUpdateRequired,
 }
 
 /// Why an account is banned. Mirrors the contract's `BanReasonCode` across
@@ -303,6 +310,11 @@ pub enum FfiFatalCause {
     /// so the position, which the bindings carry as the variant's wire code,
     /// of every earlier cause stays unchanged.
     UpdateRequired,
+    /// The dialed exit, typically a custom one, does not negotiate the
+    /// post-quantum key exchange this client requires: the host tells the
+    /// user to update that exit, never the app. Declared last for the same
+    /// reason as [`Self::UpdateRequired`].
+    ExitUpdateRequired,
 }
 
 /// Receives connection-state transitions during [`WarrenFfiClient::start_proxy`].
@@ -1821,6 +1833,7 @@ fn map_fatal_cause(cause: FatalCause) -> FfiFatalCause {
         FatalCause::NoReachableEntry => FfiFatalCause::NoReachableEntry,
         FatalCause::ClockSkew => FfiFatalCause::ClockSkew,
         FatalCause::UpdateRequired => FfiFatalCause::UpdateRequired,
+        FatalCause::ExitUpdateRequired => FfiFatalCause::ExitUpdateRequired,
         _ => FfiFatalCause::PolicyRefused,
     }
 }
@@ -1859,6 +1872,7 @@ fn map_client_error(e: ClientError) -> FfiError {
 fn map_sdk_error(e: SdkError) -> FfiError {
     match e {
         e if e.is_update_required() => FfiError::UpdateRequired,
+        e if e.is_exit_update_required() => FfiError::ExitUpdateRequired,
         e if e.is_below_seal_floor() => FfiError::PostQuantumUnavailable,
         SdkError::Api(inner) => map_client_error(inner),
         SdkError::PortForwardRefused {
@@ -3102,6 +3116,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_key_exchange_floor_refusal_crosses_the_ffi_as_an_exit_update() {
+        let err = map_sdk_error(SdkError::Multihop(
+            warren_sdk::transport::MultihopError::TlsKeyExchangeBelowFloor,
+        ));
+
+        assert!(matches!(err, FfiError::ExitUpdateRequired), "{err:?}");
+    }
+
     #[cfg(feature = "pq-hpke")]
     #[test]
     fn a_seal_floor_refusal_crosses_the_ffi_as_post_quantum_unavailable() {
@@ -3154,6 +3177,11 @@ mod tests {
         assert_eq!(
             map_fatal_cause(FatalCause::UpdateRequired),
             FfiFatalCause::UpdateRequired
+        );
+        assert_eq!(
+            map_fatal_cause(FatalCause::ExitUpdateRequired),
+            FfiFatalCause::ExitUpdateRequired,
+            "an update of the exit is not an update of the app nor a policy refusal"
         );
         // No two engine causes may collapse to the same FFI kind.
         assert_ne!(

@@ -163,21 +163,16 @@ impl reqwest::dns::Resolve for SharedResolver {
 /// time and across the addresses it came from; the marked transport and the
 /// engine already refuse resumption. A preconfigured config replaces every TLS
 /// option of the builder, so SNI is set here, and the ALPN list is the one
-/// reqwest offers with its HTTP/2 feature on.
+/// reqwest offers with its HTTP/2 feature on. The rest is the engine's builder
+/// for a client of a server Warren runs: TLS 1.3, the post-quantum hybrid then
+/// X25519, no resumption.
 fn client_config(
     roots: rustls::RootCertStore,
     sni: bool,
 ) -> Result<rustls::ClientConfig, TransportError> {
-    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| TransportError::Io("tls client config initialization failed".to_owned()))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::disabled();
+    let mut config = warrenguard_tls::https_client_config(roots, &[b"h2", b"http/1.1"])
+        .map_err(|_| TransportError::Io("tls client config initialization failed".to_owned()))?;
     config.enable_sni = sni;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
 
@@ -274,6 +269,7 @@ mod tests {
     struct Seen {
         sni: Option<String>,
         kind: Option<HandshakeKind>,
+        kx: Option<rustls::NamedGroup>,
     }
 
     /// A TLS server that issues session tickets and would resume on them, so a
@@ -290,7 +286,9 @@ mod tests {
     async fn server_answering(
         answer: &'static [u8],
     ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<Seen>) {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // A server that accepts the hybrid beside the classical groups, as the
+        // API's front does.
+        let provider = warrenguard_tls::exit_server_crypto_provider();
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -317,6 +315,7 @@ mod tests {
                 let _ = tx.send(Seen {
                     sni: connection.server_name().map(str::to_owned),
                     kind: connection.handshake_kind(),
+                    kx: connection.negotiated_key_exchange_group().map(|g| g.name()),
                 });
                 let mut request = [0u8; 1024];
                 let _ = tls.read(&mut request).await;
@@ -391,6 +390,23 @@ mod tests {
         let handshakes = two_requests(false).await;
 
         assert!(handshakes.iter().all(|seen| seen.sni.is_none()));
+    }
+
+    /// The API is a server Warren runs: both clients list the post-quantum
+    /// hybrid first, so a server that accepts it settles on it.
+    #[tokio::test]
+    async fn both_clients_settle_on_the_post_quantum_hybrid() {
+        for use_sni in [true, false] {
+            let handshakes = two_requests(use_sni).await;
+
+            assert!(
+                handshakes
+                    .iter()
+                    .all(|seen| seen.kx == Some(rustls::NamedGroup::X25519MLKEM768)),
+                "sni {use_sni}: {:?}",
+                handshakes.iter().map(|seen| seen.kx).collect::<Vec<_>>()
+            );
+        }
     }
 
     /// Answers every name with loopback on the test server's port, and counts.

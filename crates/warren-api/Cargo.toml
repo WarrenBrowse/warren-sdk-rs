@@ -68,13 +68,17 @@ webpki-roots = { version = "1", optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
 warrenguard-socket-bypass = { workspace = true, optional = true }
 warrenguard-tun-core = { workspace = true, optional = true }
+# The one HTTPS builder of a client of a server Warren runs (the post-quantum
+# hybrid then X25519, TLS 1.3, no resumption), shared by both transports.
+warrenguard-tls = { workspace = true, optional = true }
 
 [features]
 default = []
 # Seals route admission `v2` (X-Wing) when the directory serves its key.
 pq-hpke = ["warrenguard-multihop/pq-hpke"]
-reqwest-transport = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]
+reqwest-transport = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:warrenguard-tls"]
 marked-transport = [
+    "dep:warrenguard-tls",
     "dep:hyper",
     "dep:hyper-util",
     "dep:http-body-util",

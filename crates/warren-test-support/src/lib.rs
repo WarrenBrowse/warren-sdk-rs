@@ -189,14 +189,33 @@ fn exit_seal(
 ///
 /// Panics on any setup failure (test helper).
 pub async fn spawn_fake_multihop_exit(exit_key: SigningKey) -> (SocketAddr, MultihopExitKeys) {
+    spawn_fake_multihop_exit_with(exit_key, default_crypto_provider()).await
+}
+
+/// [`spawn_fake_multihop_exit`] whose TLS server accepts only the classical
+/// groups an exit built before the post-quantum hybrid accepted: the rustls
+/// ring default provider, which carries no hybrid, so a dial to it settles on
+/// a classical group.
+///
+/// # Panics
+///
+/// Panics on any setup failure (test helper).
+pub async fn spawn_classical_multihop_exit(exit_key: SigningKey) -> (SocketAddr, MultihopExitKeys) {
+    let classical = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    spawn_fake_multihop_exit_with(exit_key, classical).await
+}
+
+async fn spawn_fake_multihop_exit_with(
+    exit_key: SigningKey,
+    tls_provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+) -> (SocketAddr, MultihopExitKeys) {
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
     let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
     let exit_id = [0x11u8; EXIT_ID_LEN];
 
-    let cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
-        .expect("server config");
+    let cfg = make_server_config(&exit_key, tls_provider, &[ALPN_H3]).expect("server config");
     let endpoint = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap())
         .expect("server endpoint binds");
     let addr = endpoint.local_addr().expect("local addr");

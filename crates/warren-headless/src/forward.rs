@@ -446,6 +446,11 @@ pub fn fatal_line(cause: Option<FatalCause>) -> String {
                 update to a build with the post-quantum seal, then start again"
             .to_owned();
     }
+    if cause == Some(FatalCause::ExitUpdateRequired) {
+        return "the exit does not negotiate the post-quantum key exchange this client requires. \
+                Not retrying: its owner updates the exit, or pick another exit"
+            .to_owned();
+    }
     let detail = match cause {
         Some(FatalCause::NotAuthorized) => {
             "the account is not authorized (no active subscription, or not enrolled at this exit)"
@@ -976,6 +981,26 @@ mod tests {
         assert!(
             !line.contains("account") && !line.contains("subscription"),
             "the account is not at fault, got: {line}"
+        );
+    }
+
+    /// An exit below the key-exchange floor is fixed by updating that exit,
+    /// not this build: the line names the exit and blames neither the
+    /// account nor the app.
+    #[test]
+    fn an_exit_update_verdict_names_the_exit_not_the_app() {
+        let line = fatal_line(Some(FatalCause::ExitUpdateRequired));
+        assert!(
+            line.contains("exit") && line.contains("updates the exit"),
+            "the fix must name the exit, got: {line}"
+        );
+        assert!(
+            !line.contains("account") && !line.contains("subscription"),
+            "the account is not at fault, got: {line}"
+        );
+        assert!(
+            !line.contains("no reason was published"),
+            "a known cause is not an opaque refusal, got: {line}"
         );
     }
 

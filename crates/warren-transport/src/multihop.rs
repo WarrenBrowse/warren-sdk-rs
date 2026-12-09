@@ -87,7 +87,7 @@ use crate::session_tokens::{
 use crate::tls;
 use warren_wire::{MAX_SESSION_TOKENS, SessionToken};
 use warrenguard_socket_bypass::SocketBypass;
-use warrenguard_transport::KemSuite;
+use warrenguard_transport::{KemSuite, KxFloor};
 
 /// DAITA dummy first byte (padding traffic), dropped on the receive path.
 const DAITA_DUMMY_FIRST_BYTE: u8 = 0xFF;
@@ -193,6 +193,17 @@ pub enum MultihopError {
     /// with it, another exit may offer a key, so it reselects.
     #[error("no seal suite shared with the exit at the required floor (downgrade refused)")]
     PostQuantumUnavailable,
+    /// The TLS handshake with the dialed node settled on a classical key
+    /// exchange while this tunnel requires the post-quantum hybrid
+    /// ([`MultihopClientTunnel::with_min_tls_kx`]). The client closed the
+    /// connection before the setup exchange. The node was built before the
+    /// hybrid, so only its owner can fix it, and it is never redialed with a
+    /// classical group: fatal with
+    /// [`FatalCause::ExitUpdateRequired`](warrenguard_transport::FatalCause::ExitUpdateRequired).
+    #[error(
+        "the dialed node negotiated a classical TLS key exchange and the post-quantum one is required"
+    )]
+    TlsKeyExchangeBelowFloor,
 }
 
 impl From<QuicDialError> for MultihopError {
@@ -262,6 +273,11 @@ impl MultihopError {
                 } else {
                     Retryability::Fatal(warrenguard_transport::FatalCause::UpdateRequired)
                 }
+            }
+            // The engine's verdict too: a redial of the same node meets the
+            // same group.
+            MultihopError::TlsKeyExchangeBelowFloor => {
+                Retryability::Fatal(warrenguard_transport::FatalCause::ExitUpdateRequired)
             }
             // Whatever its code: the node that closed during setup has read the
             // exit id, and on a two-hop circuit it is the entry relay, whose
@@ -691,6 +707,9 @@ pub struct MultihopClientTunnel {
     /// The weakest suite this tunnel seals a session with. Set via
     /// [`Self::with_min_suite`].
     min_suite: KemSuite,
+    /// The weakest TLS key exchange a dialed node may settle on. Set via
+    /// [`Self::with_min_tls_kx`].
+    min_tls_kx: KxFloor,
     /// Where the anonymous tokens this tunnel presents come from. `None`
     /// presents no token: the dial fails under the default admission and
     /// sends the wallet-signed request only under an opted-in
@@ -755,6 +774,9 @@ impl MultihopClientTunnel {
             daita_support: false,
             exit_mlkem768: None,
             min_suite: KemSuite::DEFAULT_FLOOR,
+            // Every group the client offers, until an environment's signed
+            // floor asks for the hybrid once its whole fleet negotiates it.
+            min_tls_kx: KxFloor::Classical,
             session_tokens: None,
             // Never the wallet by default: a request that names the wallet
             // tells the exit which account the session belongs to, so a
@@ -1011,6 +1033,25 @@ impl MultihopClientTunnel {
     #[must_use]
     pub fn min_suite(&self) -> KemSuite {
         self.min_suite
+    }
+
+    /// Sets the weakest TLS key exchange the dialed node may settle on. The
+    /// client lists the post-quantum hybrid first on every carrier, and an
+    /// exit follows the client's order, so the client is the only place the
+    /// hybrid can be required. Under [`KxFloor::Hybrid`] a connection that
+    /// settled on a classical group is closed before the setup exchange and
+    /// the dial fails with [`MultihopError::TlsKeyExchangeBelowFloor`]. The
+    /// default, [`KxFloor::Classical`], admits every group.
+    #[must_use]
+    pub fn with_min_tls_kx(mut self, floor: KxFloor) -> Self {
+        self.min_tls_kx = floor;
+        self
+    }
+
+    /// The key-exchange floor set by [`Self::with_min_tls_kx`].
+    #[must_use]
+    pub fn min_tls_kx(&self) -> KxFloor {
+        self.min_tls_kx
     }
 
     /// Mark or bind the QUIC carrier socket before its first send
@@ -1486,6 +1527,12 @@ impl MultihopClientTunnel {
             .await?;
             (endpoint, conn, Carrier::Udp)
         };
+
+        // One check after every carrier: the group the handshake settled on
+        // meets the floor, or the connection is closed before the setup frame
+        // carries anything.
+        warrenguard_tls::enforce_kx_floor(&conn, self.min_tls_kx)
+            .map_err(|warrenguard_tls::KxBelowFloor| MultihopError::TlsKeyExchangeBelowFloor)?;
 
         // X.509 cover-domain mode (ADR-0004): `exit_pubkey` doubles as the
         // expected relay identity for the in-band proof; the engine verifies it

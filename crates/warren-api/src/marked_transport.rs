@@ -118,20 +118,14 @@ impl MarkedTransport {
     }
 }
 
-/// Builds the rustls client config: Mozilla WebPKI roots, ring provider, no
-/// resumption. TLS 1.3 (the workspace rustls has no `tls12` feature); the Warren
-/// API and its fallback hosts are all 1.3-capable.
+/// Builds the rustls client config: Mozilla WebPKI roots and the engine's
+/// builder for a client of a server Warren runs (TLS 1.3, the post-quantum
+/// hybrid then X25519, no resumption); the Warren API and its fallback hosts
+/// are all 1.3-capable.
 fn client_config() -> Result<rustls::ClientConfig, TransportError> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| TransportError::Io("tls client config initialization failed".to_owned()))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::disabled();
-    Ok(config)
+    warrenguard_tls::https_client_config(roots, &[])
+        .map_err(|_| TransportError::Io("tls client config initialization failed".to_owned()))
 }
 
 /// Applies the Warren tunnel fwmark to a fresh, not-yet-connected socket, so a
@@ -718,6 +712,29 @@ mod tests {
             !unmarked.mark_sockets,
             "unmarked() must not tag its sockets"
         );
+    }
+
+    #[test]
+    fn both_configs_offer_the_post_quantum_hybrid_then_x25519() {
+        // The API is a server Warren runs: the short list of the engine's
+        // builder, the same on the SNI and the no-SNI config.
+        let transport = MarkedTransport::unmarked().expect("builds");
+        for config in [&transport.sni, &transport.no_sni] {
+            let groups: Vec<rustls::NamedGroup> = config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(
+                groups,
+                vec![
+                    rustls::NamedGroup::X25519MLKEM768,
+                    rustls::NamedGroup::X25519
+                ]
+            );
+            assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        }
     }
 
     #[test]

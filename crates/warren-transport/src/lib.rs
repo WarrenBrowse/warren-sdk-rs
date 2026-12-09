@@ -56,6 +56,9 @@ pub use warrenguard_transport::{FatalCause, Retryability};
 // The seal floor of `MultihopClientTunnel::with_min_suite`, re-exported so a
 // consumer setting it does not reach into the engine crate.
 pub use warrenguard_transport::KemSuite;
+// The key-exchange floor of `MultihopClientTunnel::with_min_tls_kx`, for the
+// same reason.
+pub use warrenguard_transport::KxFloor;
 // The reusable in-tunnel egress-liveness probe scheduler + its IO trait. The SDK
 // proxy supervisor implements `EgressProbeIo` over its userland datapath, so the
 // dead-exit-forwards-nothing verdict is decided once, in the engine.

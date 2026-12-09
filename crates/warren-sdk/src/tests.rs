@@ -2815,6 +2815,18 @@ fn a_seal_floor_refusal_on_a_build_with_the_seal_is_no_update() {
     assert!(!SdkError::NoMultihopExit.is_update_required());
 }
 
+/// An exit below the key-exchange floor asks for an update of that exit: never
+/// an update of the app, never a seal-floor refusal another exit may lift.
+#[test]
+fn a_key_exchange_floor_refusal_asks_for_an_exit_update_only() {
+    let refused = SdkError::Multihop(warren_transport::MultihopError::TlsKeyExchangeBelowFloor);
+
+    assert!(refused.is_exit_update_required());
+    assert!(!refused.is_update_required());
+    assert!(!refused.is_below_seal_floor());
+    assert!(!SdkError::NoMultihopExit.is_exit_update_required());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_explicit_dhkem_floor_connects_to_a_classical_only_exit() {
     let exit_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
