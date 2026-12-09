@@ -70,8 +70,10 @@ pub use warren_transport::{Carrier, MultihopMetrics, MultihopMetricsSnapshot, Pa
 pub use warren_transport::{Admission, NoSessionTokenCause, SessionAdmission};
 
 /// The suites a multihop session is sealed with, and the floor a client sets
-/// on them (see [`WarrenClientBuilder::min_suite`]).
-pub use warren_transport::KemSuite;
+/// on them (see [`WarrenClientBuilder::min_suite`]), and the rule an exit
+/// choice leaves out an exit below that floor with: a host that picks exits
+/// itself applies the same rule the dial enforces.
+pub use warren_transport::{KemSuite, exit_offers_seal_at};
 
 /// The engine's rule for reading a received-payload counter as evidence about
 /// the exit, re-exported because a host that runs its OWN liveness probe over
@@ -128,8 +130,8 @@ pub use portfollow::{
 };
 pub use proxy::{ProxyForwarder, ProxyHandle, ProxyListeners, TunnelState};
 pub use store::{
-    FileGenerationStore, FileServerKeyStore, forget_device_identity, keep_device_name,
-    kept_device_identity, kept_token_rotation,
+    FileAnchorStore, FileGenerationStore, FileServerKeyStore, forget_device_identity,
+    keep_device_name, kept_device_identity, kept_token_rotation,
 };
 pub use supervisor::{
     EpochEnd, EpochEndCause, FIRST_SESSION_WITHIN, FirstSessionError, MetricsReader,
@@ -139,6 +141,10 @@ pub use supervisor::{
 #[cfg(all(unix, feature = "experimental-tun"))]
 pub use tun_supervised::SupervisedTunHandle;
 pub use udp_forward::{SupervisedUdpSocket, UdpEpoch, UdpSocketCloser, UdpSocketState};
+/// The anchors the `/v3` signed documents are verified under, followed
+/// along their succession chains, and where a client keeps what they
+/// reached ([`WarrenClientBuilder::anchor_store`]).
+pub use warren_api::{AnchorStore, FollowedAnchors, InMemoryAnchorStore};
 
 #[cfg(test)]
 mod tests;

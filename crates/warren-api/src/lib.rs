@@ -13,6 +13,7 @@ pub mod client;
 pub mod clock;
 pub mod device;
 pub mod dto;
+pub mod followed;
 pub mod route_admission;
 pub mod token_blinding;
 pub mod tokens;
@@ -41,6 +42,7 @@ pub use dto::{
     TokenEpochRequest, TokenEpochResponse, TokenIssueRequest, TokenIssueResponse,
     TokenIssuerDirectory, TokenIssuerKey,
 };
+pub use followed::{AnchorStore, FollowedAnchors, InMemoryAnchorStore};
 pub use route_admission::{CompositeServer, RouteAdmission, RouteAdmissionError};
 pub use token_blinding::{
     BLINDING_PURPOSE_BROWSER_PROXY, BLINDING_PURPOSE_PORT_ENTITLEMENT, BLINDING_PURPOSE_SESSION,

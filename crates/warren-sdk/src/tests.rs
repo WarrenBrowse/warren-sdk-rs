@@ -3240,7 +3240,7 @@ fn trust_anchors_pin_every_server_key_and_root_of_the_set() {
         client.multihop_root_pubkey_pins,
         anchors.multihop_root_pubkeys_hex
     );
-    assert!(client.directory_trust_v3.is_none());
+    assert!(client.api.followed_anchors().is_none());
 }
 
 #[test]
@@ -3256,7 +3256,13 @@ fn trust_anchors_of_a_shipped_environment_read_the_v3_directory() {
         .build()
         .expect("a pinned client builds");
 
-    assert!(client.directory_trust_v3.is_some());
+    assert!(
+        client
+            .api
+            .followed_anchors()
+            .and_then(warren_api::FollowedAnchors::directory_trust)
+            .is_some()
+    );
 }
 
 #[test]

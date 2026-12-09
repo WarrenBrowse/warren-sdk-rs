@@ -36,6 +36,34 @@ the pre-release `0.0.x` line.
   `401 account_closed`: `ClientError::AccountClosed` and
   `FfiError::AccountClosed`. It is terminal: the client logs in no more and
   every later signed call returns it at once.
+- The signed documents are read from their `/v3` routes under the composite
+  anchors of the build's channel (`trust_anchors`): the relay list
+  (`/v3/exits`), the three issuer directories (`/v3/tokens/keys`,
+  `/v3/port-entitlements/keys`, `/v3/browser-proxy/keys`) and the multi-hop
+  directory, through the contract's rule (`warren_contract::v3_read`). The
+  legacy route is read only when a `/v3` route answers `404`; a document
+  the anchors refuse is `ClientError::DocumentRefused`, and another status
+  `ClientError::ServerStatus`, never a read of the legacy route. The client
+  follows each anchor's succession chain
+  (`/v3/anchors/{anchor}/succession`) before its first `/v3` read and after
+  a refused document, which it then verifies once more, and keeps the
+  generation it reached in an `AnchorStore` (`FileAnchorStore`, or
+  `InMemoryAnchorStore` by default) set with
+  `WarrenClientBuilder::anchor_store`; a store never trades a chain for one
+  it extends (`warren_api::followed::keep_reached`). A fresh `/v3` relay list
+  or directory makes the route KEM key envelope required under the server
+  anchor at the generation followed (`CompositeServer::learned_followed`).
+  `WarrenApiClient::read_v3` takes any other `/v3` document under the same
+  anchors, and `exit_offers_seal_at` is re-exported at the crate root.
+
+### Changed
+
+- A `/v3` multi-hop directory that does not verify, an expired one, or a
+  `/v3` route answering a status other than `200` and `404`, is now an
+  error rather than a reason to read `/v2`, which handed whoever could spoil
+  the `/v3` answer the route the client was leaving. `directory_trust_v3`
+  holds the anchors it is given without following them, and takes
+  precedence over the anchors `trust_anchors` ships.
 
 ### Fixed
 

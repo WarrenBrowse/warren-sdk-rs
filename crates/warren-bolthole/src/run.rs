@@ -622,6 +622,15 @@ fn client_builder(
             warren_sdk::api::DevicePlatform::Linux,
             env!("CARGO_PKG_VERSION"),
         );
+    // A restarted gateway verifies the signed documents under the anchor
+    // generation it reached. An unreadable file keeps the process's own
+    // memory, and the anchors follow the served chain again.
+    match warren_sdk::FileAnchorStore::new(state_dir.join("anchors")) {
+        Ok(store) => builder = builder.anchor_store(std::sync::Arc::new(store)),
+        Err(_) => LOG.error(
+            "the anchor store cannot be read: the anchors start from their shipped generation",
+        ),
+    }
     if ipv6 {
         builder = builder.request_ipv6();
     }

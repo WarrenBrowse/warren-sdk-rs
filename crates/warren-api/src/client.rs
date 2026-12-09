@@ -63,6 +63,13 @@ pub enum ClientError {
     /// The response JSON did not match the expected type.
     #[error("failed to parse response JSON")]
     ResponseJson(#[source] serde_json::Error),
+    /// The response body is longer than the route ever serves, and was not
+    /// parsed.
+    #[error("response body longer than {limit} bytes")]
+    ResponseTooLarge {
+        /// The longest body the route is read with.
+        limit: usize,
+    },
     /// The request body could not be serialized.
     #[error("failed to serialize request")]
     RequestSerialize(#[source] serde_json::Error),
@@ -170,6 +177,20 @@ pub enum ClientError {
     /// it.
     #[error("the account has no active subscription")]
     NotSubscribed,
+    /// A `/v3` route answered `200` with a document the followed anchors
+    /// refuse ([`WarrenApiClient::read_v3`]): not an envelope, another
+    /// schema, a signature set they do not cover, or a body that is not the
+    /// document, still refused once the anchors followed their succession.
+    /// The client never reads the legacy route on it: a party able to spoil
+    /// a `/v3` answer would otherwise choose the route the client reads.
+    #[error("the signed document of {route} is refused")]
+    DocumentRefused {
+        /// The `/v3` route that answered.
+        route: String,
+        /// The verifier's refusal.
+        #[source]
+        reason: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 /// Signed HTTP client for the Warren account API.
@@ -198,7 +219,12 @@ pub struct WarrenApiClient<T> {
     client_label: String,
     /// The device a session is bound to.
     login_device: Option<DeviceId>,
+    /// The anchors the `/v3` documents are verified under, `None` to read
+    /// the legacy routes only.
+    followed: Option<crate::followed::FollowedAnchors>,
 }
+
+mod v3;
 
 /// The header naming the client and its version on a `/v1` request. The API
 /// counts `/v1` authentications per client version, an aggregate that
@@ -295,6 +321,7 @@ impl<T: HttpTransport> WarrenApiClient<T> {
             v1_revocations_believed: AtomicBool::new(true),
             client_label: DEFAULT_CLIENT_LABEL.to_owned(),
             login_device: None,
+            followed: None,
         }
     }
 
@@ -423,6 +450,10 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     /// `warren_discovery::verify_multihop_directory_v3`. `None` on `404`: a
     /// backend that predates the route, or one with no anchor keys loaded,
     /// and the caller then reads [`Self::fetch_multihop_directory`].
+    ///
+    /// The raw body, outside the followed anchors and their rule: a reader
+    /// that verifies the directory reads it through
+    /// [`Self::multihop_directory_v3`] instead.
     ///
     /// # Errors
     ///
@@ -620,13 +651,22 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     /// per-epoch issuer keys, so a client that blinds against the wrong
     /// directory mints credentials the server refuses.
     ///
+    /// A client holding followed anchors ([`Self::with_followed_anchors`])
+    /// reads the directory signed under its server anchor
+    /// ([`Self::issuer_directory_v3`]), and the unsigned route only when the
+    /// API has no `/v3` copy (a `404`).
+    ///
     /// # Errors
     ///
-    /// See [`Self::token_keys`].
+    /// See [`Self::token_keys`], and [`ClientError::DocumentRefused`] for a
+    /// `/v3` directory the anchors refuse.
     pub async fn token_keys_for(
         &self,
         class: crate::tokens::CredentialClass,
     ) -> Result<TokenIssuerDirectory, ClientError> {
+        if let Some(verified) = self.issuer_directory_v3(class).await? {
+            return serde_json::from_str(&verified.directory).map_err(ClientError::ResponseJson);
+        }
         let http = self.unsigned_request(Method::Get, class.keys_path(), Vec::new());
         self.send_json(http).await
     }

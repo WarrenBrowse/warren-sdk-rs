@@ -46,6 +46,9 @@ crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"
 der = { version = "0.8", default-features = false }
 data-encoding = { workspace = true }
 thiserror = { workspace = true }
+# Reports a succession chain the anchor follower refused (its generations
+# only): the read goes on under the anchor held, so nothing else says it.
+tracing = { workspace = true }
 # Parses the `Date` header of the API's answers, the server clock a device
 # whose own clock drifted stamps its signed requests with (`clock`).
 httpdate = "1"

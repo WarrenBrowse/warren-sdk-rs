@@ -1,6 +1,7 @@
 //! The client reads the multi-hop directory from `/v3` when it holds the
-//! composite anchors, and from `/v2` when the backend has no `/v3` copy or
-//! serves one that does not verify.
+//! composite anchors, and from `/v2` only when the backend answers `404` on
+//! `/v3`: a `/v3` copy that does not verify, an expired one or another
+//! status is an error, never a read of `/v2`.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,24 +11,37 @@ use warren_discovery_core::suite_types::{
     TrustAnchor,
 };
 use warren_discovery_core::{DirectoryTrustV3, EnvelopeTrust};
-use warren_sdk::WarrenClient;
-use warren_sdk::api::{HttpRequest, HttpResponse, HttpTransport, TransportError};
+use warren_sdk::api::{ClientError, HttpRequest, HttpResponse, HttpTransport, TransportError};
 use warren_sdk::discovery::multihop_directory::test_helpers::{
     DirectoryV3Signers, mint_directory_json, mint_directory_v3_json,
 };
 use warren_sdk::identity::WarrenIdentity;
+use warren_sdk::{SdkError, WarrenClient};
 
 /// Serves `/v3` and `/v2` copies by path and records what was asked.
 #[derive(Clone)]
 struct Routes {
     v3: Option<String>,
     v2: String,
+    /// The status the `/v3` route answers instead of its copy, if any.
+    v3_status: Arc<Mutex<Option<u16>>>,
     asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Routes {
+    fn fail_v3_with(&self, status: u16) {
+        *self.v3_status.lock().unwrap() = Some(status);
+    }
 }
 
 impl HttpTransport for Routes {
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
         self.asked.lock().unwrap().push(req.url.clone());
+        if req.url.ends_with("/v3/multihop/directory")
+            && let Some(status) = *self.v3_status.lock().unwrap()
+        {
+            return Ok(HttpResponse::new(status, Vec::new()));
+        }
         let body = if req.url.ends_with("/v3/multihop/directory") {
             self.v3.clone()
         } else if req.url.ends_with("/v2/multihop/directory") {
@@ -155,6 +169,7 @@ fn routes(v3: Option<String>, v2: String) -> Routes {
     Routes {
         v3,
         v2,
+        v3_status: Arc::new(Mutex::new(None)),
         asked: Arc::new(Mutex::new(Vec::new())),
     }
 }
@@ -207,24 +222,53 @@ async fn a_backend_without_v3_leaves_the_client_on_v2() {
 }
 
 #[tokio::test]
-async fn a_v3_copy_signed_outside_the_anchor_is_set_aside_for_v2() {
+async fn a_v3_copy_signed_outside_the_anchor_is_refused_and_v2_is_never_read() {
     let fleet = Fleet::new();
     let stranger = composite("server", 9);
     let served = routes(Some(fleet.v3(&stranger, 7)), fleet.v2(3));
     let client = fleet.client(served.clone(), true);
 
-    let dir = client
-        .fetch_multihop_directory_full()
-        .await
-        .expect("a directory");
+    let refused = client.fetch_multihop_directory_full().await;
 
-    assert_eq!(dir.generation, 3, "the /v3 copy was not believed");
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Api(ClientError::DocumentRefused { .. }))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(
+        !asked_v2(&served),
+        "a refused /v3 copy is never traded for /v2"
+    );
     assert!(!client.requires_route_kem_envelope());
 }
 
 #[tokio::test]
-async fn an_expired_v3_copy_is_set_aside_for_a_fresh_v2_one() {
-    // A stack whose `/v3` signing stalled still serves a valid `/v2`.
+async fn a_v3_route_answering_another_status_is_an_error_and_v2_is_never_read() {
+    let fleet = Fleet::new();
+    let served = routes(None, fleet.v2(3));
+    let client = fleet.client(served.clone(), true);
+    served.fail_v3_with(500);
+
+    let refused = client.fetch_multihop_directory_full().await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Api(ClientError::ServerStatus { status: 500, .. }))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(!asked_v2(&served));
+}
+
+#[tokio::test]
+async fn an_expired_v3_copy_is_stale_and_v2_is_never_read() {
+    // A stack whose `/v3` signing stalled: an old copy replayed must not
+    // move the client to `/v2` either.
     let fleet = Fleet::new();
     let (signed_at, _) = Fleet::window();
     let expired = mint_directory_v3_json(
@@ -241,13 +285,50 @@ async fn an_expired_v3_copy_is_set_aside_for_a_fresh_v2_one() {
     let served = routes(Some(expired), fleet.v2(3));
     let client = fleet.client(served.clone(), true);
 
-    let dir = client
-        .fetch_multihop_directory_full()
-        .await
-        .expect("a directory");
+    let refused = client.fetch_multihop_directory_full().await;
 
-    assert_eq!(dir.generation, 3);
+    assert!(
+        matches!(refused, Err(SdkError::StaleMultihopDirectory)),
+        "{:?}",
+        refused.err()
+    );
+    assert!(!asked_v2(&served));
     assert!(!client.requires_route_kem_envelope());
+}
+
+#[tokio::test]
+async fn a_v3_copy_below_the_generation_floor_is_refused_and_teaches_nothing() {
+    use warren_sdk::{GenerationStore, InMemoryGenerationStore};
+
+    let fleet = Fleet::new();
+    let served = routes(Some(fleet.v3(&fleet.server, 7)), fleet.v2(3));
+    let floor = Arc::new(InMemoryGenerationStore::default());
+    floor.store_floor(9);
+    let (identity, _m) = WarrenIdentity::generate();
+    let client = WarrenClient::builder()
+        .identity(identity)
+        .api_base("https://api.example.test")
+        .server_pubkey_pin(hex::encode(fleet.server_legacy.verifying_key().as_bytes()))
+        .multihop_root_pubkey_pin(hex::encode(fleet.root_legacy.verifying_key().as_bytes()))
+        .directory_trust_v3(fleet.trust())
+        .multihop_generation_store(floor)
+        .build_with_transport(served.clone())
+        .expect("build");
+
+    let refused = client.fetch_multihop_directory_full().await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::RolledBackMultihopDirectory { got: 7, floor: 9 })
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(
+        !client.requires_route_kem_envelope(),
+        "a replayed older copy proves nothing the floor did not refuse"
+    );
 }
 
 #[tokio::test]

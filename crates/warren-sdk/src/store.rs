@@ -10,7 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use warren_api::DeviceIdentity;
+use warren_api::{AnchorStore, DeviceIdentity};
+use warren_contract::product::AnchorSuccessionChain;
 
 use crate::{GenerationStore, ServerKeyStore};
 
@@ -92,6 +93,81 @@ impl ServerKeyStore for FileServerKeyStore {
             *pin = Some(server_pubkey_hex.to_owned());
             let _ = std::fs::write(&self.path, server_pubkey_hex);
         }
+    }
+}
+
+/// An [`AnchorStore`] that keeps, in one JSON file, the succession
+/// statements each followed anchor reached
+/// ([`crate::WarrenClientBuilder::anchor_store`]), so a restarted client
+/// verifies the `/v3` documents under the generation it reached before it
+/// asks the network. Keep it beside the other state files.
+///
+/// The file holds public statements only. Writes are best-effort (the trait
+/// has no error channel) and whole, through a side file: a store that
+/// cannot write leaves the anchor at its shipped generation at the next
+/// start, which then follows the served chain again. Each write starts from
+/// the file as it is, so processes sharing one state directory never move
+/// an anchor back.
+#[derive(Debug)]
+pub struct FileAnchorStore {
+    path: PathBuf,
+    kept: Mutex<Vec<AnchorSuccessionChain>>,
+}
+
+impl FileAnchorStore {
+    /// Opens (or initializes) the store at `path`, reading what it kept. A
+    /// missing file, or one that does not parse, keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::Error`] if `path` exists but cannot be read.
+    pub fn new(path: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        let kept = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            path,
+            kept: Mutex::new(kept),
+        })
+    }
+}
+
+impl AnchorStore for FileAnchorStore {
+    fn load(&self, subject: &str) -> Option<AnchorSuccessionChain> {
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|kept| kept.subject == subject)
+            .cloned()
+    }
+
+    fn store(&self, reached: &AnchorSuccessionChain) {
+        use warren_api::followed::keep_reached;
+
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        // Another process on the same state directory may have written a
+        // longer chain since this one opened the file: start from the file,
+        // so the store only ever moves each anchor forward.
+        let on_disk: Vec<AnchorSuccessionChain> = std::fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let mut merged = on_disk.clone();
+        for chain in kept.iter().chain(std::iter::once(reached)) {
+            keep_reached(&mut merged, chain);
+        }
+        // Compared with the file rather than with memory, so a write that
+        // failed is tried again at the next store.
+        if merged != on_disk
+            && let Ok(json) = serde_json::to_vec(&merged)
+        {
+            let _ = write_whole(&self.path, &json);
+        }
+        *kept = merged;
     }
 }
 

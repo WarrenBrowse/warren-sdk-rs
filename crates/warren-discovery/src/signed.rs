@@ -63,6 +63,14 @@ fn relay_from_warren(wr: &WarrenRelay) -> Relay {
     })
 }
 
+/// The list a `/v3/exits` read verified (`warren_api`'s `relay_list_v3`), in
+/// the flat model, so both routes feed one selector.
+impl From<warren_discovery_core::VerifiedRelayList> for VerifiedRelayList {
+    fn from(verified: warren_discovery_core::VerifiedRelayList) -> Self {
+        project(verified)
+    }
+}
+
 fn project(v: warren_discovery_core::VerifiedRelayList) -> VerifiedRelayList {
     VerifiedRelayList {
         relays: RelayList::new(v.relays.relays().iter().map(relay_from_warren).collect()),
@@ -144,6 +152,60 @@ mod tests {
             exit_descriptor: None,
             edge_cert_sha256: None,
         }
+    }
+
+    #[test]
+    fn a_v3_list_reaches_the_flat_model_with_the_relays_of_its_nodes() {
+        use warren_discovery_core::suite_types::{
+            AnchorKey, HolderSeed, KeyClass, KeyPurpose, PolicyRow, SigAlg, SigPolicy,
+            SigningKey as AnchorSigningKey, TrustAnchor,
+        };
+        use warren_discovery_core::{
+            EnvelopeTrust, RelayListV3, sign_relay_list_v3, verify_relay_list_v3,
+        };
+
+        let server = AnchorSigningKey::derive(
+            &HolderSeed::from_bytes([0x0c; 32]),
+            KeyClass::new("server").unwrap(),
+            SigAlg::ANCHOR,
+            KeyPurpose::Objects,
+        )
+        .unwrap();
+        let trust = EnvelopeTrust {
+            anchor: TrustAnchor::new(
+                b"warren/test/server".to_vec(),
+                1,
+                vec![AnchorKey {
+                    key: server.public_key().clone(),
+                    purpose: KeyPurpose::Objects,
+                }],
+            ),
+            row: PolicyRow::new(
+                SigPolicy::Hybrid,
+                vec![SigAlg::ANCHOR],
+                vec![SigAlg::ANCHOR],
+                Vec::new(),
+            )
+            .unwrap(),
+        };
+        let list = RelayListV3 {
+            nodes: vec![node(Some(true))],
+            generation: 4,
+            signed_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+        };
+        let raw = serde_json::to_string(&sign_relay_list_v3(&list, &[&server]).unwrap()).unwrap();
+
+        let verified: VerifiedRelayList = verify_relay_list_v3(&raw, &trust)
+            .expect("verify must pass")
+            .into();
+
+        assert_eq!(verified.generation, 4);
+        assert_eq!(verified.expires_at, 1_700_086_400);
+        let relays = verified.relays.relays();
+        assert_eq!(relays.len(), 1);
+        assert_eq!(relays[0].endpoint_id()[0], 0x11);
+        assert_eq!(relays[0].port_forward(), Some(true));
     }
 
     #[test]

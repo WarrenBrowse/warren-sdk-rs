@@ -1,0 +1,842 @@
+//! The `/v3` reads of the API client against a fake API: each document is
+//! verified under the followed server anchor, a forged one is refused and
+//! never traded for the legacy route, a `404` alone reads the legacy route,
+//! and the anchor follows its succession chain at start and on a refusal.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use warren_contract::product::{Anchor, AnchorSuccessionChain};
+use warren_contract::v3_read::FollowedAnchor;
+use warren_discovery_core::{
+    BROWSER_PROXY_DIRECTORY_PATH, DirectoryTrustV3, EnvelopeTrust, PORT_ENTITLEMENT_DIRECTORY_PATH,
+    RelayListV3, SESSION_TOKEN_DIRECTORY_PATH, SignedEnvelope, schema, sign_document,
+    sign_issuer_directory_v3, sign_relay_list_v3,
+};
+use warren_identity::WarrenIdentity;
+use warrenguard_suite::signature::{
+    AnchorKey, HolderSeed, KeyClass, KeyPurpose, SignedSuccession, SigningKey, SuccessionStatement,
+    TrustAnchor,
+};
+use warrenguard_suite::{PolicyRow, SigAlg, SigPolicy};
+
+use crate::followed::{AnchorStore, FollowedAnchors, InMemoryAnchorStore};
+use crate::tokens::CredentialClass;
+use crate::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError};
+use crate::{ClientError, WarrenApiClient};
+
+const BASE: &str = "https://api.example.test";
+const SUBJECT: &str = "warren/test/server";
+const SUCCESSION: &str = "/v3/anchors/server/succession";
+
+/// The answers programmed for each path: a status and a body, in turn.
+type Answers = HashMap<String, VecDeque<(u16, String)>>;
+
+/// Runs once, when its path is asked for the given time.
+type Hook = (String, usize, Box<dyn FnOnce() + Send>);
+
+/// Answers each path in turn from what a test programmed (the last answer
+/// of a path repeats), `404` for any other, and records every path asked.
+/// Every answer yields to the runtime first, so two reads interleave.
+#[derive(Clone, Default)]
+struct Routes {
+    answers: Arc<Mutex<Answers>>,
+    asked: Arc<Mutex<Vec<String>>>,
+    /// The transport failures left to answer each path with.
+    failures: Arc<Mutex<HashMap<String, usize>>>,
+    hooks: Arc<Mutex<Vec<Hook>>>,
+}
+
+impl Routes {
+    /// The next `times` requests for `path` fail in the transport.
+    fn fail(&self, path: &str, times: usize) -> &Self {
+        self.failures.lock().unwrap().insert(path.to_owned(), times);
+        self
+    }
+
+    /// Runs `hook` when `path` is asked for the `nth` time, before it is
+    /// answered.
+    fn when_asked(&self, path: &str, nth: usize, hook: impl FnOnce() + Send + 'static) {
+        self.hooks
+            .lock()
+            .unwrap()
+            .push((path.to_owned(), nth, Box::new(hook)));
+    }
+
+    fn serve(&self, path: &str, status: u16, body: impl Into<String>) -> &Self {
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), VecDeque::from([(status, body.into())]));
+        self
+    }
+
+    fn serve_in_turn(&self, path: &str, answers: Vec<(u16, String)>) -> &Self {
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), answers.into());
+        self
+    }
+
+    fn times_asked(&self, path: &str) -> usize {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| *asked == path)
+            .count()
+    }
+
+    fn asked_any_v3(&self) -> bool {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|asked| asked.starts_with("/v3/"))
+    }
+}
+
+impl HttpTransport for Routes {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        tokio::task::yield_now().await;
+        let path = request
+            .url
+            .strip_prefix(BASE)
+            .unwrap_or(&request.url)
+            .to_owned();
+        let nth = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(path.clone());
+            asked.iter().filter(|asked| **asked == path).count()
+        };
+        let hook = {
+            let mut hooks = self.hooks.lock().unwrap();
+            hooks
+                .iter()
+                .position(|(p, n, _)| *p == path && *n == nth)
+                .map(|at| hooks.remove(at).2)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        if let Some(left) = self.failures.lock().unwrap().get_mut(&path)
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(TransportError::Io("connection reset".to_owned()));
+        }
+        let mut answers = self.answers.lock().unwrap();
+        let (status, body) = match answers.get_mut(&path) {
+            Some(queue) if queue.len() > 1 => queue.pop_front().unwrap(),
+            Some(queue) => queue.front().cloned().unwrap(),
+            None => (404, "not found".to_owned()),
+        };
+        Ok(HttpResponse::new(status, body.into_bytes()))
+    }
+}
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::derive(
+        &HolderSeed::from_bytes([seed; 32]),
+        KeyClass::new("server").unwrap(),
+        SigAlg::ANCHOR,
+        KeyPurpose::Objects,
+    )
+    .unwrap()
+}
+
+fn row() -> PolicyRow {
+    PolicyRow::new(
+        SigPolicy::Hybrid,
+        vec![SigAlg::ANCHOR],
+        vec![SigAlg::ANCHOR],
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+fn signs_objects(key: &SigningKey) -> AnchorKey {
+    AnchorKey {
+        key: key.public_key().clone(),
+        purpose: KeyPurpose::Objects,
+    }
+}
+
+/// A follower holding generation 1 under `key`. Its statements are held to
+/// the composite alone: the shipped succession row adds a hash-based key,
+/// far too slow to sign in a debug test, and the rule followed is the same.
+fn follower(key: &SigningKey) -> FollowedAnchor {
+    FollowedAnchor::new(
+        TrustAnchor::new(SUBJECT.as_bytes().to_vec(), 1, vec![signs_objects(key)]),
+        row(),
+        row(),
+    )
+}
+
+/// The statement that moves the anchor to `generation`, held by `next`,
+/// signed by the generation it replaces.
+fn statement(signer: &SigningKey, next: &SigningKey, generation: u64) -> String {
+    let statement = SuccessionStatement {
+        subject: SUBJECT.as_bytes().to_vec(),
+        generation,
+        keys: vec![signs_objects(next)],
+    };
+    hex::encode(
+        SignedSuccession::sign(&statement, &[(signer, [7; 32])])
+            .unwrap()
+            .encode(),
+    )
+}
+
+fn chain(statements: &[&str]) -> String {
+    serde_json::to_string(&AnchorSuccessionChain {
+        subject: SUBJECT.to_owned(),
+        statements_hex: statements.iter().map(|s| (*s).to_owned()).collect(),
+    })
+    .unwrap()
+}
+
+fn anchors_with(key: &SigningKey, store: Arc<dyn AnchorStore>) -> FollowedAnchors {
+    FollowedAnchors::new(follower(key), None, store)
+}
+
+fn anchors(key: &SigningKey) -> FollowedAnchors {
+    anchors_with(key, Arc::new(InMemoryAnchorStore::default()))
+}
+
+fn client(routes: &Routes, anchors: Option<FollowedAnchors>) -> WarrenApiClient<Routes> {
+    let client = WarrenApiClient::new(BASE, WarrenIdentity::from_seed(&[0x11; 32]), routes.clone());
+    match anchors {
+        Some(anchors) => client.with_followed_anchors(anchors),
+        None => client,
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn envelope(envelope: &SignedEnvelope) -> String {
+    serde_json::to_string(envelope).unwrap()
+}
+
+fn relay_list(generation: u64) -> RelayListV3 {
+    RelayListV3 {
+        nodes: Vec::new(),
+        generation,
+        signed_at: now() - 60,
+        expires_at: now() + 3600,
+    }
+}
+
+/// The issuer directory each route serves, named after its source so a
+/// read says where it came from.
+fn directory(issuer_name: &str) -> String {
+    format!(
+        r#"{{"issuer_name":"{issuer_name}","token_type":2,"epoch_secs":3600,"context_label":"warren/test","quota_per_epoch":4,"prefetch_epochs":1,"keys":[]}}"#
+    )
+}
+
+/// One signed document the client reads.
+#[derive(Clone, Copy, Debug)]
+enum Doc {
+    RelayList,
+    Issuer(CredentialClass),
+}
+
+const DOCS: [Doc; 4] = [
+    Doc::RelayList,
+    Doc::Issuer(CredentialClass::Session),
+    Doc::Issuer(CredentialClass::PortEntitlement),
+    Doc::Issuer(CredentialClass::BrowserProxy),
+];
+
+/// Where a read took its document from.
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    V3,
+    Legacy,
+}
+
+impl Doc {
+    fn v3_path(self) -> &'static str {
+        match self {
+            Doc::RelayList => "/v3/exits",
+            Doc::Issuer(CredentialClass::Session) => "/v3/tokens/keys",
+            Doc::Issuer(CredentialClass::PortEntitlement) => "/v3/port-entitlements/keys",
+            Doc::Issuer(CredentialClass::BrowserProxy) => "/v3/browser-proxy/keys",
+        }
+    }
+
+    fn legacy_path(self) -> &'static str {
+        match self {
+            Doc::RelayList => "/v2/exits",
+            Doc::Issuer(class) => class.keys_path(),
+        }
+    }
+
+    fn plain_path(class: CredentialClass) -> &'static str {
+        match class {
+            CredentialClass::Session => SESSION_TOKEN_DIRECTORY_PATH,
+            CredentialClass::PortEntitlement => PORT_ENTITLEMENT_DIRECTORY_PATH,
+            CredentialClass::BrowserProxy => BROWSER_PROXY_DIRECTORY_PATH,
+        }
+    }
+
+    /// The `/v3` copy, signed by `signer`.
+    fn signed(self, signer: &SigningKey) -> String {
+        match self {
+            Doc::RelayList => envelope(&sign_relay_list_v3(&relay_list(5), &[signer]).unwrap()),
+            Doc::Issuer(class) => envelope(
+                &sign_issuer_directory_v3(
+                    Self::plain_path(class),
+                    directory("signed"),
+                    now() - 60,
+                    &[signer],
+                )
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// The `/v3` copy with its body changed after signing.
+    fn changed(self, signer: &SigningKey) -> String {
+        let mut changed: SignedEnvelope = serde_json::from_str(&self.signed(signer)).unwrap();
+        changed.body = match self {
+            Doc::RelayList => changed.body.replace("\"generation\":5", "\"generation\":6"),
+            Doc::Issuer(_) => changed.body.replace("signed", "forged"),
+        };
+        envelope(&changed)
+    }
+
+    /// A body the anchor signed as another kind of document.
+    fn wrong_schema(self, signer: &SigningKey) -> String {
+        match self {
+            Doc::RelayList => {
+                envelope(&sign_document(schema::NOTICES_V3, &relay_list(5), &[signer]).unwrap())
+            }
+            Doc::Issuer(class) => {
+                let other = match class {
+                    CredentialClass::Session => CredentialClass::PortEntitlement,
+                    _ => CredentialClass::Session,
+                };
+                // A directory of another class replayed on this route.
+                Doc::Issuer(other).signed(signer)
+            }
+        }
+    }
+
+    /// Serves the legacy copy beside whatever `/v3` answers.
+    fn serve_legacy(self, routes: &Routes) {
+        let body = match self {
+            Doc::RelayList => "legacy relay list".to_owned(),
+            Doc::Issuer(_) => directory("legacy"),
+        };
+        routes.serve(self.legacy_path(), 200, body);
+    }
+
+    /// Reads the document as the client does.
+    async fn read(self, client: &WarrenApiClient<Routes>) -> Result<Source, ClientError> {
+        match self {
+            Doc::RelayList => Ok(match client.relay_list_v3().await? {
+                Some(list) => {
+                    assert_eq!(list.generation, 5);
+                    Source::V3
+                }
+                None => Source::Legacy,
+            }),
+            Doc::Issuer(class) => {
+                let directory = client.token_keys_for(class).await?;
+                Ok(match directory.issuer_name.as_str() {
+                    "signed" => Source::V3,
+                    "legacy" => Source::Legacy,
+                    other => panic!("{self:?}: a directory named {other}"),
+                })
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_document_is_read_from_v3_under_the_followed_server_anchor() {
+    let a = key(1);
+    for doc in DOCS {
+        let routes = Routes::default();
+        routes.serve(doc.v3_path(), 200, doc.signed(&a));
+        doc.serve_legacy(&routes);
+        let client = client(&routes, Some(anchors(&a)));
+
+        assert_eq!(
+            doc.read(&client).await.expect("verified"),
+            Source::V3,
+            "{doc:?}"
+        );
+        assert_eq!(routes.times_asked(doc.legacy_path()), 0, "{doc:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_forged_v3_document_is_refused_and_never_traded_for_the_legacy_route() {
+    let (a, stranger) = (key(1), key(9));
+    for doc in DOCS {
+        for (forgery, body) in [
+            ("changed body", doc.changed(&a)),
+            ("foreign signer", doc.signed(&stranger)),
+            ("wrong schema", doc.wrong_schema(&a)),
+            ("not an envelope", "{\"nodes\":[]}".to_owned()),
+        ] {
+            let routes = Routes::default();
+            routes.serve(doc.v3_path(), 200, body);
+            doc.serve_legacy(&routes);
+            let client = client(&routes, Some(anchors(&a)));
+
+            let refused = doc.read(&client).await;
+
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ClientError::DocumentRefused { route, .. }) if route == doc.v3_path()
+                ),
+                "{doc:?} {forgery}: {refused:?}"
+            );
+            assert_eq!(
+                routes.times_asked(doc.legacy_path()),
+                0,
+                "{doc:?} {forgery}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_404_on_v3_reads_the_legacy_route() {
+    let a = key(1);
+    for doc in DOCS {
+        let routes = Routes::default();
+        doc.serve_legacy(&routes);
+        let client = client(&routes, Some(anchors(&a)));
+
+        assert_eq!(
+            doc.read(&client).await.expect("legacy"),
+            Source::Legacy,
+            "{doc:?}"
+        );
+        assert_eq!(routes.times_asked(doc.v3_path()), 1, "{doc:?}");
+    }
+}
+
+#[tokio::test]
+async fn another_status_on_v3_is_an_error_and_never_the_legacy_route() {
+    let a = key(1);
+    for doc in DOCS {
+        for status in [500, 503, 403, 204] {
+            let routes = Routes::default();
+            routes.serve(doc.v3_path(), status, "");
+            doc.serve_legacy(&routes);
+            let client = client(&routes, Some(anchors(&a)));
+
+            let refused = doc.read(&client).await;
+
+            assert!(
+                matches!(&refused, Err(ClientError::ServerStatus { status: s, .. }) if *s == status),
+                "{doc:?} {status}: {refused:?}"
+            );
+            assert_eq!(routes.times_asked(doc.legacy_path()), 0, "{doc:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_client_without_followed_anchors_never_asks_v3() {
+    for doc in DOCS {
+        let routes = Routes::default();
+        routes.serve(doc.v3_path(), 200, doc.signed(&key(1)));
+        doc.serve_legacy(&routes);
+        let client = client(&routes, None);
+
+        assert_eq!(
+            doc.read(&client).await.expect("legacy"),
+            Source::Legacy,
+            "{doc:?}"
+        );
+        assert!(!routes.asked_any_v3(), "{doc:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_chain_is_followed_before_the_first_read_and_kept_in_the_store() {
+    let (a, b) = (key(1), key(2));
+    let routes = Routes::default();
+    routes
+        .serve(SUCCESSION, 200, chain(&[&statement(&a, &b, 2)]))
+        .serve("/v3/exits", 200, Doc::RelayList.signed(&b));
+    let store = Arc::new(InMemoryAnchorStore::default());
+    let anchors = anchors_with(&a, store.clone());
+    let client = client(&routes, Some(anchors.clone()));
+
+    for _ in 0..2 {
+        assert!(client.relay_list_v3().await.expect("read").is_some());
+    }
+
+    assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
+    assert_eq!(
+        routes.asked.lock().unwrap()[..2],
+        [SUCCESSION.to_owned(), "/v3/exits".to_owned()],
+        "the chain is asked for before the first document"
+    );
+    assert_eq!(
+        routes.times_asked(SUCCESSION),
+        1,
+        "the chain is asked for once at start, not at every read"
+    );
+    assert_eq!(
+        store.load(SUBJECT).map(|kept| kept.statements_hex.len()),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_document_follows_the_chain_and_is_verified_once_more() {
+    let (a, b) = (key(1), key(2));
+    let routes = Routes::default();
+    // The anchor rotated after this client started.
+    routes
+        .serve_in_turn(
+            SUCCESSION,
+            vec![(404, String::new()), (200, chain(&[&statement(&a, &b, 2)]))],
+        )
+        .serve("/v3/exits", 200, Doc::RelayList.signed(&b));
+    let store = Arc::new(InMemoryAnchorStore::default());
+    let anchors = anchors_with(&a, store.clone());
+    let client = client(&routes, Some(anchors.clone()));
+
+    assert!(client.relay_list_v3().await.expect("verified").is_some());
+
+    assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
+    assert_eq!(routes.times_asked(SUCCESSION), 2);
+    assert_eq!(
+        routes.times_asked("/v3/exits"),
+        1,
+        "verified once more, not fetched"
+    );
+    assert!(store.load(SUBJECT).is_some(), "the reached anchor is kept");
+}
+
+#[tokio::test]
+async fn a_document_still_refused_once_the_chain_is_followed_is_an_error() {
+    let (a, b, stranger) = (key(1), key(2), key(9));
+    let routes = Routes::default();
+    routes
+        .serve(SUCCESSION, 200, chain(&[&statement(&a, &b, 2)]))
+        .serve("/v3/exits", 200, Doc::RelayList.signed(&stranger));
+    let anchors = anchors(&a);
+    let client = client(&routes, Some(anchors.clone()));
+
+    let refused = client.relay_list_v3().await;
+
+    assert!(
+        matches!(refused, Err(ClientError::DocumentRefused { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
+}
+
+#[tokio::test]
+async fn a_later_shorter_chain_is_refused_and_the_generation_reached_is_kept() {
+    let (a, b, c) = (key(1), key(2), key(3));
+    let (st2, st3) = (statement(&a, &b, 2), statement(&b, &c, 3));
+    let routes = Routes::default();
+    routes.serve(SUCCESSION, 200, chain(&[&st2, &st3]));
+    let store = Arc::new(InMemoryAnchorStore::default());
+    let anchors = anchors_with(&a, store.clone());
+    let client = client(&routes, Some(anchors.clone()));
+    assert!(client.follow_anchors().await.expect("followed"));
+    assert_eq!(anchors.generation(Anchor::ServerKey), Some(3));
+
+    for shorter in [chain(&[&st2]), chain(&[])] {
+        routes.serve(SUCCESSION, 200, shorter);
+        assert!(!client.follow_anchors().await.expect("asked"));
+        assert_eq!(anchors.generation(Anchor::ServerKey), Some(3));
+        assert_eq!(
+            store.load(SUBJECT).map(|kept| kept.statements_hex),
+            Some(vec![st2.clone(), st3.clone()])
+        );
+    }
+
+    routes.serve("/v3/exits", 200, Doc::RelayList.signed(&c));
+    assert!(client.relay_list_v3().await.expect("verified").is_some());
+}
+
+#[tokio::test]
+async fn a_restarted_client_verifies_under_the_generation_it_kept_without_asking_first() {
+    let (a, b) = (key(1), key(2));
+    let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
+    let first = anchors_with(&a, store.clone());
+    assert!(
+        first
+            .apply_chain(
+                Anchor::ServerKey,
+                &serde_json::from_str(&chain(&[&statement(&a, &b, 2)])).unwrap()
+            )
+            .advanced
+    );
+
+    let restarted = anchors_with(&a, store);
+    assert_eq!(restarted.generation(Anchor::ServerKey), Some(2));
+
+    // The succession route no longer answers: the kept generation is enough.
+    let routes = Routes::default();
+    routes.serve("/v3/exits", 200, Doc::RelayList.signed(&b));
+    let client = client(&routes, Some(restarted));
+    assert!(client.relay_list_v3().await.expect("verified").is_some());
+}
+
+#[tokio::test]
+async fn the_root_anchor_follows_its_own_chain_and_the_directory_trust_moves_with_it() {
+    const ROOT: &str = "warren/test/root";
+    let (server, root, next_root) = (key(1), key(4), key(5));
+    let root_follower = FollowedAnchor::new(
+        TrustAnchor::new(ROOT.as_bytes().to_vec(), 1, vec![signs_objects(&root)]),
+        row(),
+        row(),
+    );
+    let root_statement = SuccessionStatement {
+        subject: ROOT.as_bytes().to_vec(),
+        generation: 2,
+        keys: vec![signs_objects(&next_root)],
+    };
+    let root_chain = serde_json::to_string(&AnchorSuccessionChain {
+        subject: ROOT.to_owned(),
+        statements_hex: vec![hex::encode(
+            SignedSuccession::sign(&root_statement, &[(&root, [7; 32])])
+                .unwrap()
+                .encode(),
+        )],
+    })
+    .unwrap();
+    let routes = Routes::default();
+    routes.serve("/v3/anchors/multihop_root/succession", 200, root_chain);
+    let store = Arc::new(InMemoryAnchorStore::default());
+    let anchors = FollowedAnchors::new(follower(&server), Some(root_follower), store.clone());
+    let client = client(&routes, Some(anchors.clone()));
+
+    assert!(client.follow_anchors().await.expect("followed"));
+
+    assert_eq!(anchors.generation(Anchor::ServerKey), Some(1));
+    assert_eq!(anchors.generation(Anchor::MultihopRoot), Some(2));
+    let trust = anchors.directory_trust().expect("a root is held");
+    assert_eq!(trust.root.anchor.generation(), 2);
+    assert_eq!(
+        trust.root.anchor.keys()[0].key,
+        next_root.public_key().clone()
+    );
+    assert_eq!(
+        anchors.root_trust().map(|root| root.anchor.generation()),
+        Some(2)
+    );
+    assert_eq!(anchors.server_trust().anchor.generation(), 1);
+    assert!(store.load(ROOT).is_some());
+    assert!(
+        store.load(SUBJECT).is_none(),
+        "the server anchor did not move"
+    );
+}
+
+#[tokio::test]
+async fn a_held_trust_is_never_followed() {
+    let a = key(1);
+    let trust = |key: &SigningKey| EnvelopeTrust {
+        anchor: TrustAnchor::new(SUBJECT.as_bytes().to_vec(), 1, vec![signs_objects(key)]),
+        row: row(),
+    };
+    let anchors = FollowedAnchors::held(DirectoryTrustV3 {
+        server: trust(&a),
+        root: trust(&key(4)),
+    });
+    let routes = Routes::default();
+    routes
+        .serve(SUCCESSION, 200, chain(&[&statement(&a, &key(2), 2)]))
+        .serve("/v3/exits", 200, Doc::RelayList.signed(&a));
+    let client = client(&routes, Some(anchors.clone()));
+
+    assert!(client.relay_list_v3().await.expect("verified").is_some());
+    assert!(!client.follow_anchors().await.expect("nothing to follow"));
+    assert_eq!(routes.times_asked(SUCCESSION), 0);
+    assert_eq!(anchors.generation(Anchor::ServerKey), Some(1));
+}
+
+#[tokio::test]
+async fn a_document_signed_under_a_generation_another_reader_reached_is_verified() {
+    let (a, b) = (key(1), key(2));
+    let rotated = chain(&[&statement(&a, &b, 2)]);
+    let routes = Routes::default();
+    routes
+        .serve_in_turn(
+            SUCCESSION,
+            vec![(404, String::new()), (200, rotated.clone())],
+        )
+        .serve("/v3/exits", 200, Doc::RelayList.signed(&b));
+    let anchors = anchors(&a);
+    // Another reader of the same anchors follows the chain while this read
+    // asks for it, so this read finds nothing left to advance.
+    let other = anchors.clone();
+    let parsed: AnchorSuccessionChain = serde_json::from_str(&rotated).unwrap();
+    routes.when_asked(SUCCESSION, 2, move || {
+        assert!(other.apply_chain(Anchor::ServerKey, &parsed).advanced);
+    });
+    let client = client(&routes, Some(anchors.clone()));
+
+    let read = client.relay_list_v3().await;
+
+    assert!(matches!(read, Ok(Some(_))), "{read:?}");
+    assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
+}
+
+#[tokio::test]
+async fn concurrent_first_reads_ask_for_the_chain_once() {
+    let (a, b) = (key(1), key(2));
+    let routes = Routes::default();
+    routes
+        .serve(SUCCESSION, 200, chain(&[&statement(&a, &b, 2)]))
+        .serve("/v3/exits", 200, Doc::RelayList.signed(&b));
+    let client = client(&routes, Some(anchors(&a)));
+
+    let (first, second) = tokio::join!(client.relay_list_v3(), client.relay_list_v3());
+
+    assert!(matches!(first, Ok(Some(_))), "{first:?}");
+    assert!(matches!(second, Ok(Some(_))), "{second:?}");
+    assert_eq!(routes.times_asked(SUCCESSION), 1);
+}
+
+#[tokio::test]
+async fn a_start_follow_that_cannot_reach_the_api_is_tried_again_at_the_next_read() {
+    let (a, b) = (key(1), key(2));
+    let routes = Routes::default();
+    routes
+        .serve(SUCCESSION, 200, chain(&[&statement(&a, &b, 2)]))
+        .serve("/v3/exits", 200, Doc::RelayList.signed(&b))
+        .fail(SUCCESSION, 1);
+    let client = client(&routes, Some(anchors(&a)));
+
+    let failed = client.relay_list_v3().await;
+    assert!(
+        matches!(failed, Err(ClientError::Transport(_))),
+        "{failed:?}"
+    );
+    assert_eq!(routes.times_asked("/v3/exits"), 0);
+
+    let read = client.relay_list_v3().await;
+    assert!(matches!(read, Ok(Some(_))), "{read:?}");
+    assert_eq!(routes.times_asked(SUCCESSION), 2);
+}
+
+#[tokio::test]
+async fn a_succession_route_answering_nothing_usable_keeps_the_anchor_held() {
+    let (a, b) = (key(1), key(2));
+    // A chain the follower would apply, carried in a body past the largest
+    // document a client reads.
+    let oversize = format!(
+        "{}{}",
+        chain(&[&statement(&a, &b, 2)]),
+        " ".repeat(warren_contract::envelope::MAX_ENVELOPE_LEN)
+    );
+    for (case, status, body) in [
+        ("server error", 500, String::new()),
+        ("not a chain", 200, "not json".to_owned()),
+        (
+            "account closed",
+            401,
+            r#"{"error":"account_closed"}"#.to_owned(),
+        ),
+        (
+            "update required",
+            401,
+            r#"{"error":"update_required"}"#.to_owned(),
+        ),
+        ("oversize", 200, oversize),
+    ] {
+        let routes = Routes::default();
+        routes
+            .serve(SUCCESSION, status, body)
+            .serve("/v3/exits", 200, Doc::RelayList.signed(&a));
+        let anchors = anchors(&a);
+        let client = client(&routes, Some(anchors.clone()));
+
+        let read = client.relay_list_v3().await;
+
+        assert!(matches!(read, Ok(Some(_))), "{case}: {read:?}");
+        assert_eq!(anchors.generation(Anchor::ServerKey), Some(1), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_succession_body_longer_than_an_envelope_is_too_large() {
+    use warren_contract::envelope::MAX_ENVELOPE_LEN;
+
+    let routes = Routes::default();
+    routes.serve(SUCCESSION, 200, " ".repeat(MAX_ENVELOPE_LEN + 1));
+    let client = client(&routes, Some(anchors(&key(1))));
+
+    let read = client.anchor_succession(Anchor::ServerKey).await;
+
+    assert!(
+        matches!(read, Err(ClientError::ResponseTooLarge { limit }) if limit == MAX_ENVELOPE_LEN),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn the_store_never_trades_a_chain_for_one_it_extends() {
+    let store = InMemoryAnchorStore::default();
+    let kept = |statements: &[&str]| AnchorSuccessionChain {
+        subject: SUBJECT.to_owned(),
+        statements_hex: statements.iter().map(|s| (*s).to_owned()).collect(),
+    };
+
+    store.store(&kept(&["aa", "bb"]));
+    store.store(&kept(&["aa"]));
+    store.store(&kept(&[]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&["aa", "bb"])));
+
+    store.store(&kept(&["aa", "bb", "cc"]));
+    assert_eq!(store.load(SUBJECT), Some(kept(&["aa", "bb", "cc"])));
+}
+
+#[test]
+fn an_environment_whose_anchors_are_not_provisioned_ships_none() {
+    use warren_contract::product::Environment;
+
+    let store = || -> Arc<dyn AnchorStore> { Arc::new(InMemoryAnchorStore::default()) };
+    assert!(FollowedAnchors::shipped(Environment::Prod, store()).is_none());
+    assert!(FollowedAnchors::shipped(Environment::Beta, store()).is_some());
+}
+
+#[test]
+fn a_followed_composite_server_is_required_at_the_generation_reached() {
+    let (a, b) = (key(1), key(2));
+    let anchors = anchors(&a);
+    let composite = crate::CompositeServer::default();
+    assert!(composite.required().is_none());
+
+    composite.learned_followed(anchors.clone());
+    assert_eq!(
+        composite.required().map(|trust| trust.anchor.generation()),
+        Some(1)
+    );
+
+    assert!(
+        anchors
+            .apply_chain(
+                Anchor::ServerKey,
+                &serde_json::from_str(&chain(&[&statement(&a, &b, 2)])).unwrap()
+            )
+            .advanced
+    );
+    let required = composite.required().expect("still required");
+    assert_eq!(required.anchor.generation(), 2);
+    assert_eq!(required.anchor.keys()[0].key, b.public_key().clone());
+}

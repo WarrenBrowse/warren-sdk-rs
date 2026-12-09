@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use warren_api::{ClientError, DeviceId, DeviceListResponse, HttpTransport, WarrenApiClient};
+use warren_api::{DeviceId, DeviceListResponse, HttpTransport, WarrenApiClient};
 use warren_discovery::{
     CircuitPolicy, DEFAULT_RTT_TTL_SECS, ExitQuery, ExitSelector, PATH_QUALITY_VERSION,
     PathAwareParams, PathQualityAdvisory, Relay, RttCache, SelectorError, VerifiedEntry,
@@ -124,6 +124,9 @@ pub struct WarrenClientBuilder {
     pub(crate) server_pubkey_pins: Vec<String>,
     pub(crate) multihop_root_pubkey_pins: Vec<String>,
     pub(crate) directory_trust_v3: Option<warren_discovery::DirectoryTrustV3>,
+    pub(crate) composite_environment: Option<crate::product::Environment>,
+    pub(crate) followed_anchors: Option<warren_api::FollowedAnchors>,
+    pub(crate) anchor_store: Arc<dyn warren_api::AnchorStore>,
     pub(crate) allow_any_server_key: bool,
     pub(crate) auto_local_ip: bool,
     pub(crate) wants_ipv6: bool,
@@ -277,30 +280,57 @@ impl WarrenClientBuilder {
         self
     }
 
-    /// Reads the multi-hop directory from `/v3` under the composite anchors
-    /// of `trust` (set by [`Self::trust_anchors`] for the ones a build
-    /// ships), falling back to `/v2` while the backend answers `404` or
-    /// serves a `/v3` copy that does not verify. The `/v2` pins stay
-    /// required for that fallback.
+    /// Reads every signed document from `/v3` under the composite anchors
+    /// of `trust`, held as given and never followed along a succession
+    /// chain: for a stack signing under anchors no build ships. A build
+    /// reads the anchors it ships with [`Self::trust_anchors`], which
+    /// follows them; this one takes precedence over those. The legacy route
+    /// is read only when a `/v3` route answers `404`, so the `/v2` pins stay
+    /// required for it.
     #[must_use]
     pub fn directory_trust_v3(mut self, trust: warren_discovery::DirectoryTrustV3) -> Self {
         self.directory_trust_v3 = Some(trust);
         self
     }
 
+    /// Reads every signed document from `/v3` under `anchors`, followed
+    /// along their succession chains (an anchor whose rows were narrowed at
+    /// run time, or a test anchor). Takes precedence over
+    /// [`Self::trust_anchors`] and [`Self::directory_trust_v3`]; the store
+    /// is the one `anchors` was built with.
+    #[must_use]
+    pub fn followed_anchors(mut self, anchors: warren_api::FollowedAnchors) -> Self {
+        self.followed_anchors = Some(anchors);
+        self
+    }
+
+    /// Keeps the succession statements the client's anchors were followed
+    /// along in `store` ([`crate::FileAnchorStore`] beside the other state
+    /// files), so a restarted client verifies under the generation it
+    /// reached. Defaults to [`warren_api::InMemoryAnchorStore`]: a restart
+    /// starts from the shipped generation and follows the served chain
+    /// again.
+    #[must_use]
+    pub fn anchor_store(mut self, store: Arc<dyn warren_api::AnchorStore>) -> Self {
+        self.anchor_store = store;
+        self
+    }
+
     /// Pins every server key and every multi-hop root of `anchors`, the sets
     /// a build resolves for its channel with
     /// [`TrustAnchors::resolve`](crate::product::TrustAnchors::resolve), and
-    /// the composite anchors of its `/v3` directory when the table holds
-    /// them.
+    /// follows the composite anchors of its environment when the table
+    /// holds them: every signed document is then read from `/v3` under
+    /// them ([`warren_api::WarrenApiClient::read_v3`]), the legacy route
+    /// only on a `404`.
     #[must_use]
     pub fn trust_anchors(mut self, anchors: &crate::product::TrustAnchors) -> Self {
         self.server_pubkey_pins
             .extend(anchors.server_pubkeys_hex.iter().cloned());
         self.multihop_root_pubkey_pins
             .extend(anchors.multihop_root_pubkeys_hex.iter().cloned());
-        if let Some(trust) = anchors.directory_trust_v3() {
-            self.directory_trust_v3 = Some(trust);
+        if let Some(environment) = anchors.composite_environment {
+            self.composite_environment = Some(environment);
         }
         self
     }
@@ -574,6 +604,22 @@ impl WarrenClientBuilder {
         if let Some(device) = &device {
             api = api.with_login_device(device.id());
         }
+        // The anchors handed explicitly win over the ones the channel
+        // ships, whatever order the builder was called in.
+        let followed = self
+            .followed_anchors
+            .or_else(|| {
+                self.directory_trust_v3
+                    .map(warren_api::FollowedAnchors::held)
+            })
+            .or_else(|| {
+                self.composite_environment.and_then(|environment| {
+                    warren_api::FollowedAnchors::shipped(environment, self.anchor_store)
+                })
+            });
+        if let Some(followed) = followed {
+            api = api.with_followed_anchors(followed);
+        }
         let api = Arc::new(api);
         let composite_server = warren_api::CompositeServer::default();
         let session_tokens = session_blinding.map(|key| {
@@ -616,7 +662,6 @@ impl WarrenClientBuilder {
             },
             server_pubkey_pins: pins,
             multihop_root_pubkey_pins: self.multihop_root_pubkey_pins,
-            directory_trust_v3: self.directory_trust_v3,
             composite_server,
             auto_local_ip: self.auto_local_ip,
             wants_ipv6: self.wants_ipv6,
@@ -667,9 +712,6 @@ pub struct WarrenClient<T> {
     pub(crate) server_pubkey_pins: Vec<String>,
     /// Pinned offline multihop-directory root keys (empty = root TOFU).
     pub(crate) multihop_root_pubkey_pins: Vec<String>,
-    /// The composite anchors the `/v3` directory is verified under (`None`
-    /// = read `/v2` alone).
-    pub(crate) directory_trust_v3: Option<warren_discovery::DirectoryTrustV3>,
     /// The composite server anchor, learned from the first `/v3` directory
     /// this client verifies; from then on the wallet's token manager refuses
     /// a route KEM key without its `route-kem-key/v2` envelope.
@@ -717,6 +759,9 @@ impl WarrenClient<()> {
             server_pubkey_pins: Vec::new(),
             multihop_root_pubkey_pins: Vec::new(),
             directory_trust_v3: None,
+            composite_environment: None,
+            followed_anchors: None,
+            anchor_store: Arc::new(warren_api::InMemoryAnchorStore::default()),
             allow_any_server_key: false,
             auto_local_ip: false,
             wants_ipv6: false,
@@ -920,6 +965,51 @@ impl<T: HttpTransport> WarrenClient<T> {
     pub(crate) async fn fetch_exits_with_expiry(
         &self,
     ) -> Result<(ExitSelector, u64, u64, u64), SdkError> {
+        // A client following composite anchors reads `/v3/exits` under its
+        // server anchor; `/v2/exits` only when that route answers `404`.
+        let (verified, legacy) = match self.api.relay_list_v3().await? {
+            Some(verified) => (verified.into(), false),
+            None => (self.verify_relay_list_v2().await?, true),
+        };
+
+        if verified.is_expired(now_unix_secs()) {
+            return Err(SdkError::StaleRelayList);
+        }
+        let floor = self.generation_store.load_floor();
+        if verified.generation < floor {
+            return Err(SdkError::RolledBackRelayList {
+                got: verified.generation,
+                floor,
+            });
+        }
+        self.generation_store.store_floor(verified.generation);
+        if !legacy && let Some(anchors) = self.api.followed_anchors() {
+            // The stack signs under the composite server anchor: its route
+            // KEM key is held to that anchor's envelope from now on.
+            self.composite_server.learned_followed(anchors.clone());
+        }
+
+        // Trust-on-first-use: with no explicit pin, remember the verified server
+        // key the first time so later fetches are pinned to it. A `/v3` list
+        // names its signer by a key id, which is no Ed25519 key to pin.
+        if legacy
+            && self.server_pubkey_pins.is_empty()
+            && let Some(store) = &self.server_key_store
+            && store.load_pin().is_none()
+        {
+            store.store_pin(&verified.server_pubkey_hex);
+        }
+
+        Ok((
+            ExitSelector::read_at(verified.relays, warren_discovery::ListRead::now()),
+            verified.expires_at,
+            verified.signed_at,
+            verified.generation,
+        ))
+    }
+
+    /// `/v2/exits`, verified under the pinned (or first-use) server keys.
+    async fn verify_relay_list_v2(&self) -> Result<warren_discovery::VerifiedRelayList, SdkError> {
         let json = self.api.list_exits().await?;
 
         // Effective pins: the explicit set wins; otherwise a TOFU store's
@@ -936,35 +1026,7 @@ impl<T: HttpTransport> WarrenClient<T> {
             self.server_pubkey_pins.iter().map(String::as_str).collect()
         };
 
-        let verified = verify_signed_relay_list_any(&json, &effective)?;
-
-        if verified.is_expired(now_unix_secs()) {
-            return Err(SdkError::StaleRelayList);
-        }
-        let floor = self.generation_store.load_floor();
-        if verified.generation < floor {
-            return Err(SdkError::RolledBackRelayList {
-                got: verified.generation,
-                floor,
-            });
-        }
-        self.generation_store.store_floor(verified.generation);
-
-        // Trust-on-first-use: with no explicit pin, remember the verified server
-        // key the first time so later fetches are pinned to it.
-        if self.server_pubkey_pins.is_empty()
-            && let Some(store) = &self.server_key_store
-            && store.load_pin().is_none()
-        {
-            store.store_pin(&verified.server_pubkey_hex);
-        }
-
-        Ok((
-            ExitSelector::read_at(verified.relays, warren_discovery::ListRead::now()),
-            verified.expires_at,
-            verified.signed_at,
-            verified.generation,
-        ))
+        Ok(verify_signed_relay_list_any(&json, &effective)?)
     }
 
     /// Record a measured path RTT for the exit identified by its Ed25519
@@ -1034,8 +1096,9 @@ impl<T: HttpTransport> WarrenClient<T> {
         Ok(self.fetch_multihop_directory_full().await?.exits)
     }
 
-    /// `true` once this client has verified a `/v3` directory under the
-    /// composite anchors: its route admission then refuses a route KEM key
+    /// `true` once this client has verified a fresh `/v3` relay list or
+    /// directory under the composite anchors, held at the generation they
+    /// follow: its route admission then refuses a route KEM key
     /// that arrives without a valid `route-kem-key/v2` envelope. Before
     /// that, the frozen Ed25519 signature alone admits the key, as a stack
     /// that serves no `/v3` routes requires.
@@ -1056,9 +1119,9 @@ impl<T: HttpTransport> WarrenClient<T> {
     pub async fn fetch_multihop_directory_full(
         &self,
     ) -> Result<warren_discovery::VerifiedDirectory, SdkError> {
-        let verified = match self.fetch_multihop_directory_v3().await? {
-            Some(verified) => verified,
-            None => self.fetch_multihop_directory_v2().await?,
+        let (verified, legacy) = match self.fetch_multihop_directory_v3().await? {
+            Some(verified) => (verified, false),
+            None => (self.fetch_multihop_directory_v2().await?, true),
         };
 
         if now_unix_secs() >= verified.expires_at {
@@ -1076,6 +1139,11 @@ impl<T: HttpTransport> WarrenClient<T> {
         self.multihop_generation_store
             .store_floor(verified.generation);
         self.auth.apply_client_floor(verified.client_floor.as_ref());
+        if !legacy && let Some(anchors) = self.api.followed_anchors() {
+            // The stack signs under the composite server anchor: its route
+            // KEM key is held to that anchor's envelope from now on.
+            self.composite_server.learned_followed(anchors.clone());
+        }
         // Every dial of this client, the supervised ones included, requires a
         // node this directory names with a composite identity to prove it in
         // band. A directory that names none (`/v2`) empties the book.
@@ -1095,48 +1163,23 @@ impl<T: HttpTransport> WarrenClient<T> {
         Ok(verified)
     }
 
-    /// The `/v3` directory under the configured composite anchors, or `None`
-    /// to read `/v2`: no anchors configured, a `404` or another status, an
-    /// expired copy or one that does not verify. While `/v2` is served a
-    /// `404` already leads there, so refusing a bad `/v3` copy would add no
-    /// protection and would cost the client its directory on a
-    /// misconfigured stack.
+    /// The `/v3` directory under the composite anchors this client follows,
+    /// or `None` to read `/v2`: no anchors (or no root anchor), or a `404`.
+    /// A copy the anchors refuse, or another status, is an error and never a
+    /// read of `/v2`, which would hand whoever spoils the `/v3` answer the
+    /// route the client is leaving. An expired copy is returned for the
+    /// caller to refuse as stale.
     ///
     /// # Errors
     ///
-    /// The transport error when no API host answers: `/v2` lives on the same
-    /// hosts, and asking it would only cost the caller a second timeout.
+    /// As [`WarrenApiClient::read_v3`].
     async fn fetch_multihop_directory_v3(
         &self,
     ) -> Result<Option<warren_discovery::VerifiedDirectory>, SdkError> {
-        let Some(trust) = self.directory_trust_v3.as_ref() else {
-            return Ok(None);
-        };
-        let json = match self.api.fetch_multihop_directory_v3().await {
-            Ok(Some(json)) => json,
-            Ok(None) => return Ok(None),
-            Err(e @ (ClientError::Transport(_) | ClientError::AllHostsBlocked)) => {
-                return Err(e.into());
-            }
-            Err(e) => {
-                tracing::warn!("multihop directory: /v3 fetch failed, reading /v2: {e}");
-                return Ok(None);
-            }
-        };
-        match warren_discovery::verify_multihop_directory_v3(&json, trust) {
-            Ok(verified) if now_unix_secs() < verified.expires_at => {
-                self.composite_server.learned(trust.server.clone());
-                Ok(Some(verified))
-            }
-            Ok(_) => {
-                tracing::warn!("multihop directory: /v3 copy expired, reading /v2");
-                Ok(None)
-            }
-            Err(e) => {
-                tracing::warn!("multihop directory: /v3 copy refused, reading /v2: {e}");
-                Ok(None)
-            }
-        }
+        Ok(self
+            .api
+            .multihop_directory_v3(warren_discovery::verify_multihop_directory_v3)
+            .await?)
     }
 
     async fn fetch_multihop_directory_v2(

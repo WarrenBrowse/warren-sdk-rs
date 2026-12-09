@@ -72,7 +72,17 @@ pub enum RouteAdmissionError {
 ///
 /// The value is shared: clones observe the same anchor.
 #[derive(Clone, Debug, Default)]
-pub struct CompositeServer(std::sync::Arc<std::sync::RwLock<Option<EnvelopeTrust>>>);
+pub struct CompositeServer(std::sync::Arc<std::sync::RwLock<Option<Learned>>>);
+
+/// The composite server anchor once learned.
+#[derive(Clone, Debug)]
+enum Learned {
+    /// As it was handed ([`CompositeServer::learned`]).
+    Fixed(EnvelopeTrust),
+    /// The server anchor of [`crate::FollowedAnchors`], at whatever
+    /// generation they reached ([`CompositeServer::learned_followed`]).
+    Followed(crate::FollowedAnchors),
+}
 
 impl CompositeServer {
     /// The process-wide value, for a client whose directory reader and token
@@ -86,20 +96,37 @@ impl CompositeServer {
     /// Records that a `/v3` document verified under `server`, the stack's
     /// composite server anchor.
     pub fn learned(&self, server: EnvelopeTrust) {
+        self.learn(Learned::Fixed(server));
+    }
+
+    /// Records that a `/v3` document verified under the server anchor
+    /// `anchors` follow. [`Self::required`] then answers that anchor at the
+    /// generation they hold at each call, so a route KEM key envelope
+    /// signed after a rotation verifies under the generation followed.
+    pub fn learned_followed(&self, anchors: crate::FollowedAnchors) {
+        self.learn(Learned::Followed(anchors));
+    }
+
+    fn learn(&self, learned: Learned) {
         *self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(learned);
     }
 
     /// The anchor a route KEM key envelope must verify under, `None` while
     /// the stack has not shown that it signs under one.
     #[must_use]
     pub fn required(&self) -> Option<EnvelopeTrust> {
-        self.0
+        let learned = self
+            .0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        match learned? {
+            Learned::Fixed(server) => Some(server),
+            Learned::Followed(anchors) => Some(anchors.server_trust()),
+        }
     }
 }
 
