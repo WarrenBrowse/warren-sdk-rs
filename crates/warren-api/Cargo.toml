@@ -16,6 +16,9 @@ warren-contract = { workspace = true }
 # format allows. Leaf crate: it depends only on the engine's wire types.
 warren-discovery-core = { workspace = true }
 warren-identity = { path = "../warren-identity" }
+# Names the signature-set entries a `/v2` device revocation carries and the
+# key-set statement the client rebuilds to verify one.
+warrenguard-suite = { workspace = true }
 warrenguard-token = { workspace = true }
 # Validates the route KEM key of the token directory's route admission block
 # (warren-core doc 107) as the engine seals to it.
@@ -60,7 +63,9 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"], 
 http-body-util = { version = "0.1", optional = true }
 http = { version = "1", optional = true }
 bytes = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+# Always on: its async mutex makes one login of authentication `/v2` serve
+# every call that waits for a session.
+tokio = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
 rustls = { workspace = true, optional = true }
 webpki-roots = { version = "1", optional = true }
@@ -84,7 +89,6 @@ marked-transport = [
     "dep:http-body-util",
     "dep:http",
     "dep:bytes",
-    "dep:tokio",
     "dep:tokio-rustls",
     "dep:rustls",
     "dep:webpki-roots",

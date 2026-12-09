@@ -97,9 +97,11 @@ warrenguard-config = { git = "https://github.com/WarrenBrowse/warrenguard.git", 
 # implement its `CoverSink` and drive its `IdleCoverDriver`, replacing the former
 # in-tree `warren-transport/src/idle_cover.rs` twin.
 warrenguard-pump = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "9898e52e893b4e6211334d84db060864e8a98e53" }
-# The signature suites: a test signs a route KEM key envelope with a composite
-# key, as the API does.
-warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "9898e52e893b4e6211334d84db060864e8a98e53" }
+# The signature suites: the account's post-quantum keys (wallet composite,
+# account anchor), derived from the wallet seed by the contract's
+# `account_keys`; a test signs a route KEM key envelope with a composite key,
+# as the API does.
+warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "9898e52e893b4e6211334d84db060864e8a98e53", features = ["signatures"] }
 
 # Neutral client<->server contract (SS58, X-Warren signing, /v1 DTOs) and the
 # signed-relay-list discovery core. Git-dep + rev so the SDK self-resolves for a

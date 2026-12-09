@@ -18,11 +18,13 @@
 //! The mnemonic is the sole secret (non-custodial). Every buffer holding secret
 //! material is zeroized on drop.
 
+pub mod account;
 pub mod mnemonic;
 pub mod signing;
 pub mod ss58;
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use warrenguard_suite::signature::HolderSeed;
 use zeroize::Zeroizing;
 
 /// Re-export of the exact `ed25519-dalek` the SDK builds against, so dependent
@@ -34,6 +36,7 @@ pub use ed25519_dalek;
 /// with warren-core (one implementation of the frozen identity pipeline).
 pub use warrenguard_identity::derive_node_key;
 
+pub use account::AccountKeys;
 pub use mnemonic::{MnemonicError, generate as generate_mnemonic, seed_from_mnemonic};
 pub use signing::{
     HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, RequestSignature,
@@ -87,6 +90,11 @@ pub struct WarrenIdentity {
     /// it (the anonymous-token blinding key). `None` for an identity built
     /// from a bare signing key.
     seed: Option<Zeroizing<[u8; 32]>>,
+    /// The account's post-quantum keys, derived from the seed when the
+    /// identity is built, so the API client registers and logs in under
+    /// authentication `/v2` once the seed is gone. `None` for an identity
+    /// built from a bare signing key, which stays on `/v1`.
+    account: Option<AccountKeys>,
 }
 
 impl WarrenIdentity {
@@ -118,6 +126,9 @@ impl WarrenIdentity {
         Self {
             signing: derive_node_key(seed),
             seed: Some(Zeroizing::new(*seed)),
+            // The account's labels are fixed, so the derivation cannot fail;
+            // were it to, the identity would stay on `/v1`.
+            account: AccountKeys::derive(&HolderSeed::from_bytes(*seed)).ok(),
         }
     }
 
@@ -131,7 +142,17 @@ impl WarrenIdentity {
         Self {
             signing,
             seed: None,
+            account: None,
         }
+    }
+
+    /// The account's post-quantum keys: the login key a registration, a
+    /// login and a device revocation are signed with, and the public half
+    /// of the account anchor a registration names. `None` for an identity
+    /// built from a bare signing key.
+    #[must_use]
+    pub const fn account_keys(&self) -> Option<&AccountKeys> {
+        self.account.as_ref()
     }
 
     /// Moves the wallet seed out of the identity, which keeps only its signing

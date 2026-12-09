@@ -45,6 +45,8 @@ tempfile = { workspace = true }
 # A fake exit, so a proxy handle's credentials are checked against a real listener.
 warren-test-support = { path = "../warren-test-support" }
 ed25519-dalek = { workspace = true }
+# Reads the shared key derivation vectors the FFI replays.
+serde_json = { workspace = true }
 
 # This crate is the SINGLE FFI boundary exception to the workspace-wide
 # `unsafe_code = "forbid"`: uniffi generates the C-ABI scaffolding (which is

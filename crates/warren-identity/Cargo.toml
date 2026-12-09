@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 warrenguard-identity = { workspace = true }
 warren-contract = { workspace = true }
+warrenguard-suite = { workspace = true }
 ed25519-dalek = { workspace = true }
 thiserror = { workspace = true }
 # Wipes the wallet seed the identity keeps until the SDK builder takes it.
