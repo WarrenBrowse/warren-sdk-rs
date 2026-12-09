@@ -249,7 +249,7 @@ async fn loopback_with(assigned: Ipv4Addr, budget: usize, start_epoch: bool) -> 
         peers: vec![PeerConf {
             label: PeerLabel::new("peer2").expect("a valid label"),
             public,
-            psk: Some(psk),
+            psk,
             allowed: vec![
                 IpNetwork::new(IpAddr::V4(peer_v4), 32).expect("a host prefix"),
                 IpNetwork::new(IpAddr::V6(peer_v6), 128).expect("a host prefix"),

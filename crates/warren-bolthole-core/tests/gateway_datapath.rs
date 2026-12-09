@@ -55,7 +55,7 @@ fn gateway() -> Gateway {
         peers: vec![PeerConf {
             label: PeerLabel::new("peer2").unwrap(),
             public,
-            psk: Some(psk),
+            psk,
             allowed: vec![
                 IpNetwork::new(IpAddr::V4(peer_v4), 32).unwrap(),
                 IpNetwork::new(IpAddr::V6(peer_v6), 128).unwrap(),

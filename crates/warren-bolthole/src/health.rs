@@ -326,7 +326,7 @@ mod tests {
             peers: vec![PeerConf {
                 label: PeerLabel::new("livingroom-tv").unwrap(),
                 public: PeerPublicKey::from_bytes([7u8; 32]),
-                psk: Some(PresharedKey::generate()),
+                psk: PresharedKey::generate(),
                 allowed: vec![
                     IpNetwork::new(std::net::IpAddr::V4(v4), 32).unwrap(),
                     IpNetwork::new(std::net::IpAddr::V6(v6), 128).unwrap(),

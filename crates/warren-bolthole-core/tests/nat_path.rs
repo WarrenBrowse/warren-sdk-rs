@@ -71,7 +71,7 @@ fn bench(config: NatConfig) -> Bench {
         peers: vec![PeerConf {
             label: PeerLabel::new("peer2").expect("a valid label"),
             public,
-            psk: Some(psk),
+            psk,
             allowed: vec![
                 IpNetwork::new(IpAddr::V4(peer_v4), 32).expect("a host route"),
                 IpNetwork::new(IpAddr::V6(peer_v6), 128).expect("a host route"),

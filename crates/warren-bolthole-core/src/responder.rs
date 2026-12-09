@@ -226,7 +226,7 @@ impl Default for ResponderOptions {
 struct Peer {
     label: PeerLabel,
     public: PeerPublicKey,
-    psk: Option<PresharedKey>,
+    psk: PresharedKey,
     allowed: Vec<IpNetwork>,
     tunn: Tunn,
     endpoint: Option<SocketAddr>,
@@ -381,7 +381,7 @@ impl Responder {
         Tunn::new(
             self.key.secret().clone(),
             x25519_dalek::PublicKey::from(*conf.public.as_bytes()),
-            conf.psk.as_ref().map(|psk| *psk.as_bytes()),
+            Some(*conf.psk.as_bytes()),
             // The gateway sends no persistent keepalive of its own: the peer
             // is the side behind a NAT, and its own config carries one.
             None,
@@ -1342,7 +1342,7 @@ mod tests {
             peers.push(PeerConf {
                 label,
                 public,
-                psk: Some(psk),
+                psk,
                 allowed: vec![
                     IpNetwork::new(IpAddr::V4(v4), 32).unwrap(),
                     IpNetwork::new(IpAddr::V6(v6), 128).unwrap(),
@@ -2183,9 +2183,8 @@ mod tests {
         let public = peers[0].public;
         peers[0].public = peers[1].public;
         peers[1].public = public;
-        let psk = peers[0].psk.take();
-        peers[0].psk = peers[1].psk.take();
-        peers[1].psk = psk;
+        let (first, second) = peers.split_at_mut(1);
+        std::mem::swap(&mut first[0].psk, &mut second[0].psk);
         let conf = GatewayConf {
             key: responder.key().clone(),
             peers,
@@ -2215,7 +2214,7 @@ mod tests {
         peers.push(PeerConf {
             label: PeerLabel::new("peer4").unwrap(),
             public,
-            psk: None,
+            psk: PresharedKey::generate(),
             allowed: vec![
                 IpNetwork::new(IpAddr::V4(v4), 32).unwrap(),
                 IpNetwork::new(IpAddr::V6(v6), 128).unwrap(),
@@ -2279,7 +2278,7 @@ mod tests {
         let live = PeerConf {
             label: PeerLabel::new("peer2").unwrap(),
             public: fresh_public(),
-            psk: None,
+            psk: PresharedKey::generate(),
             allowed: vec![IpNetwork::from_str("10.67.0.2/32").unwrap()],
         };
         let conf = GatewayConf {
@@ -2302,7 +2301,7 @@ mod tests {
             peers.push(PeerConf {
                 label: PeerLabel::new(&format!("peer{number}")).unwrap(),
                 public: fresh_public(),
-                psk: None,
+                psk: PresharedKey::generate(),
                 allowed: vec![IpNetwork::from_str(address).unwrap()],
             });
         }
@@ -2334,7 +2333,7 @@ mod tests {
             peers: vec![PeerConf {
                 label: PeerLabel::new("peer2").unwrap(),
                 public: PeerPublicKey::from_bytes(x25519::PublicKey::from(&secret).to_bytes()),
-                psk: None,
+                psk: PresharedKey::generate(),
                 allowed: vec![IpNetwork::from_str("10.67.0.2/32").unwrap()],
             }],
         };

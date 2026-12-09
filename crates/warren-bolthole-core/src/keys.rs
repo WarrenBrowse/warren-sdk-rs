@@ -151,7 +151,9 @@ impl std::fmt::Debug for PeerPublicKey {
     }
 }
 
-/// The optional symmetric key mixed into a peer's handshake.
+/// The symmetric key mixed into a peer's handshake. Every peer has one of
+/// its own (`conf`), so a recorded handshake stays closed to an adversary
+/// who later breaks Curve25519.
 pub struct PresharedKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl PresharedKey {
@@ -201,7 +203,8 @@ impl Clone for PresharedKey {
 impl PartialEq for PresharedKey {
     fn eq(&self, other: &Self) -> bool {
         // Configuration comparison only (has this peer's key material changed
-        // since the last reload), never an authentication decision.
+        // since the last reload, do two peers share one), never an
+        // authentication decision.
         *self.0 == *other.0
     }
 }

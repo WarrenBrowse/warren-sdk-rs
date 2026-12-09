@@ -371,7 +371,7 @@ fn build_peer(
         conf: PeerConf {
             label: label.clone(),
             public,
-            psk: Some(psk.clone()),
+            psk: psk.clone(),
             allowed,
         },
         client: ClientConf {
@@ -667,6 +667,38 @@ mod tests {
             "{readme}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The preshared key is what keeps a recorded handshake closed once
+    /// Curve25519 falls: every peer the gateway provisions carries one, its
+    /// client file carries the same one, and no two peers share it.
+    #[test]
+    fn every_provisioned_peer_has_a_preshared_key_of_its_own() {
+        let dir = temp_dir("psk");
+        let env = env_for(&dir, &[("WARREN_BOLTHOLE_PEERS", "3")]);
+        init(&env, &InitOptions::default()).expect("an empty state dir provisions");
+        add_peer(&env, "tv", &PeerOptions::default()).expect("a fourth peer");
+
+        let conf = load_conf(&env).expect("the written configuration reads back");
+        assert_eq!(conf.peers.len(), 4);
+        let keys: Vec<String> = conf
+            .peers
+            .iter()
+            .map(|peer| (*peer.psk.to_base64_zeroizing()).clone())
+            .collect();
+        for (position, key) in keys.iter().enumerate() {
+            assert!(
+                keys[position + 1..].iter().all(|other| other != key),
+                "two peers share a preshared key"
+            );
+            let label = conf.peers[position].label.as_str();
+            let client = show(&env, label).expect("the client file of the peer");
+            assert!(
+                client.contains(&format!("PresharedKey = {key}\n")),
+                "the client file of {label} carries another preshared key"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

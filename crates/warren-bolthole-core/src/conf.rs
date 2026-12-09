@@ -51,6 +51,16 @@ pub enum ConfError {
     /// routed to it and it could source anything.
     #[error("peer without allowed IPs")]
     MissingAllowedIps,
+    /// A `[Peer]` section carries no `PresharedKey`. The preshared key is
+    /// what keeps a recorded handshake closed to whoever later breaks
+    /// Curve25519, so a peer without one is refused rather than run
+    /// classically.
+    #[error("peer without a preshared key")]
+    MissingPresharedKey,
+    /// Two peers carry the same preshared key: whoever holds one peer's
+    /// credentials would hold the other's post-quantum protection too.
+    #[error("two peers share one preshared key")]
+    DuplicatePresharedKey,
     /// Two peers claim addresses that overlap, so no owner is unambiguous.
     #[error("two peers claim overlapping allowed IPs")]
     OverlappingAllowedIps,
@@ -79,8 +89,8 @@ pub struct PeerConf {
     pub label: PeerLabel,
     /// The peer's static public key.
     pub public: PeerPublicKey,
-    /// The optional symmetric key mixed into the handshake.
-    pub psk: Option<PresharedKey>,
+    /// The symmetric key mixed into the handshake, unique to this peer.
+    pub psk: PresharedKey,
     /// What the peer may source from, and what is routed to it.
     pub allowed: Vec<IpNetwork>,
 }
@@ -269,6 +279,9 @@ fn check_peers(peers: &[PeerConf]) -> Result<(), ConfError> {
             if other.label == peer.label {
                 return Err(ConfError::DuplicateLabel);
             }
+            if other.psk == peer.psk {
+                return Err(ConfError::DuplicatePresharedKey);
+            }
             // Cryptokey routing resolves an address by longest match, so an
             // address covered by two peers has no owner the NAT and the router
             // would agree on.
@@ -320,12 +333,13 @@ impl PendingPeer {
         if self.allowed.is_empty() {
             return Err(ConfError::MissingAllowedIps);
         }
+        let psk = self.psk.ok_or(ConfError::MissingPresharedKey)?;
         Ok(PeerConf {
             // An empty label is the marker for "number it by position", which
             // needs the whole file to have been read.
             label: self.label.unwrap_or(PeerLabel::EMPTY),
             public,
-            psk: self.psk,
+            psk,
             allowed: self.allowed,
         })
     }
@@ -342,9 +356,7 @@ pub fn render_gateway_conf(conf: &GatewayConf) -> Zeroizing<String> {
         let _ = writeln!(out, "[Peer]");
         let _ = writeln!(out, "# label = {}", peer.label);
         let _ = writeln!(out, "PublicKey = {}", peer.public.to_base64());
-        if let Some(psk) = &peer.psk {
-            let _ = writeln!(out, "PresharedKey = {}", *psk.to_base64_zeroizing());
-        }
+        let _ = writeln!(out, "PresharedKey = {}", *peer.psk.to_base64_zeroizing());
         let _ = writeln!(out, "AllowedIPs = {}", join_networks(&peer.allowed));
     }
     out
@@ -533,6 +545,7 @@ mod tests {
     const PEER_PRIVATE: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
     const PEER_PUBLIC: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
     const PSK: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+    const PSK_B: &str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=";
     const GATEWAY_PUBLIC: &str = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=";
 
     fn two_peer_file() -> String {
@@ -551,7 +564,24 @@ mod tests {
              [Peer]\n\
              # label = nas\n\
              PublicKey = {GATEWAY_PUBLIC}\n\
+             PresharedKey = {PSK_B}\n\
              AllowedIPs = 10.67.0.3/32\n"
+        )
+    }
+
+    /// One `[Peer]` section of the test files, with a preshared key of its
+    /// own so only the rule under test can refuse it.
+    fn peer(label: &str, public: &str, psk: &str, allowed: &str) -> String {
+        format!(
+            "[Peer]\n# label = {label}\nPublicKey = {public}\nPresharedKey = {psk}\n\
+             AllowedIPs = {allowed}\n"
+        )
+    }
+
+    fn gateway_file(peers: &[String]) -> String {
+        format!(
+            "[Interface]\nPrivateKey = {PEER_PRIVATE}\n\n{}",
+            peers.join("\n")
         )
     }
 
@@ -580,13 +610,7 @@ mod tests {
         let first = &conf.peers[0];
         assert_eq!(first.label.as_str(), "livingroom-tv");
         assert_eq!(first.public.to_base64(), PEER_PUBLIC);
-        assert_eq!(
-            first
-                .psk
-                .as_ref()
-                .map(|psk| (*psk.to_base64_zeroizing()).clone()),
-            Some(PSK.to_owned())
-        );
+        assert_eq!(*first.psk.to_base64_zeroizing(), PSK);
         assert_eq!(
             first
                 .allowed
@@ -598,13 +622,62 @@ mod tests {
 
         let second = &conf.peers[1];
         assert_eq!(second.label.as_str(), "nas");
-        assert!(second.psk.is_none());
+        assert_eq!(*second.psk.to_base64_zeroizing(), PSK_B);
+    }
+
+    #[test]
+    fn refuses_a_peer_without_a_preshared_key() {
+        let text = format!(
+            "[Interface]\nPrivateKey = {PEER_PRIVATE}\n\n\
+             [Peer]\n# label = a\nPublicKey = {PEER_PUBLIC}\nAllowedIPs = 10.67.0.2/32\n"
+        );
+        assert_eq!(
+            parse_gateway_conf(&text).unwrap_err(),
+            ConfError::MissingPresharedKey
+        );
+    }
+
+    #[test]
+    fn refuses_two_peers_sharing_a_preshared_key() {
+        let text = gateway_file(&[
+            peer("a", PEER_PUBLIC, PSK, "10.67.0.2/32"),
+            peer("b", GATEWAY_PUBLIC, PSK, "10.67.0.3/32"),
+        ]);
+        assert_eq!(
+            parse_gateway_conf(&text).unwrap_err(),
+            ConfError::DuplicatePresharedKey
+        );
+    }
+
+    #[test]
+    fn validate_refuses_two_peers_built_in_memory_with_one_preshared_key() {
+        let shared = PresharedKey::generate();
+        let conf = GatewayConf {
+            key: GatewayKey::from_base64(PEER_PRIVATE).expect("a valid key"),
+            peers: vec![
+                PeerConf {
+                    label: PeerLabel::new("a").expect("a valid label"),
+                    public: PeerPublicKey::from_base64(PEER_PUBLIC).expect("a valid key"),
+                    psk: shared.clone(),
+                    allowed: vec![IpNetwork::from_str("10.67.0.2/32").expect("a valid network")],
+                },
+                PeerConf {
+                    label: PeerLabel::new("b").expect("a valid label"),
+                    public: PeerPublicKey::from_base64(GATEWAY_PUBLIC).expect("a valid key"),
+                    psk: shared,
+                    allowed: vec![IpNetwork::from_str("10.67.0.3/32").expect("a valid network")],
+                },
+            ],
+        };
+        assert_eq!(
+            conf.validate().unwrap_err(),
+            ConfError::DuplicatePresharedKey
+        );
     }
 
     #[test]
     fn refuses_a_file_with_no_gateway_key() {
-        let text =
-            "[Peer]\nPublicKey = ".to_owned() + PEER_PUBLIC + "\nAllowedIPs = 10.67.0.2/32\n";
+        let text = peer("a", PEER_PUBLIC, PSK, "10.67.0.2/32");
         assert_eq!(
             parse_gateway_conf(&text).unwrap_err(),
             ConfError::MissingPrivateKey
@@ -635,11 +708,10 @@ mod tests {
 
     #[test]
     fn refuses_two_peers_that_claim_the_same_address() {
-        let text = format!(
-            "[Interface]\nPrivateKey = {PEER_PRIVATE}\n\n\
-             [Peer]\n# label = a\nPublicKey = {PEER_PUBLIC}\nAllowedIPs = 10.67.0.0/24\n\n\
-             [Peer]\n# label = b\nPublicKey = {GATEWAY_PUBLIC}\nAllowedIPs = 10.67.0.3/32\n"
-        );
+        let text = gateway_file(&[
+            peer("a", PEER_PUBLIC, PSK, "10.67.0.0/24"),
+            peer("b", GATEWAY_PUBLIC, PSK_B, "10.67.0.3/32"),
+        ]);
         assert_eq!(
             parse_gateway_conf(&text).unwrap_err(),
             ConfError::OverlappingAllowedIps
@@ -648,10 +720,7 @@ mod tests {
 
     #[test]
     fn refuses_a_peer_that_claims_a_tunnel_address() {
-        let text = format!(
-            "[Interface]\nPrivateKey = {PEER_PRIVATE}\n\n\
-             [Peer]\n# label = a\nPublicKey = {PEER_PUBLIC}\nAllowedIPs = 10.66.0.2/32\n"
-        );
+        let text = gateway_file(&[peer("a", PEER_PUBLIC, PSK, "10.66.0.2/32")]);
         assert_eq!(
             parse_gateway_conf(&text).unwrap_err(),
             ConfError::TunnelPoolAllowedIps
@@ -672,10 +741,7 @@ mod tests {
             "fdcc::/16",
             "::/0",
         ] {
-            let text = format!(
-                "[Interface]\nPrivateKey = {PEER_PRIVATE}\n\n\
-                 [Peer]\n# label = a\nPublicKey = {PEER_PUBLIC}\nAllowedIPs = {claim}\n"
-            );
+            let text = gateway_file(&[peer("a", PEER_PUBLIC, PSK, claim)]);
             assert_eq!(
                 parse_gateway_conf(&text).unwrap_err(),
                 ConfError::TunnelPoolAllowedIps,
@@ -691,7 +757,7 @@ mod tests {
             peers: vec![PeerConf {
                 label: PeerLabel::new("a").expect("a valid label"),
                 public: PeerPublicKey::from_base64(PEER_PUBLIC).expect("a valid key"),
-                psk: None,
+                psk: PresharedKey::generate(),
                 allowed: Vec::new(),
             }],
         };
@@ -709,13 +775,13 @@ mod tests {
                 PeerConf {
                     label: PeerLabel::new("a").expect("a valid label"),
                     public: PeerPublicKey::from_base64(PEER_PUBLIC).expect("a valid key"),
-                    psk: None,
+                    psk: PresharedKey::generate(),
                     allowed: Vec::new(),
                 },
                 PeerConf {
                     label: PeerLabel::new("b").expect("a valid label"),
                     public: PeerPublicKey::from_base64(PEER_PUBLIC).expect("a valid key"),
-                    psk: None,
+                    psk: PresharedKey::generate(),
                     allowed: vec![IpNetwork::from_str("10.67.0.3/32").expect("a valid network")],
                 },
             ],
@@ -728,10 +794,7 @@ mod tests {
 
     #[test]
     fn refuses_a_peer_that_claims_the_gateway_own_address() {
-        let text = format!(
-            "[Interface]\nPrivateKey = {PEER_PRIVATE}\n\n\
-             [Peer]\n# label = a\nPublicKey = {PEER_PUBLIC}\nAllowedIPs = 10.67.0.1/32\n"
-        );
+        let text = gateway_file(&[peer("a", PEER_PUBLIC, PSK, "10.67.0.1/32")]);
         let conf = parse_gateway_conf(&text).expect("the plan is not part of parsing");
         assert_eq!(
             conf.check_against(&PeerPlan::default()).unwrap_err(),
@@ -741,20 +804,18 @@ mod tests {
 
     #[test]
     fn refuses_two_peers_with_the_same_key_or_the_same_label() {
-        let same_key = format!(
-            "[Interface]\nPrivateKey = {PEER_PRIVATE}\n\n\
-             [Peer]\n# label = a\nPublicKey = {PEER_PUBLIC}\nAllowedIPs = 10.67.0.2/32\n\n\
-             [Peer]\n# label = b\nPublicKey = {PEER_PUBLIC}\nAllowedIPs = 10.67.0.3/32\n"
-        );
+        let same_key = gateway_file(&[
+            peer("a", PEER_PUBLIC, PSK, "10.67.0.2/32"),
+            peer("b", PEER_PUBLIC, PSK_B, "10.67.0.3/32"),
+        ]);
         assert_eq!(
             parse_gateway_conf(&same_key).unwrap_err(),
             ConfError::DuplicatePeerKey
         );
-        let same_label = format!(
-            "[Interface]\nPrivateKey = {PEER_PRIVATE}\n\n\
-             [Peer]\n# label = a\nPublicKey = {PEER_PUBLIC}\nAllowedIPs = 10.67.0.2/32\n\n\
-             [Peer]\n# label = a\nPublicKey = {GATEWAY_PUBLIC}\nAllowedIPs = 10.67.0.3/32\n"
-        );
+        let same_label = gateway_file(&[
+            peer("a", PEER_PUBLIC, PSK, "10.67.0.2/32"),
+            peer("a", GATEWAY_PUBLIC, PSK_B, "10.67.0.3/32"),
+        ]);
         assert_eq!(
             parse_gateway_conf(&same_label).unwrap_err(),
             ConfError::DuplicateLabel
@@ -793,6 +854,7 @@ mod tests {
                  [Peer]\n\
                  # label = nas\n\
                  PublicKey = {GATEWAY_PUBLIC}\n\
+                 PresharedKey = {PSK_B}\n\
                  AllowedIPs = 10.67.0.3/32\n"
             )
         );

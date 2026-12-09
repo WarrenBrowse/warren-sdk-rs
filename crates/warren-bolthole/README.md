@@ -115,6 +115,11 @@ The gateway's own:
 Key material is never on argv, never in the environment and never logged: the
 gateway private key, the peer public keys and the preshared keys live in
 `bolthole.conf` alone, and the startup line carries an 8-character key prefix.
+Every peer has a preshared key of its own, drawn when the peer is added: the
+gateway refuses to start on a `bolthole.conf` with a peer that has none, or
+with two peers that share one, so a handshake recorded today stays closed to
+an adversary who later breaks Curve25519. A peer written by hand without one
+is fixed by removing it and adding it again.
 
 ## Health and admin
 
