@@ -575,6 +575,36 @@ pub fn address_from_mnemonic(mnemonic: String) -> Result<String, FfiError> {
         .address())
 }
 
+/// The public keys of an account's post-quantum key set: what a
+/// registration names, and nothing secret. No `Debug`: a public key stays
+/// out of logs too.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAccountPublicKeys {
+    /// The login key (the contract's wallet composite), as hex.
+    pub login_public_key_hex: String,
+    /// The account anchor (the contract's hash-based anchor), as hex.
+    pub anchor_public_key_hex: String,
+}
+
+/// The public keys of the account key set a mnemonic derives
+/// (`vectors/key_derivation_v1.json`).
+///
+/// # Errors
+///
+/// [`FfiError::InvalidMnemonic`] if the phrase is not valid BIP39.
+#[uniffi::export]
+pub fn account_public_keys_from_mnemonic(
+    mnemonic: String,
+) -> Result<FfiAccountPublicKeys, FfiError> {
+    let phrase = Zeroizing::new(mnemonic);
+    let identity = WarrenIdentity::from_mnemonic(&phrase).map_err(|_| FfiError::InvalidMnemonic)?;
+    let keys = identity.account_keys().ok_or(FfiError::InvalidMnemonic)?;
+    Ok(FfiAccountPublicKeys {
+        login_public_key_hex: hex::encode(keys.login_public_key().as_bytes()),
+        anchor_public_key_hex: hex::encode(keys.anchor_public_key().as_bytes()),
+    })
+}
+
 /// Encodes a 32-byte pubkey (64 hex chars) as a Warren SS58 address.
 ///
 /// # Errors
@@ -1859,6 +1889,7 @@ fn map_client_error(e: ClientError) -> FfiError {
         ClientError::DeviceRevoked { .. } => FfiError::DeviceRevoked,
         ClientError::DeviceLimitReached => FfiError::DeviceLimitReached,
         ClientError::NotSubscribed => FfiError::NotSubscribed,
+        ClientError::UpdateRequired => FfiError::UpdateRequired,
         other => FfiError::Client {
             message: other.to_string(),
         },
@@ -2060,6 +2091,38 @@ mod tests {
     fn address_from_mnemonic_matches_frozen_vector() {
         let addr = address_from_mnemonic(ZERO_ENTROPY_24W.to_owned()).expect("valid");
         assert_eq!(addr, "wbDSf2fncAfyDQkNbkyqjuhi8kpg3z8kCHqL2TYDSM2F1nVED");
+    }
+
+    #[test]
+    fn one_mnemonic_derives_the_vector_composite_and_anchor_public_keys() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vectors/key_derivation_v1.json"
+        );
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("parse");
+        let vectors = file["vectors"].as_array().expect("vectors");
+        assert!(!vectors.is_empty());
+
+        for vector in vectors {
+            let keys = account_public_keys_from_mnemonic(
+                vector["mnemonic"].as_str().expect("mnemonic").to_owned(),
+            )
+            .expect("a valid phrase");
+
+            assert_eq!(
+                Some(keys.login_public_key_hex.as_str()),
+                vector["composite"]["public_key_hex"].as_str()
+            );
+            assert_eq!(
+                Some(keys.anchor_public_key_hex.as_str()),
+                vector["account_anchor"]["public_key_hex"].as_str()
+            );
+        }
+        assert!(matches!(
+            account_public_keys_from_mnemonic("not a phrase".to_owned()),
+            Err(FfiError::InvalidMnemonic)
+        ));
     }
 
     #[test]
@@ -2446,9 +2509,17 @@ mod tests {
     fn a_device_revocation_crosses_the_ffi_typed() {
         let err = map_sdk_error(SdkError::Api(ClientError::DeviceRevoked {
             revocation: None,
+            revocation_v2: None,
         }));
 
         assert!(matches!(err, FfiError::DeviceRevoked), "{err:?}");
+    }
+
+    #[test]
+    fn an_api_that_refuses_this_build_crosses_the_ffi_as_update_required() {
+        let err = map_sdk_error(SdkError::Api(ClientError::UpdateRequired));
+
+        assert!(matches!(err, FfiError::UpdateRequired), "{err:?}");
     }
 
     #[test]

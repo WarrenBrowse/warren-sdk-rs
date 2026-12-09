@@ -1,6 +1,7 @@
 //! The signed Warren account API client.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rand::RngCore;
 use serde::Serialize;
@@ -8,11 +9,20 @@ use serde::de::DeserializeOwned;
 use warren_discovery_core::{
     MULTIHOP_DIRECTORY_PATH_V1, MULTIHOP_DIRECTORY_PATH_V2, MULTIHOP_DIRECTORY_PATH_V3,
 };
-use warren_identity::WarrenIdentity;
+use warren_identity::{AccountKeys, WarrenIdentity};
+use zeroize::Zeroizing;
 
+use warren_contract::account_keys::{
+    HEDGE_LEN, Hedge, KeyHolder, KeySet, KeySetError, KeyStatementRequest,
+};
 use warren_contract::auth::SIGNATURE_WINDOW_SECS;
+use warren_contract::auth_v2::{
+    self, AUDIENCE_API, AuthV2Error, LoginFields, NONCE_LEN, SessionCredential, SessionGrant,
+};
 use warren_contract::device_revocation::{self, DeviceRevocationError};
-use warren_contract::dto::{AuthRefusal, DeviceRevocation};
+use warren_contract::dto::{AuthRefusal, DeviceRevocation, DeviceRevocationV2};
+use warren_contract::ss58::AccountAddress;
+use warrenguard_suite::signature::SuccessionStatement;
 
 use crate::clock::ServerClock;
 use crate::dto::{
@@ -102,7 +112,7 @@ pub enum ClientError {
     /// account (HTTP 403 `{"error":"device_revoked"}`, warren-core doc 115):
     /// on device registration and on credential issuance. The client stops
     /// and disconnects. It erases its device identity only once
-    /// [`WarrenApiClient::verify_device_revocation`] accepts `revocation`:
+    /// [`WarrenApiClient::verify_device_revocation`] accepts the statements:
     /// a refusal the wallet did not sign proves nothing about who asked, so
     /// the identity stays and the user is told.
     #[error("this device was disconnected from another device of the account")]
@@ -110,7 +120,27 @@ pub enum ClientError {
         /// The wallet holder's signed statement the refusal carried. `None`
         /// when it carried none, or one that does not parse.
         revocation: Option<DeviceRevocation>,
+        /// The statement the account's key set signed, under
+        /// authentication `/v2`. `None` when the refusal carried none.
+        revocation_v2: Option<DeviceRevocationV2>,
     },
+    /// The API no longer accepts this client's authentication for this
+    /// account (HTTP 401 `{"error":"update_required"}`): the account
+    /// registered a post-quantum key set and authenticates under `/v2`
+    /// only, or the API refuses `/v1` for everyone. Only an update of the
+    /// app ends it; the app shows "Update required".
+    #[error("this client's authentication is no longer accepted: update the app")]
+    UpdateRequired,
+    /// A login under authentication `/v2` could not be signed, or the
+    /// session the API granted is malformed or for another audience.
+    #[error("the authentication /v2 login failed")]
+    Login(#[source] AuthV2Error),
+    /// The registration of the account's key set could not be signed.
+    #[error("the account key set registration could not be signed")]
+    KeyRegistration(#[source] KeySetError),
+    /// The `/v2` statement of a device revocation could not be signed.
+    #[error("the device revocation could not be signed")]
+    RevocationSigning(#[source] DeviceRevocationError),
     /// The device the issuance request named is not registered (HTTP 403
     /// `{"error":"device_unregistered"}`): register it
     /// ([`WarrenApiClient::register_device`]), then ask again.
@@ -148,6 +178,55 @@ pub struct WarrenApiClient<T> {
     /// The server's clock as the answers read so far tell it; every signed
     /// request is stamped with it.
     clock: Arc<ServerClock>,
+    /// How signed calls authenticate. Held across one login, so the calls
+    /// that wait for a session share the one it grants.
+    auth: tokio::sync::Mutex<Auth>,
+    /// Whether a revocation the wallet key alone signed (`/v1`) may be
+    /// believed: only while the client authenticates under `/v1`, `/v2`
+    /// being off or absent from the API. Under `/v2`, or before the first
+    /// login says which, only the account key set's statement is believed.
+    v1_revocations_believed: AtomicBool,
+    /// `<name>/<semver>`, sent in a login and in [`HEADER_CLIENT`].
+    client_label: String,
+    /// The device a session is bound to.
+    login_device: Option<DeviceId>,
+}
+
+/// The header naming the client and its version on a `/v1` request. The API
+/// counts `/v1` authentications per client version, an aggregate that
+/// carries nothing of the holder, to know when `/v1` may be refused.
+pub use warren_contract::auth_v2::HEADER_CLIENT;
+
+/// The client label a login and [`HEADER_CLIENT`] carry unless the
+/// embedding app names itself ([`WarrenApiClient::with_client_label`]).
+pub const DEFAULT_CLIENT_LABEL: &str = concat!("warren-sdk-rs/", env!("CARGO_PKG_VERSION"));
+
+const REGISTER_PATH: &str = "/v2/keys/register";
+const LOGIN_PATH: &str = "/v2/auth/login";
+
+/// How a client authenticates its signed calls, learned at the first one.
+enum Auth {
+    /// `/v2` is not enabled ([`WarrenApiClient::with_auth_v2`]) or the
+    /// identity holds no account keys: `/v1` only.
+    Off,
+    /// The first signed call has not run, or the last session was refused:
+    /// the next call logs in.
+    Unknown,
+    /// The API has no authentication `/v2` (it answered 404) or refused the
+    /// registration: `/v1` until the process ends or the API refuses `/v1`
+    /// with `update_required`, which asks again.
+    V1,
+    /// A session granted by `POST /v2/auth/login`.
+    Session(SessionCredential),
+}
+
+/// What a login answered.
+enum Login {
+    Granted(SessionCredential),
+    /// The API has no authentication `/v2`.
+    NoV2,
+    /// The account has no registered key set.
+    NotRegistered(HttpResponse),
 }
 
 impl<T: HttpTransport> WarrenApiClient<T> {
@@ -173,7 +252,56 @@ impl<T: HttpTransport> WarrenApiClient<T> {
             identity,
             transport,
             clock: Arc::new(ServerClock::new()),
+            auth: tokio::sync::Mutex::new(Auth::Off),
+            v1_revocations_believed: AtomicBool::new(true),
+            client_label: DEFAULT_CLIENT_LABEL.to_owned(),
+            login_device: None,
         }
+    }
+
+    /// The same client authenticating under `/v2` once its identity holds
+    /// account keys ([`WarrenIdentity::account_keys`]): at its first signed
+    /// call it logs in (`POST /v2/auth/login`), registering the account's
+    /// key set first when the API says it has none (`POST
+    /// /v2/keys/register`), then signs every call with the session the
+    /// login granted, logging in again
+    /// [`SESSION_RENEW_MARGIN_SECS`](auth_v2::SESSION_RENEW_MARGIN_SECS)
+    /// before it ends or when the API answers `session_expired`. An API
+    /// without `/v2` (a 404) keeps the client on `/v1` until the process
+    /// ends or the API refuses `/v1` with `update_required`. The composite
+    /// key signs a login or a registration, never a request.
+    #[must_use]
+    pub fn with_auth_v2(self) -> Self {
+        if self.identity.account_keys().is_none() {
+            return self;
+        }
+        Self {
+            auth: tokio::sync::Mutex::new(Auth::Unknown),
+            v1_revocations_believed: AtomicBool::new(false),
+            ..self
+        }
+    }
+
+    /// The same client naming itself `label` (`<name>/<semver>`, the
+    /// embedding app's name and version) in a login and in
+    /// [`HEADER_CLIENT`]. A label the API would count as `other` (a name
+    /// that is not lowercase letters, digits and dashes, or a version that
+    /// is not numeric) is ignored for [`DEFAULT_CLIENT_LABEL`].
+    #[must_use]
+    pub fn with_client_label(mut self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        if auth_v2::client_label(&label) != "other" {
+            self.client_label = label;
+        }
+        self
+    }
+
+    /// The same client binding its sessions to `device`, this install's
+    /// device id, so revoking the device ends them.
+    #[must_use]
+    pub fn with_login_device(mut self, device: DeviceId) -> Self {
+        self.login_device = Some(device);
+        self
     }
 
     /// The same client stamping with `clock`, shared with every other client
@@ -566,45 +694,99 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     /// device learns it at its next registration or issuance
     /// ([`ClientError::DeviceRevoked`]).
     ///
-    /// The body is the revocation signed with the wallet key, dated to the
-    /// UTC day of the server clock, as the API requires: it hands the
-    /// statement to the revoked device, which erases its identity only on one
-    /// its own wallet key verifies.
+    /// The body is the revocation dated to the UTC day of the server clock,
+    /// as the API requires, signed by the account's login key under `/v2`
+    /// and by the wallet key under `/v1`: the API hands the statement to the
+    /// revoked device, which erases its identity only on one its own keys
+    /// verify ([`Self::verify_device_revocation`]).
     ///
     /// # Errors
     ///
     /// See [`Self::register`].
     pub async fn revoke_device(&self, id: DeviceId) -> Result<(), ClientError> {
-        let statement = device_revocation::sign(
-            &self.identity.signing_key(),
-            &id,
-            device_revocation::revocation_day(self.clock.stamp(now_secs()?)),
-        );
-        let body = serialize(&statement)?;
+        // Logged in first, so the body is the key set's statement whenever
+        // the account has one.
+        let session = self.session().await?;
+        let revoked_at = device_revocation::revocation_day(self.clock.stamp(now_secs()?));
+        let body = match (session, self.identity.account_keys()) {
+            (Some(_), Some(keys)) => serialize(
+                &device_revocation::sign_v2(
+                    keys.holder_keys().login(),
+                    &AccountAddress::Legacy(self.identity.public_key()),
+                    &id,
+                    revoked_at,
+                    &random_hedge(),
+                )
+                .map_err(ClientError::RevocationSigning)?,
+            )?,
+            _ => serialize(&device_revocation::sign(
+                &self.identity.signing_key(),
+                &id,
+                revoked_at,
+            ))?,
+        };
         self.send_signed(Method::Delete, &device_path(id), body)
             .await
             .map(|_| ())
             .map_err(issuance_refusal)
     }
 
-    /// Whether this wallet signed `revocation` for `device`, the device a
-    /// [`ClientError::DeviceRevoked`] refused. `Ok(())` is the only answer
-    /// on which the device may erase its identity; any error means it
-    /// disconnects and keeps it.
+    /// Whether this account signed the revocation of `device`, the device a
+    /// [`ClientError::DeviceRevoked`] refused, given the two statements the
+    /// refusal carried. `Ok(())` is the only answer on which the device may
+    /// erase its identity; any error means it disconnects and keeps it.
+    ///
+    /// The `/v2` statement, when present, is verified against the key set
+    /// this identity derives, and decides alone. Without one, a client
+    /// authenticating under `/v2`, or that has not yet learned whether the
+    /// API serves it, believes no revocation: the account's address key may
+    /// authenticate nothing any more. Only a client on `/v1` (`/v2` off, or
+    /// absent from the API) lets the wallet key's `/v1` statement decide.
     ///
     /// # Errors
     ///
-    /// [`DeviceRevocationError::Unsigned`] for no statement,
-    /// [`DeviceRevocationError::Malformed`] or
-    /// [`DeviceRevocationError::BadSignature`] for one this wallet did not
+    /// [`DeviceRevocationError::Unsigned`] for no statement this account can
+    /// believe, [`DeviceRevocationError::Malformed`] or
+    /// [`DeviceRevocationError::BadSignature`] for one this account did not
     /// sign for `device`.
     pub fn verify_device_revocation(
         &self,
         revocation: Option<&DeviceRevocation>,
+        revocation_v2: Option<&DeviceRevocationV2>,
         device: DeviceId,
     ) -> Result<(), DeviceRevocationError> {
-        let statement = revocation.ok_or(DeviceRevocationError::Unsigned)?;
-        device_revocation::verify(statement, &self.identity.verifying_key(), &device)
+        match (self.account_key_set(), revocation_v2) {
+            (Some(keys), Some(statement)) => {
+                device_revocation::verify_v2(statement, &keys, &device)
+            }
+            (Some(_), None) if !self.v1_revocations_believed.load(Ordering::Acquire) => {
+                Err(DeviceRevocationError::Unsigned)
+            }
+            _ => {
+                let statement = revocation.ok_or(DeviceRevocationError::Unsigned)?;
+                device_revocation::verify(statement, &self.identity.verifying_key(), &device)
+            }
+        }
+    }
+
+    /// The key set this identity registers, as the API stores it: what a
+    /// `/v2` statement of the account is verified against.
+    fn account_key_set(&self) -> Option<KeySet> {
+        let keys = self.identity.account_keys()?;
+        let statement = SuccessionStatement {
+            subject: self.identity.public_key().to_vec(),
+            generation: 1,
+            keys: keys
+                .holder_keys()
+                .key_set(Some(keys.anchor_public_key()))
+                .ok()?,
+        };
+        KeySet::from_stored(
+            KeyHolder::Account,
+            AccountAddress::Legacy(self.identity.public_key()),
+            &statement.encode(),
+        )
+        .ok()
     }
 
     /// Signed `DELETE /v1/account`. Deletes the account's subscription.
@@ -789,19 +971,51 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         method: Method,
         path: &str,
         body: Vec<u8>,
-    ) -> Result<(HttpRequest, u64), ClientError> {
-        let timestamp = self.clock.stamp(now_secs()?);
-        let mut nonce = [0u8; 16];
+        timestamp: u64,
+    ) -> HttpRequest {
+        let mut nonce = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
         let sig = self
             .identity
             .sign_request(method.as_str(), path, &body, timestamp, nonce);
-
         let mut headers: Vec<(String, String)> = sig
             .headers()
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v))
             .collect();
+        headers.push((HEADER_CLIENT.to_owned(), self.client_label.clone()));
+        self.authenticated_request(method, path, body, headers)
+    }
+
+    /// Builds a request under `session`, attaching the session id, the
+    /// timestamp, the nonce and the session key's tag over them, the
+    /// method, the path (with any query) and the body.
+    fn session_request(
+        &self,
+        session: &SessionCredential,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        timestamp: u64,
+    ) -> HttpRequest {
+        let mut nonce = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let headers = session
+            .sign_request(method.as_str(), path, &body, timestamp, nonce)
+            .headers()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        self.authenticated_request(method, path, body, headers)
+    }
+
+    fn authenticated_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        mut headers: Vec<(String, String)>,
+    ) -> HttpRequest {
         headers.push(("accept".to_owned(), "application/json".to_owned()));
         headers.push((
             "user-agent".to_owned(),
@@ -810,14 +1024,133 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         if !body.is_empty() {
             headers.push(("content-type".to_owned(), "application/json".to_owned()));
         }
-        let request = HttpRequest {
+        HttpRequest {
             method,
             url: format!("{}{path}", self.api_base),
             headers,
             body,
             use_sni: true,
+        }
+    }
+
+    /// The session the next signed call runs under, logging in first when
+    /// there is none or it ends within
+    /// [`SESSION_RENEW_MARGIN_SECS`](auth_v2::SESSION_RENEW_MARGIN_SECS).
+    /// `None` when the call goes out under `/v1`.
+    async fn session(&self) -> Result<Option<SessionCredential>, ClientError> {
+        let mut auth = self.auth.lock().await;
+        let Some(keys) = self.identity.account_keys() else {
+            return Ok(None);
         };
-        Ok((request, timestamp))
+        match &*auth {
+            Auth::Off | Auth::V1 => return Ok(None),
+            Auth::Session(session) if !session.needs_renewal(self.clock.stamp(now_secs()?)) => {
+                return Ok(Some(session.clone()));
+            }
+            Auth::Unknown | Auth::Session(_) => {}
+        }
+        let next = self.log_in(keys).await?;
+        let session = match &next {
+            Auth::Session(session) => Some(session.clone()),
+            Auth::Off | Auth::Unknown | Auth::V1 => None,
+        };
+        self.v1_revocations_believed
+            .store(matches!(next, Auth::V1), Ordering::Release);
+        *auth = next;
+        Ok(session)
+    }
+
+    /// Forgets the session or the `/v1` fallback the API refused, so the
+    /// next call logs in again. `false` when `/v2` is off: nothing to ask.
+    async fn ask_again(&self) -> bool {
+        let mut auth = self.auth.lock().await;
+        if matches!(*auth, Auth::Off) {
+            return false;
+        }
+        *auth = Auth::Unknown;
+        self.v1_revocations_believed.store(false, Ordering::Release);
+        true
+    }
+
+    /// Logs in, registering the account's key set first when the API says
+    /// it holds none. Falls back to `/v1` on an API without `/v2`, and on a
+    /// registration it refuses: the account then stays as it was, and the
+    /// next start asks again.
+    async fn log_in(&self, keys: &AccountKeys) -> Result<Auth, ClientError> {
+        match self.post_login(keys).await? {
+            Login::Granted(session) => return Ok(Auth::Session(session)),
+            Login::NoV2 => return Ok(Auth::V1),
+            Login::NotRegistered(_) => {}
+        }
+        if !self.register_keys(keys).await? {
+            return Ok(Auth::V1);
+        }
+        match self.post_login(keys).await? {
+            Login::Granted(session) => Ok(Auth::Session(session)),
+            Login::NoV2 => Ok(Auth::V1),
+            Login::NotRegistered(resp) => self.finish(resp).map(|_| Auth::Unknown),
+        }
+    }
+
+    /// `POST /v2/auth/login`: the composite signs one login for the API's
+    /// audience, stamped with the server clock.
+    async fn post_login(&self, keys: &AccountKeys) -> Result<Login, ClientError> {
+        let subject = self.identity.address();
+        let resp = self
+            .send_stamped(|timestamp| {
+                let mut nonce = [0u8; NONCE_LEN];
+                rand::thread_rng().fill_bytes(&mut nonce);
+                let fields = LoginFields {
+                    kind: KeyHolder::Account,
+                    subject: &subject,
+                    device: self.login_device.as_ref(),
+                    audience: AUDIENCE_API,
+                    timestamp,
+                    nonce,
+                    client: &self.client_label,
+                };
+                let login =
+                    auth_v2::sign_login(keys.holder_keys().login(), &fields, &random_hedge())
+                        .map_err(ClientError::Login)?;
+                Ok(self.unsigned_request(Method::Post, LOGIN_PATH, serialize(&login)?))
+            })
+            .await?;
+        if resp.status == 404 {
+            return Ok(Login::NoV2);
+        }
+        if resp.status == 401 && refusal_of(&resp) == Some(AuthRefusal::NotRegistered) {
+            return Ok(Login::NotRegistered(resp));
+        }
+        let resp = self.finish(resp)?;
+        let grant: SessionGrant =
+            serde_json::from_slice(&resp.body).map_err(ClientError::ResponseJson)?;
+        let session =
+            SessionCredential::from_grant(&grant, AUDIENCE_API).map_err(ClientError::Login)?;
+        Ok(Login::Granted(session))
+    }
+
+    /// `POST /v2/keys/register`: generation 1 of the account's key set,
+    /// signed by the address key and by the new login key. `false` when the
+    /// API has no `/v2` or refuses the statement; a `409` (another statement
+    /// already registered) and a `200` both mean the account has a key set.
+    async fn register_keys(&self, keys: &AccountKeys) -> Result<bool, ClientError> {
+        let address_key = Zeroizing::new(self.identity.signing_key().to_bytes());
+        let statement = keys
+            .holder_keys()
+            .register_legacy_address(
+                address_key.as_slice(),
+                Some(keys.anchor_public_key()),
+                [random_hedge(), random_hedge()],
+            )
+            .map_err(ClientError::KeyRegistration)?;
+        let body = serialize(&KeyStatementRequest {
+            kind: KeyHolder::Account.text_id().to_owned(),
+            subject: self.identity.address(),
+            statement_hex: hex::encode(statement),
+        })?;
+        let request = self.unsigned_request(Method::Post, REGISTER_PATH, body);
+        let resp = self.send_through_fallback(request).await?;
+        Ok(resp.status == 409 || (200..300).contains(&resp.status))
     }
 
     /// Sends a request through the anti-censorship fallback sequence: the
@@ -853,26 +1186,70 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     /// ahead than [`crate::clock::MAX_FORWARD_CORRECTION_SECS`], or a refusal
     /// with no `Date`) is [`ClientError::ClockSkew`] at once, and any other
     /// `401` is final, so a bad key costs one request, not two.
+    ///
+    /// Under authentication `/v2` the call carries the session's headers
+    /// instead of the wallet signature, and a `401 session_expired` (the
+    /// session ended early, or the API forgot it) logs in again and sends
+    /// the call once more, once. So does a `401 update_required` to a client
+    /// that fell back to `/v1`: the API has served `/v2` since, and the
+    /// account's key set was registered from another device.
     async fn send_signed(
         &self,
         method: Method,
         path: &str,
         body: Vec<u8>,
     ) -> Result<HttpResponse, ClientError> {
-        let (request, stamp) = self.signed_request(method, path, body.clone())?;
-        let resp = self.send_through_fallback(request).await?;
-        if !self.refused_for_the_clock(&resp, stamp) {
+        let mut logged_in_again = false;
+        loop {
+            let session = self.session().await?;
+            let resp = self
+                .send_stamped(|timestamp| {
+                    Ok(match &session {
+                        Some(session) => {
+                            self.session_request(session, method, path, body.clone(), timestamp)
+                        }
+                        None => self.signed_request(method, path, body.clone(), timestamp),
+                    })
+                })
+                .await?;
+            let ask_again = match session {
+                Some(_) => AuthRefusal::SessionExpired,
+                None => AuthRefusal::UpdateRequired,
+            };
+            if !logged_in_again
+                && resp.status == 401
+                && refusal_of(&resp) == Some(ask_again)
+                && self.ask_again().await
+            {
+                logged_in_again = true;
+                continue;
+            }
             return self.finish(resp);
         }
-        let (retry, retry_stamp) = self.signed_request(method, path, body)?;
+    }
+
+    /// Sends the request `build` makes for a timestamp, stamped with the
+    /// server clock, and once more when a `401` refuses the stamp and the
+    /// refusal's own `Date` leads to one that fits the window. Returns the
+    /// answer as it came, whatever its status.
+    async fn send_stamped(
+        &self,
+        build: impl Fn(u64) -> Result<HttpRequest, ClientError>,
+    ) -> Result<HttpResponse, ClientError> {
+        let stamp = self.clock.stamp(now_secs()?);
+        let resp = self.send_through_fallback(build(stamp)?).await?;
+        if !self.refused_for_the_clock(&resp, stamp) {
+            return Ok(resp);
+        }
+        let retry_stamp = self.clock.stamp(now_secs()?);
         if !stamp_fits_the_window(&resp, retry_stamp) {
             return Err(clock_skew(&resp));
         }
-        let resp = self.send_through_fallback(retry).await?;
+        let resp = self.send_through_fallback(build(retry_stamp)?).await?;
         if self.refused_for_the_clock(&resp, retry_stamp) {
             return Err(clock_skew(&resp));
         }
-        self.finish(resp)
+        Ok(resp)
     }
 
     /// Whether `resp` is a `401` refusing `stamp` for the clock, after
@@ -933,6 +1310,9 @@ impl<T: HttpTransport> WarrenApiClient<T> {
 
     /// Maps a connected response to success or a server-status error.
     fn finish(&self, resp: HttpResponse) -> Result<HttpResponse, ClientError> {
+        if resp.status == 401 && refusal_of(&resp) == Some(AuthRefusal::UpdateRequired) {
+            return Err(ClientError::UpdateRequired);
+        }
         if !(200..300).contains(&resp.status) {
             return Err(ClientError::ServerStatus {
                 status: resp.status,
@@ -975,11 +1355,18 @@ fn issuance_refusal(err: ClientError) -> ClientError {
         return err;
     };
     match serde_json::from_str::<IssuanceRefusal>(body) {
-        Ok(IssuanceRefusal::DeviceRevoked { revocation }) => {
-            ClientError::DeviceRevoked { revocation }
-        }
+        Ok(IssuanceRefusal::DeviceRevoked {
+            revocation,
+            revocation_v2,
+        }) => ClientError::DeviceRevoked {
+            revocation,
+            revocation_v2,
+        },
         Ok(IssuanceRefusal::DeviceUnregistered) => ClientError::DeviceUnregistered,
-        Err(_) if names_a_revocation(body) => ClientError::DeviceRevoked { revocation: None },
+        Err(_) if names_a_revocation(body) => ClientError::DeviceRevoked {
+            revocation: None,
+            revocation_v2: None,
+        },
         _ => ban_refusal(err),
     }
 }
@@ -1032,6 +1419,19 @@ fn names_a_revocation(body: &str) -> bool {
                 .map(|error| error == "device_revoked")
         })
         .unwrap_or(false)
+}
+
+/// The authentication refusal a `401` body names, if it names one this
+/// build knows.
+fn refusal_of(resp: &HttpResponse) -> Option<AuthRefusal> {
+    serde_json::from_slice(&resp.body).ok()
+}
+
+/// Fresh hedging randomness for one signature by an account key.
+fn random_hedge() -> Hedge {
+    let mut hedge = [0u8; HEDGE_LEN];
+    rand::thread_rng().fill_bytes(&mut hedge);
+    hedge
 }
 
 const DEVICES_PATH: &str = "/v1/devices";
@@ -2640,10 +3040,15 @@ mod tests {
 
         let err = c.issue_tokens(&req).await.expect_err("refused");
 
-        let ClientError::DeviceRevoked { revocation } = err else {
+        let ClientError::DeviceRevoked {
+            revocation,
+            revocation_v2,
+        } = err
+        else {
             panic!("{err:?}");
         };
         assert_eq!(revocation, Some(statement));
+        assert_eq!(revocation_v2, None);
     }
 
     #[tokio::test]
@@ -2660,7 +3065,13 @@ mod tests {
         let err = c.issue_tokens(&req).await.expect_err("refused");
 
         assert!(
-            matches!(err, ClientError::DeviceRevoked { revocation: None }),
+            matches!(
+                err,
+                ClientError::DeviceRevoked {
+                    revocation: None,
+                    revocation_v2: None
+                }
+            ),
             "{err:?}"
         );
     }
@@ -2681,19 +3092,19 @@ mod tests {
         );
 
         assert_eq!(
-            c.verify_device_revocation(Some(&statement), a_device_id()),
+            c.verify_device_revocation(Some(&statement), None, a_device_id()),
             Ok(())
         );
         assert_eq!(
-            c.verify_device_revocation(Some(&statement), sibling),
+            c.verify_device_revocation(Some(&statement), None, sibling),
             Err(DeviceRevocationError::BadSignature)
         );
         assert_eq!(
-            c.verify_device_revocation(Some(&foreign), a_device_id()),
+            c.verify_device_revocation(Some(&foreign), None, a_device_id()),
             Err(DeviceRevocationError::BadSignature)
         );
         assert_eq!(
-            c.verify_device_revocation(None, a_device_id()),
+            c.verify_device_revocation(None, None, a_device_id()),
             Err(DeviceRevocationError::Unsigned)
         );
     }
@@ -2714,7 +3125,13 @@ mod tests {
             .expect_err("a revoked device registers nothing");
 
         assert!(
-            matches!(err, ClientError::DeviceRevoked { revocation: None }),
+            matches!(
+                err,
+                ClientError::DeviceRevoked {
+                    revocation: None,
+                    revocation_v2: None
+                }
+            ),
             "{err:?}"
         );
     }
@@ -2764,7 +3181,13 @@ mod tests {
         let err = c.issue_tokens(&req).await.expect_err("refused");
 
         assert!(
-            matches!(err, ClientError::DeviceRevoked { revocation: None }),
+            matches!(
+                err,
+                ClientError::DeviceRevoked {
+                    revocation: None,
+                    revocation_v2: None
+                }
+            ),
             "{err:?}"
         );
     }

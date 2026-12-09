@@ -1549,7 +1549,10 @@ async fn an_issuance_answering_device_revoked_revokes_the_device() {
     assert!(
         matches!(
             err,
-            TokenClientError::Api(ClientError::DeviceRevoked { revocation: None })
+            TokenClientError::Api(ClientError::DeviceRevoked {
+                revocation: None,
+                ..
+            })
         ),
         "{err:?}"
     );
@@ -1591,8 +1594,14 @@ async fn a_revocation_this_wallet_signed_for_this_device_is_verified() {
         matches!(
             (&err, &again),
             (
-                TokenClientError::Api(ClientError::DeviceRevoked { revocation: Some(a) }),
-                Err(TokenClientError::Api(ClientError::DeviceRevoked { revocation: Some(b) })),
+                TokenClientError::Api(ClientError::DeviceRevoked {
+                    revocation: Some(a),
+                    ..
+                }),
+                Err(TokenClientError::Api(ClientError::DeviceRevoked {
+                    revocation: Some(b),
+                    ..
+                })),
             ) if *a == statement && *b == statement
         ),
         "{err:?} then {again:?}"

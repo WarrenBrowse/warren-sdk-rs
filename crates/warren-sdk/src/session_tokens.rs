@@ -466,6 +466,7 @@ impl SessionTokens {
         if self.device_revoked() {
             return crate::SdkError::Api(warren_api::ClientError::DeviceRevoked {
                 revocation: None,
+                revocation_v2: None,
             });
         }
         if self.device_limit_reached() {
@@ -733,7 +734,11 @@ mod tests {
 
         fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
             Box::pin(async {
-                Err(warren_api::ClientError::DeviceRevoked { revocation: None }.into())
+                Err(warren_api::ClientError::DeviceRevoked {
+                    revocation: None,
+                    revocation_v2: None,
+                }
+                .into())
             })
         }
 

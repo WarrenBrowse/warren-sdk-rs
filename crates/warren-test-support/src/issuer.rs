@@ -440,6 +440,11 @@ impl HttpTransport for FakeEntitlementIssuer {
         if self.unreachable.load(Ordering::SeqCst) {
             return Err(TransportError::Connect("unreachable".to_owned()));
         }
+        // An API from before authentication `/v2`: a client logging in under
+        // it is told the route does not exist and stays on `/v1`.
+        if request.url.contains("/v2/auth/") || request.url.contains("/v2/keys/") {
+            return Ok(HttpResponse::new(404, Vec::new()));
+        }
         if request.url.contains("/v1/devices") {
             return Ok(self.devices_route(&request));
         }

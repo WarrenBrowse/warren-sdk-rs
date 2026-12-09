@@ -80,10 +80,14 @@ async fn verdict(v: &Vector, body: &str) -> Result<(), DeviceRevocationError> {
         device_id: Some(device(v)),
     };
     let err = client.issue_tokens(&request).await.expect_err("refused");
-    let ClientError::DeviceRevoked { revocation } = err else {
+    let ClientError::DeviceRevoked {
+        revocation,
+        revocation_v2,
+    } = err
+    else {
         panic!("a device_revoked body must stay a revocation: {err:?}");
     };
-    client.verify_device_revocation(revocation.as_ref(), device(v))
+    client.verify_device_revocation(revocation.as_ref(), revocation_v2.as_ref(), device(v))
 }
 
 #[tokio::test]
@@ -121,7 +125,7 @@ fn the_statement_this_client_would_send_is_the_vectors() {
         signature_hex: v.signature_hex.clone(),
     };
     assert_eq!(
-        client.verify_device_revocation(Some(&statement), device(&v)),
+        client.verify_device_revocation(Some(&statement), None, device(&v)),
         Ok(())
     );
 }

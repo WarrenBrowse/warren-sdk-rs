@@ -32,8 +32,8 @@ use zeroize::Zeroizing;
 
 use crate::client::{ClientError, WarrenApiClient};
 use crate::dto::{
-    DeviceId, DeviceRegistration, DeviceRevocation, DeviceView, TokenEpochRequest,
-    TokenIssueRequest, TokenIssuerDirectory,
+    DeviceId, DeviceRegistration, DeviceRevocation, DeviceRevocationV2, DeviceView,
+    TokenEpochRequest, TokenIssueRequest, TokenIssuerDirectory,
 };
 use crate::route_admission::{CompositeServer, RouteAdmission};
 use crate::token_blinding::BlindingKey;
@@ -639,7 +639,9 @@ struct ManagerState {
     /// The statement the revocation carried, handed back by every later
     /// refresh.
     revocation: Option<DeviceRevocation>,
-    /// Whether the wallet key signed the revocation of this device: the only
+    /// The statement of the account's key set the revocation carried.
+    revocation_v2: Option<DeviceRevocationV2>,
+    /// Whether the account signed the revocation of this device: the only
     /// case in which the app may erase the device's identity.
     revocation_verified: bool,
     /// Whether the last refresh saw the issuer refuse the current epoch
@@ -748,6 +750,7 @@ impl<T: HttpTransport> TokenManager<T> {
                 route_admission: None,
                 device_revoked: false,
                 revocation: None,
+                revocation_v2: None,
                 revocation_verified: false,
                 not_subscribed: false,
             })),
@@ -851,13 +854,12 @@ impl<T: HttpTransport> TokenManager<T> {
 
     /// The error every refresh of a revoked manager returns.
     fn revoked_error(&self) -> TokenClientError {
-        let revocation = self
-            .state
-            .lock()
-            .expect("token manager mutex poisoned")
-            .revocation
-            .clone();
-        ClientError::DeviceRevoked { revocation }.into()
+        let st = self.state.lock().expect("token manager mutex poisoned");
+        ClientError::DeviceRevoked {
+            revocation: st.revocation.clone(),
+            revocation_v2: st.revocation_v2.clone(),
+        }
+        .into()
     }
 
     /// Mints `epoch` as this manager's device, registering it and asking
@@ -923,9 +925,16 @@ impl<T: HttpTransport> TokenManager<T> {
                 self.adopt(&view);
                 Ok(())
             }
-            Err(ClientError::DeviceRevoked { revocation }) => {
-                self.revoke(revocation.as_ref());
-                Err(ClientError::DeviceRevoked { revocation }.into())
+            Err(ClientError::DeviceRevoked {
+                revocation,
+                revocation_v2,
+            }) => {
+                self.revoke(revocation.as_ref(), revocation_v2.as_ref());
+                Err(ClientError::DeviceRevoked {
+                    revocation,
+                    revocation_v2,
+                }
+                .into())
             }
             Err(ClientError::DeviceLimitReached) => Err(ClientError::DeviceLimitReached.into()),
             // A wallet with no subscription: no mint can succeed, and the
@@ -938,12 +947,16 @@ impl<T: HttpTransport> TokenManager<T> {
     }
 
     /// Records a revocation: the stock goes with it, since a revoked device
-    /// presents nothing. A statement the wallet signed for this device marks
-    /// it verified; a later unsigned answer never takes that back.
-    fn revoke(&self, revocation: Option<&DeviceRevocation>) {
+    /// presents nothing. A statement the account signed for this device
+    /// marks it verified; a later unsigned answer never takes that back.
+    fn revoke(
+        &self,
+        revocation: Option<&DeviceRevocation>,
+        revocation_v2: Option<&DeviceRevocationV2>,
+    ) {
         let verified = self.device().is_some_and(|d| {
             self.client
-                .verify_device_revocation(revocation, d.device_id)
+                .verify_device_revocation(revocation, revocation_v2, d.device_id)
                 .is_ok()
         });
         let mut st = self.state.lock().expect("token manager mutex poisoned");
@@ -951,6 +964,7 @@ impl<T: HttpTransport> TokenManager<T> {
         st.store = TokenStore::new();
         if !st.revocation_verified {
             st.revocation = revocation.cloned();
+            st.revocation_v2 = revocation_v2.cloned();
             st.revocation_verified = verified;
         }
     }
@@ -1127,8 +1141,12 @@ impl<T: HttpTransport> TokenManager<T> {
                 // next tick, and an epoch the issuer did record is settled
                 // then by its already_issued answer.
                 Err(e @ TokenClientError::Api(ClientError::DeviceRevoked { .. })) => {
-                    if let TokenClientError::Api(ClientError::DeviceRevoked { revocation }) = &e {
-                        self.revoke(revocation.as_ref());
+                    if let TokenClientError::Api(ClientError::DeviceRevoked {
+                        revocation,
+                        revocation_v2,
+                    }) = &e
+                    {
+                        self.revoke(revocation.as_ref(), revocation_v2.as_ref());
                     }
                     return Err(e);
                 }

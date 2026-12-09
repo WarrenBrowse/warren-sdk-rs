@@ -141,9 +141,22 @@ pub struct WarrenClientBuilder {
     pub(crate) session_placement: Option<std::path::PathBuf>,
     pub(crate) device: Option<(std::path::PathBuf, warren_api::DevicePlatform, String)>,
     pub(crate) min_suite: warren_transport::KemSuite,
+    pub(crate) client_label: Option<String>,
 }
 
 impl WarrenClientBuilder {
+    /// Names the embedding app and its version, `<name>/<semver>` (for
+    /// instance `warren-app/1.4.0`), in the client's logins and in the
+    /// `X-Warren-Client` header of its `/v1` calls: the API counts `/v1`
+    /// authentications per client version, an aggregate, to know when `/v1`
+    /// may be refused. Unset, or not of that shape, the SDK names itself
+    /// ([`warren_api::DEFAULT_CLIENT_LABEL`]).
+    #[must_use]
+    pub fn client_label(mut self, label: impl Into<String>) -> Self {
+        self.client_label = Some(label.into());
+        self
+    }
+
     /// Sets the weakest suite a multihop session is sealed with (the seal
     /// floor). The default, [`KemSuite::DEFAULT_FLOOR`](warren_transport::KemSuite::DEFAULT_FLOOR),
     /// seals every session with the post-quantum hybrid seal and refuses an
@@ -545,12 +558,23 @@ impl WarrenClientBuilder {
         });
         let stand_aside_api_base = self.stand_aside.then(|| self.api_base.clone());
         let entitlements_key = format!("{}\n{}", self.api_base, identity.address());
-        let api = Arc::new(WarrenApiClient::new_with_fallback(
+        // Authentication `/v2` from the first signed call: the account
+        // registers its key set and logs in, silently, and stays on `/v1`
+        // against an API that has no `/v2` yet.
+        let mut api = WarrenApiClient::new_with_fallback(
             self.api_base,
             self.api_alternative_hosts,
             identity,
             transport,
-        ));
+        )
+        .with_auth_v2();
+        if let Some(label) = self.client_label {
+            api = api.with_client_label(label);
+        }
+        if let Some(device) = &device {
+            api = api.with_login_device(device.id());
+        }
+        let api = Arc::new(api);
         let composite_server = warren_api::CompositeServer::default();
         let session_tokens = session_blinding.map(|key| {
             crate::session_tokens::SessionTokens::for_wallet(
@@ -711,6 +735,7 @@ impl WarrenClient<()> {
             session_blinding_key: None,
             port_entitlement_blinding_key: None,
             min_suite: warren_transport::KemSuite::DEFAULT_FLOOR,
+            client_label: None,
         }
     }
 }
