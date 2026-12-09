@@ -1,4 +1,4 @@
-//! Downstream consumers (wclaude, warrend, the FFI bindings) read the product
+//! Downstream consumers (warrend, the FFI bindings) read the product
 //! anchors through the SDK facade instead of re-declaring drifting literals.
 //! This pins the re-export path, the full per-channel API base table and the
 //! anchors shared by every channel, so a silent rotation fails loudly here.

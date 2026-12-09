@@ -10,7 +10,7 @@
 //!   failures while `Connected` publish `egress_dead = true`; one success
 //!   clears it; any other state resets the count AND clears the verdict.
 //! - the ONE-SHOT connect-time verifier ([`verify_first_egress`]): fail-closed
-//!   launchers (wclaude) refuse to expose a listener until a probe has proven
+//!   launchers refuse to expose a listener until a probe has proven
 //!   the tunnel egresses; short attempts catch the datapath warm-up moment
 //!   within ~1 s. It first has the listener prove it holds the session's
 //!   credentials, so a process squatting the address is refused before it is

@@ -98,8 +98,8 @@ the `start_proxy*` family (`start_proxy`, `start_proxy_supervised`,
 `Circuit` handed to it, a dial target labeled by hop count:
 
 - **`Circuit::SingleHop(exit)`** dials the exit directly: the client and the exit
-  are the only nodes. This is the single-hop mode (what a launcher like `wclaude`
-  uses).
+  are the only nodes. This is the single-hop mode (what a proxy launcher, such
+  as the browser helper, uses).
 - **`Circuit::MultiHop(exit)`** dials an entry-composed exit built with
   `WarrenClient::select_multihop_entry`, which folds the entry edge over the
   exit's HPKE anchor. That composition lives there alone, so `Circuit` never

@@ -1,6 +1,6 @@
 //! Bench client for the userland proxy datapath on a shaped uplink.
 //!
-//! Brings up the supervised single-hop proxy exactly as wclaude does, prints
+//! Brings up the supervised single-hop proxy exactly as a proxy launcher does, prints
 //! `PROXY <socks5 addr>` once it is up, then prints one `METRICS ...` line per
 //! second from the live counters until stdin closes. The measurement itself (a
 //! large upload through the SOCKS5 listener, the shape of one Claude Code turn)

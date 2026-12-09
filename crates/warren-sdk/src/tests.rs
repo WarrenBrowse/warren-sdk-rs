@@ -5734,7 +5734,7 @@ mod device_registry {
         assert!(client.device_limit_reached());
     }
 
-    /// A default client registering a device (the browser helper, wclaude,
+    /// A default client registering a device (the browser helper, the CLI,
     /// the apps), its account answered the way `issuer` was set up; it dials
     /// the recording exits, which carry no ML-KEM key.
     fn device_client(
@@ -5930,7 +5930,7 @@ mod device_registry {
         /// `connect_multihop`, the direct dial.
         Direct,
         /// The supervised proxy and its `first_session`: the browser
-        /// helper's and wclaude's path.
+        /// helper's path.
         SupervisedProxy,
         /// The supervised packet datapath: the TUN client's and the gateway's.
         PacketDatapath,

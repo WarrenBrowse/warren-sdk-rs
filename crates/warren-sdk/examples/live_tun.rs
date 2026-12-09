@@ -51,9 +51,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     // Cross-check the multihop exit against the signed relay list (same as the
-    // other live examples). Prefer a NON-NL exit: NL is wclaude's default egress,
-    // so testing through another exit avoids the same-pubkey downlink collision
-    // with a live wclaude session. Fall back to any cross-checked exit.
+    // other live examples). Prefer a NON-NL exit: NL is the default egress of
+    // the other clients on this host, so testing through another exit avoids
+    // the same-pubkey downlink collision with a live session of the same
+    // wallet. Fall back to any cross-checked exit.
     let selector = client.fetch_exits().await?;
     let exits = client.fetch_multihop_directory().await?;
     let exit = exits
