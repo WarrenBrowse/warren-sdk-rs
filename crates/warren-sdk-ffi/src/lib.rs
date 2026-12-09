@@ -40,8 +40,8 @@ use warren_sdk::identity::{WarrenIdentity, ss58};
 use warren_sdk::net::{ForwardedPort, MapProto, ProxyConfig, ProxyCredentials};
 use warren_sdk::transport::{Backoff, ConnectionState, FatalCause, RetryError, connect_with_state};
 use warren_sdk::{
-    Circuit, DefaultClient, FileGenerationStore, FileServerKeyStore, ProxyForwarder, ProxyHandle,
-    SdkError, SupervisedProxyHandle, WarrenClient,
+    Circuit, DefaultClient, FileAnchorStore, FileGenerationStore, FileServerKeyStore,
+    ProxyForwarder, ProxyHandle, SdkError, SupervisedProxyHandle, WarrenClient,
 };
 use zeroize::Zeroizing;
 
@@ -693,10 +693,16 @@ pub fn sign_request(
 pub struct FfiClientOptions {
     /// Offline multihop-directory ROOT Ed25519 pubkey pins (64-hex). With at
     /// least one, the operational cert must be signed by a pinned root.
+    /// With the server pin, they name the environment whose composite
+    /// anchors the client follows (`TrustAnchors::from_pins`): every signed
+    /// document is then read from `/v3`, the legacy route only on a `404`.
     #[uniffi(default = [])]
     pub multihop_root_pubkey_pins: Vec<String>,
-    /// Directory to persist the anti-rollback floors and the TOFU server pin, so
-    /// they survive a restart. `None` keeps them in memory (reset each launch).
+    /// Directory to persist the anti-rollback floors, the TOFU server pin,
+    /// the anchor generation reached and the `/v3` routes a document was
+    /// verified from (`anchors`, `anchors.v3-seen`), so they survive a
+    /// restart. `None` keeps them in the client's memory: each client built
+    /// starts them afresh.
     #[uniffi(default = None)]
     pub state_dir: Option<String>,
     /// Enable the DAITA traffic-analysis defense on multihop tunnels,
@@ -918,18 +924,21 @@ fn build_client_with_identity(
     server_pubkey_pin: String,
     options: FfiClientOptions,
 ) -> Result<Arc<WarrenFfiClient>, FfiError> {
+    // The pins name the environment whose composite anchors the client
+    // follows: every signed document is then read from `/v3` under them.
+    let anchors = warren_sdk::product::TrustAnchors::from_pins(
+        &[server_pubkey_pin],
+        &options.multihop_root_pubkey_pins,
+    );
     let mut builder = WarrenClient::builder()
         .identity(identity)
         .api_base(api_base)
-        .server_pubkey_pin(server_pubkey_pin);
+        .trust_anchors(&anchors);
     if let Some(key) = session_blinding {
         builder = builder.session_blinding_key(key);
     }
     if let Some(key) = entitlement_blinding {
         builder = builder.port_entitlement_blinding_key(key);
-    }
-    for root in options.multihop_root_pubkey_pins {
-        builder = builder.multihop_root_pubkey_pin(root);
     }
     if let Some(state_dir) = options.state_dir.as_deref() {
         let dir = std::path::Path::new(state_dir);
@@ -940,10 +949,14 @@ fn build_client_with_identity(
         let relay_gen = FileGenerationStore::new(dir.join("relay_generation")).map_err(io_err)?;
         let mh_gen = FileGenerationStore::new(dir.join("multihop_generation")).map_err(io_err)?;
         let key_store = FileServerKeyStore::new(dir.join("server_key")).map_err(io_err)?;
+        // The anchor generation reached, and the `/v3` routes a document
+        // was verified from, whose `404` a restarted client still refuses.
+        let anchor_store = FileAnchorStore::new(dir.join("anchors")).map_err(io_err)?;
         builder = builder
             .generation_store(Arc::new(relay_gen))
             .multihop_generation_store(Arc::new(mh_gen))
             .server_key_store(Arc::new(key_store))
+            .anchor_store(Arc::new(anchor_store))
             .token_rotation(warren_sdk::kept_token_rotation(&dir.join("token_rotation")))
             .session_placement(dir.join("session_placement"));
     }
@@ -1012,28 +1025,23 @@ impl WarrenFfiClient {
         api_base: String,
         server_pubkey_pin: String,
     ) -> Result<Arc<Self>, FfiError> {
-        let identity =
-            WarrenIdentity::from_mnemonic(&mnemonic).map_err(|_| FfiError::InvalidMnemonic)?;
-        let inner = WarrenClient::builder()
-            .identity(identity)
-            .api_base(api_base)
-            .server_pubkey_pin(server_pubkey_pin)
-            .build()
-            // Unreachable in practice (identity and pin are both set above), but
-            // surfaced rather than unwrapped to keep the boundary panic-free.
-            .map_err(|e| FfiError::Client {
-                message: e.to_string(),
-            })?;
-        Ok(Arc::new(Self {
-            inner: Arc::new(inner),
-        }))
+        // The option bag's one code path, so the pin names the anchors this
+        // client follows as it does for every other constructor.
+        Self::with_options(
+            mnemonic,
+            api_base,
+            server_pubkey_pin,
+            FfiClientOptions::default(),
+        )
     }
 
     /// Like [`new`](Self::new) but also pins one or more offline
     /// multihop-directory ROOT Ed25519 pubkeys (64-hex). With at least one root
     /// pinned, the directory's operational certificate must be signed by a pinned
     /// root, so a holder of the online server key alone cannot mint accepted
-    /// exits. Pass an empty list to keep the root trust-on-first-use default.
+    /// exits. Pass an empty list to keep the root trust-on-first-use default
+    /// on the legacy route; a server pin of an environment whose table holds
+    /// a root still has its `/v3` directory verified under that root.
     ///
     /// # Errors
     ///
@@ -2636,6 +2644,110 @@ mod tests {
         .expect("valid build with persistence");
         assert_eq!(client.address(), id.address);
         assert!(state.is_dir(), "the state directory is created");
+    }
+
+    /// The beta server key and multi-hop root, from the table.
+    fn beta_pins() -> (String, String) {
+        let beta = warren_sdk::product::Environment::Beta;
+        (
+            beta.server_pubkeys_hex().unwrap()[0].to_owned(),
+            beta.multihop_root_pubkeys_hex().unwrap()[0].to_owned(),
+        )
+    }
+
+    #[test]
+    fn a_client_pinning_an_environment_follows_its_composite_anchors() {
+        let id = generate_identity();
+        let (server, root) = beta_pins();
+        let built = |server: String, roots: Vec<String>| {
+            WarrenFfiClient::with_options(
+                id.mnemonic.clone(),
+                "https://api.example.test".to_owned(),
+                server,
+                FfiClientOptions {
+                    multihop_root_pubkey_pins: roots,
+                    ..FfiClientOptions::default()
+                },
+            )
+            .expect("builds")
+        };
+
+        let beta = built(server.clone(), vec![root]);
+        let other = built("ab".repeat(32), vec![]);
+        let plain = WarrenFfiClient::new(
+            id.mnemonic.clone(),
+            "https://api.example.test".to_owned(),
+            server.clone(),
+        )
+        .expect("builds");
+
+        assert!(beta.inner.api().followed_anchors().is_some());
+        assert!(
+            plain.inner.api().followed_anchors().is_some(),
+            "every constructor follows the anchors its pins name"
+        );
+        assert!(
+            other.inner.api().followed_anchors().is_none(),
+            "a key of no environment reads the legacy routes"
+        );
+    }
+
+    #[test]
+    fn a_client_with_a_state_directory_keeps_its_v3_marks_there() {
+        let id = generate_identity();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("warren-state");
+        std::fs::create_dir_all(&state).unwrap();
+        let scope = warren_sdk::product::Environment::Beta
+            .anchor_table(warren_sdk::product::Anchor::ServerKey)
+            .unwrap()
+            .subject();
+        // What a previous run of this install marked.
+        {
+            use warren_sdk::api::AnchorStore as _;
+            FileAnchorStore::new(state.join("anchors"))
+                .unwrap()
+                .store_seen(&scope, &["/v3/exits".to_owned()]);
+        }
+        let (server, root) = beta_pins();
+
+        let client = WarrenFfiClient::with_persistence(
+            id.mnemonic.clone(),
+            "https://api.example.test".to_owned(),
+            server,
+            vec![root],
+            state.to_string_lossy().into_owned(),
+        )
+        .expect("builds");
+
+        let anchors = client.inner.api().followed_anchors().expect("beta's");
+        assert!(
+            anchors.v3_seen().is_seen("/v3/exits"),
+            "a restarted client still refuses a 404 there"
+        );
+    }
+
+    #[test]
+    fn a_state_directory_that_cannot_hold_the_anchor_store_refuses_the_build() {
+        let id = generate_identity();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("warren-state");
+        // A directory where the anchor file goes: it cannot be read.
+        std::fs::create_dir_all(state.join("anchors")).unwrap();
+        let (server, root) = beta_pins();
+
+        let built = WarrenFfiClient::with_persistence(
+            id.mnemonic.clone(),
+            "https://api.example.test".to_owned(),
+            server,
+            vec![root],
+            state.to_string_lossy().into_owned(),
+        );
+
+        assert!(
+            matches!(built, Err(FfiError::Client { .. })),
+            "a client whose marks would last for the process only is refused"
+        );
     }
 
     #[test]

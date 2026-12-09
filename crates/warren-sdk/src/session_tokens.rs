@@ -152,6 +152,10 @@ struct Inner {
     /// The issuer's last word on a ban of the wallet: `Some` when the last
     /// refresh was refused because the account is banned.
     banned: Mutex<Option<(warren_api::BanReasonCode, Option<u64>)>>,
+    /// `Some` when the last refresh stopped on the signed issuer directory:
+    /// the anchors refused it, or its `/v3` route answered `404` after a
+    /// verified copy.
+    document_refused: Mutex<Option<DocumentRefusal>>,
     /// `true` once the first refresh has come back, whatever it answered.
     answered: tokio::sync::watch::Sender<bool>,
     /// How many refreshes have come back.
@@ -177,6 +181,7 @@ impl Inner {
             not_subscribed: std::sync::atomic::AtomicBool::new(false),
             clock_refused: Mutex::new(None),
             banned: Mutex::new(None),
+            document_refused: Mutex::new(None),
             answered: tokio::sync::watch::channel(false).0,
             refreshed: tokio::sync::watch::channel(0).0,
             asked: Arc::new(tokio::sync::Notify::new()),
@@ -232,12 +237,20 @@ impl Inner {
                 if let (Some(device), Some(name)) = (&inner.device, inner.batch.device_name()) {
                     device.adopt(&name);
                 }
-                if let Err(error) = answer {
-                    // The tokens already held stay usable; the next tick asks
-                    // again. The error names epochs and API verdicts, never a
-                    // token or the wallet.
-                    tracing::debug!(%error, "session token refresh failed");
-                }
+                let document_refused = match answer {
+                    Ok(()) => None,
+                    Err(error) => {
+                        // The tokens already held stay usable; the next tick
+                        // asks again. The error names epochs and API
+                        // verdicts, never a token or the wallet.
+                        tracing::debug!(%error, "session token refresh failed");
+                        DocumentRefusal::of(error)
+                    }
+                };
+                *inner
+                    .document_refused
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = document_refused;
                 inner.answered.send_replace(true);
                 inner.refreshed.send_modify(|n| *n += 1);
                 let next = if inner.batch.holds_current((inner.clock)()) {
@@ -462,8 +475,13 @@ impl SessionTokens {
     /// no retry heals, and an unregistered one past the account's device cap
     /// the cap, which the device list heals, and an account the issuer found
     /// without a subscription [`ClientError::NotSubscribed`](warren_api::ClientError::NotSubscribed),
-    /// which no redial heals until the user subscribes. Every other error, and
-    /// a stack the wallet's other devices hold, passes through unchanged.
+    /// which no redial heals until the user subscribes. A refresh stopped on
+    /// the signed issuer directory names that directory's refusal
+    /// ([`ClientError::DocumentRefused`](warren_api::ClientError::DocumentRefused),
+    /// [`ClientError::DocumentWithdrawn`](warren_api::ClientError::DocumentWithdrawn)):
+    /// a forged or withdrawn directory is not a lack of subscription. Every
+    /// other error, and a stack the wallet's other devices hold, passes
+    /// through unchanged.
     pub(crate) fn explain(&self, error: crate::SdkError) -> crate::SdkError {
         use warren_transport::{MultihopError, NoSessionTokenCause};
         let tokenless = matches!(
@@ -498,6 +516,15 @@ impl SessionTokens {
                 lapses_at_unix_secs,
             });
         }
+        if let Some(refusal) = self
+            .inner
+            .document_refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return crate::SdkError::Api(refusal.error());
+        }
         match *self
             .inner
             .clock_refused
@@ -509,6 +536,65 @@ impl SessionTokens {
             }
             None => error,
         }
+    }
+}
+
+/// The signed issuer directory a refresh stopped on, kept so a dial left
+/// without a token names it rather than the empty batch.
+#[derive(Debug)]
+enum DocumentRefusal {
+    /// [`warren_api::ClientError::DocumentWithdrawn`].
+    Withdrawn { route: String },
+    /// [`warren_api::ClientError::DocumentRefused`], its reason shared by
+    /// every dial that names it.
+    Refused {
+        route: String,
+        reason: Arc<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+impl DocumentRefusal {
+    fn of(error: TokenClientError) -> Option<Self> {
+        match error {
+            TokenClientError::Api(warren_api::ClientError::DocumentWithdrawn { route }) => {
+                Some(Self::Withdrawn { route })
+            }
+            TokenClientError::Api(warren_api::ClientError::DocumentRefused { route, reason }) => {
+                Some(Self::Refused {
+                    route,
+                    reason: Arc::from(reason),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn error(&self) -> warren_api::ClientError {
+        match self {
+            Self::Withdrawn { route } => warren_api::ClientError::DocumentWithdrawn {
+                route: route.clone(),
+            },
+            Self::Refused { route, reason } => warren_api::ClientError::DocumentRefused {
+                route: route.clone(),
+                reason: Box::new(SharedReason(Arc::clone(reason))),
+            },
+        }
+    }
+}
+
+/// A verifier's refusal handed to more than one error.
+#[derive(Debug)]
+struct SharedReason(Arc<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for SharedReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for SharedReason {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
     }
 }
 
@@ -858,6 +944,155 @@ mod tests {
             ),
             "an app must be able to tell the user to set the clock right instead of \
              retrying for ever: got {err:?}"
+        );
+    }
+
+    /// The route of the session-token issuer directory a refusal names.
+    const ISSUER_DIRECTORY: &str = "/v3/tokens/keys";
+
+    /// A batch whose issuer directory the client's anchors refuse at every
+    /// refresh: forged (`withdrawn` false) or answered `404` after a
+    /// verified copy (`withdrawn` true).
+    struct RefusedDirectoryBatch {
+        withdrawn: bool,
+    }
+
+    /// A verifier's refusal, as the anchors give it.
+    #[derive(Debug)]
+    struct Forged;
+
+    impl std::fmt::Display for Forged {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the envelope signature does not verify")
+        }
+    }
+
+    impl std::error::Error for Forged {}
+
+    impl TokenBatch for RefusedDirectoryBatch {
+        fn stack(&self, _now: u64) -> Vec<[u8; SESSION_TOKEN_LEN]> {
+            Vec::new()
+        }
+
+        fn claim(&self, _token: &[u8; SESSION_TOKEN_LEN]) -> Option<SerialLease> {
+            None
+        }
+
+        fn holds_current(&self, _now: u64) -> bool {
+            false
+        }
+
+        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+            let route = ISSUER_DIRECTORY.to_owned();
+            let refusal = if self.withdrawn {
+                warren_api::ClientError::DocumentWithdrawn { route }
+            } else {
+                warren_api::ClientError::DocumentRefused {
+                    route,
+                    reason: Box::new(Forged),
+                }
+            };
+            Box::pin(async move { Err(TokenClientError::Api(refusal)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_left_without_a_token_by_a_refused_issuer_directory_says_so() {
+        let tokens = SessionTokens::unregistered(
+            Arc::new(RefusedDirectoryBatch { withdrawn: false }) as Arc<dyn TokenBatch>,
+            Arc::new(|| 0),
+        );
+        let _ = tokens.source().await;
+
+        let err = tokens.explain(no_token(warren_transport::NoSessionTokenCause::Empty));
+
+        match err {
+            crate::SdkError::Api(warren_api::ClientError::DocumentRefused { route, reason }) => {
+                assert_eq!(route, ISSUER_DIRECTORY);
+                assert_eq!(reason.to_string(), Forged.to_string());
+            }
+            other => {
+                panic!("a forged directory must not read as a mere lack of tokens: got {other:?}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_left_without_a_token_by_a_withdrawn_issuer_directory_says_so() {
+        let tokens = SessionTokens::unregistered(
+            Arc::new(RefusedDirectoryBatch { withdrawn: true }) as Arc<dyn TokenBatch>,
+            Arc::new(|| 0),
+        );
+        let _ = tokens.source().await;
+
+        let err = tokens.explain(no_token(warren_transport::NoSessionTokenCause::AllRefused));
+
+        assert!(
+            matches!(
+                &err,
+                crate::SdkError::Api(warren_api::ClientError::DocumentWithdrawn { route })
+                    if route == ISSUER_DIRECTORY
+            ),
+            "a 404 after a verified directory must not read as a mere lack of tokens: \
+             got {err:?}"
+        );
+    }
+
+    /// A batch whose first refresh stops on a withdrawn issuer directory,
+    /// and whose later ones come back.
+    struct WithdrawnOnceBatch {
+        refreshes: AtomicUsize,
+    }
+
+    impl TokenBatch for WithdrawnOnceBatch {
+        fn stack(&self, _now: u64) -> Vec<[u8; SESSION_TOKEN_LEN]> {
+            Vec::new()
+        }
+
+        fn claim(&self, _token: &[u8; SESSION_TOKEN_LEN]) -> Option<SerialLease> {
+            None
+        }
+
+        fn holds_current(&self, _now: u64) -> bool {
+            false
+        }
+
+        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+            let first = self.refreshes.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if first {
+                    Err(TokenClientError::Api(
+                        warren_api::ClientError::DocumentWithdrawn {
+                            route: ISSUER_DIRECTORY.to_owned(),
+                        },
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_comes_back_clears_the_directory_refusal() {
+        let batch = Arc::new(WithdrawnOnceBatch {
+            refreshes: AtomicUsize::new(0),
+        });
+        let tokens =
+            SessionTokens::unregistered(Arc::clone(&batch) as Arc<dyn TokenBatch>, Arc::new(|| 0));
+        let _ = tokens.source().await;
+
+        // The next dial asks for a refresh, which comes back.
+        let _ = tokens.source().await;
+
+        assert_eq!(batch.refreshes.load(Ordering::SeqCst), 2);
+        let err = tokens.explain(no_token(warren_transport::NoSessionTokenCause::Empty));
+        assert!(
+            matches!(
+                err,
+                crate::SdkError::Multihop(warren_transport::MultihopError::NoSessionToken(_))
+            ),
+            "the directory came back: got {err:?}"
         );
     }
 

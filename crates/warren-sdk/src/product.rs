@@ -112,6 +112,82 @@ impl TrustAnchors {
                 .then_some(environment),
         })
     }
+
+    /// The anchors of a client that pins its keys itself (a binding, a
+    /// daemon, a native host): `server_pubkeys_hex` and
+    /// `multihop_root_pubkeys_hex` pinned as given, and the composite
+    /// anchors of the one environment those pins name.
+    ///
+    /// The environment is the one whose table holds every server key
+    /// pinned, and every multi-hop root pinned when one is. Keys compare
+    /// trimmed and case-insensitive; a blank key counts as not pinned. No
+    /// server key pinned, no environment matching, or more than one, gives
+    /// no environment: the client then reads every document from its
+    /// legacy route. An environment whose table holds no key for an anchor
+    /// matches no pin of that anchor.
+    #[must_use]
+    pub fn from_pins<S: AsRef<str>, R: AsRef<str>>(
+        server_pubkeys_hex: &[S],
+        multihop_root_pubkeys_hex: &[R],
+    ) -> Self {
+        let tables = Environment::ALL.map(|environment| {
+            (
+                environment,
+                environment.server_pubkeys_hex().ok(),
+                environment.multihop_root_pubkeys_hex().ok(),
+            )
+        });
+        Self {
+            server_pubkeys_hex: owned(server_pubkeys_hex),
+            multihop_root_pubkeys_hex: owned(multihop_root_pubkeys_hex),
+            composite_environment: environment_among(
+                &tables,
+                server_pubkeys_hex,
+                multihop_root_pubkeys_hex,
+            ),
+        }
+    }
+}
+
+fn owned<K: AsRef<str>>(keys: &[K]) -> Vec<String> {
+    keys.iter().map(|key| key.as_ref().to_owned()).collect()
+}
+
+/// A table row: an environment, its server keys and its multi-hop roots,
+/// `None` for an anchor the table holds no key for.
+type PinTable<'a> = (Environment, Option<&'a [&'a str]>, Option<&'a [&'a str]>);
+
+/// The one environment of `tables` the pins name
+/// ([`TrustAnchors::from_pins`]).
+fn environment_among<S: AsRef<str>, R: AsRef<str>>(
+    tables: &[PinTable<'_>],
+    server_pubkeys_hex: &[S],
+    multihop_root_pubkeys_hex: &[R],
+) -> Option<Environment> {
+    fn pinned<K: AsRef<str>>(keys: &[K]) -> Vec<&str> {
+        keys.iter()
+            .map(|key| key.as_ref().trim())
+            .filter(|key| !key.is_empty())
+            .collect()
+    }
+    fn holds(table: Option<&[&str]>, pins: &[&str]) -> bool {
+        table.is_some_and(|table| {
+            pins.iter()
+                .all(|pin| table.iter().any(|key| key.eq_ignore_ascii_case(pin)))
+        })
+    }
+    let (servers, roots) = (
+        pinned(server_pubkeys_hex),
+        pinned(multihop_root_pubkeys_hex),
+    );
+    if servers.is_empty() {
+        return None;
+    }
+    let mut named = tables.iter().filter(|(_, server_keys, root_keys)| {
+        holds(*server_keys, &servers) && (roots.is_empty() || holds(*root_keys, &roots))
+    });
+    let (environment, _, _) = named.next()?;
+    named.next().is_none().then_some(*environment)
 }
 
 fn pins(
@@ -252,6 +328,77 @@ mod tests {
         let anchors =
             TrustAnchors::resolve(Channel::Prod, Some(&other), Some(&other)).expect("resolved");
         assert_eq!(anchors.multihop_root_pubkeys_hex, vec![other]);
+    }
+
+    #[test]
+    fn the_pins_of_one_environment_follow_its_composite_anchors() {
+        let upper = format!(" {} ", BETA_KEY.to_ascii_uppercase());
+        let no_root: [&str; 0] = [];
+
+        let anchors = TrustAnchors::from_pins(&[BETA_KEY], &[BETA_ROOT]);
+        assert_eq!(anchors.composite_environment, Some(Environment::Beta));
+        assert_eq!(anchors.server_pubkeys_hex, vec![BETA_KEY.to_owned()]);
+        assert_eq!(
+            anchors.multihop_root_pubkeys_hex,
+            vec![BETA_ROOT.to_owned()]
+        );
+        for (servers, roots) in [
+            (vec![upper.as_str()], vec![BETA_ROOT]),
+            (vec![BETA_KEY], vec![" "]),
+            (vec![BETA_KEY, ""], no_root.to_vec()),
+        ] {
+            assert_eq!(
+                TrustAnchors::from_pins(&servers[..], &roots[..]).composite_environment,
+                Some(Environment::Beta),
+                "{servers:?} {roots:?}"
+            );
+        }
+        assert_eq!(
+            TrustAnchors::from_pins(&[upper.as_str()], &no_root).server_pubkeys_hex,
+            vec![upper.clone()],
+            "pinned as given"
+        );
+    }
+
+    #[test]
+    fn pins_naming_no_environment_follow_no_composite_anchor() {
+        let other = "ab".repeat(32);
+        let no_key: [&str; 0] = [];
+
+        for (servers, roots) in [
+            (vec![other.as_str()], vec![]),
+            (vec![BETA_KEY], vec![other.as_str()]),
+            (vec![BETA_KEY, other.as_str()], vec![BETA_ROOT]),
+            (vec![" "], vec![BETA_ROOT]),
+        ] {
+            assert_eq!(
+                TrustAnchors::from_pins(&servers[..], &roots[..]).composite_environment,
+                None,
+                "{servers:?} {roots:?}"
+            );
+        }
+        assert_eq!(
+            TrustAnchors::from_pins(&no_key, &[BETA_ROOT]).composite_environment,
+            None
+        );
+    }
+
+    #[test]
+    fn pins_naming_several_environments_follow_no_composite_anchor() {
+        let keys: &[&str] = &[BETA_KEY];
+        let roots: &[&str] = &[BETA_ROOT];
+        let tables = [
+            (Environment::Beta, Some(keys), Some(roots)),
+            (Environment::Staging, Some(keys), None),
+            (Environment::Prod, None, None),
+        ];
+
+        assert_eq!(environment_among(&tables, &[BETA_KEY], &[" "]), None);
+        assert_eq!(
+            environment_among(&tables, &[BETA_KEY], &[BETA_ROOT]),
+            Some(Environment::Beta),
+            "a table with no root matches no root pinned"
+        );
     }
 
     #[test]

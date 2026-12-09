@@ -74,9 +74,37 @@ the pre-release `0.0.x` line.
   `FfiError::DocumentRefused { route }`, declared last, in place of the
   generic `FfiError::Client` for those two refusals of a `/v3` document.
   The verifier's reason stays on the Rust side.
+- `TrustAnchors::from_pins(server_pubkeys_hex, multihop_root_pubkeys_hex)`:
+  the anchors of a client that pins its keys itself, pinned as given, and
+  the composite anchors of the one environment whose table holds every
+  server key pinned, and every multi-hop root pinned when one is. Keys
+  compare trimmed and case-insensitive, a blank key is no pin, and no
+  environment or more than one gives none (legacy routes only). The Dart
+  bridge, `warrend`, the TypeScript native host and the napi addon can
+  drop their own copies of that choice. The napi copy follows no anchor
+  when no root is pinned (a proxy trusting any root); this one picks the
+  environment from the server keys then, so a switch changes that case.
 
 ### Changed
 
+- `warren-sdk-ffi` clients follow the composite anchors their pins name
+  (`TrustAnchors::from_pins` over the server pin and the multi-hop roots):
+  a client pinning an environment's keys reads every signed document from
+  `/v3`, the legacy route only on a `404`. With a `state_dir`, the anchor
+  generation reached and the `/v3` marks are kept in `anchors` and
+  `anchors.v3-seen` there (`FileAnchorStore`), and a directory that cannot
+  hold them refuses the build as the other stores do. Without one, the
+  marks live as long as the client. `WarrenFfiClient::new` now goes
+  through the same option bag as the other constructors. A client whose
+  pins name beta with no root pinned has its `/v3` multi-hop directory
+  verified under beta's root, the legacy route staying root
+  trust-on-first-use.
+- A dial left without a session token because the last refresh stopped on
+  the signed issuer directory is `ClientError::DocumentRefused` or
+  `ClientError::DocumentWithdrawn` (`FfiError::DocumentRefused` and
+  `FfiError::DocumentWithdrawn` across the FFI), no longer
+  `MultihopError::NoSessionToken`: a forged or withdrawn directory is not a
+  lack of subscription.
 - `FileAnchorStore` rewrites its chain file under an advisory lock on
   `<path>.lock`, as it does its marks file, so processes sharing a state
   directory drop none of each other's chains. The side files a writer
