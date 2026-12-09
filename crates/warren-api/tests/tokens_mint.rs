@@ -1158,6 +1158,7 @@ fn kem_signature(kem_hex: &str, valid_until: u64) -> serde_json::Value {
         exit_ids_hex: Vec::new(),
         kem_signature: None,
         kem_key_envelope: None,
+        kem_keys: Vec::new(),
     };
     serde_json::to_value(warren_contract::route_kem::sign(
         &info,

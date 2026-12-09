@@ -362,7 +362,9 @@ fn setup_reply_refusal(opened: &[u8]) -> Result<(), SetupError> {
             | WarrenControlMessage::IpRequestDated { .. }
             | WarrenControlMessage::IpRequestV7Dated { .. }
             | WarrenControlMessage::IpRequestRouteDated { .. }
-            | WarrenControlMessage::SessionRekey { .. },
+            | WarrenControlMessage::SessionRekey { .. }
+            | WarrenControlMessage::IpRequestRouteV2Dated { .. }
+            | WarrenControlMessage::RouteAnchorRequestPart { .. },
         ))
         | Ok(None) => Err(SetupError::UnexpectedReply),
         Err(e) => Err(SetupError::Control(e)),

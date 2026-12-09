@@ -21,11 +21,13 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(feature = "pq-hpke")]
+use warren_contract::dto::ROUTE_ADMISSION_VERSION_V2;
 use warren_contract::dto::{ROUTE_ADMISSION_VERSION, RouteAdmissionInfo, TokenIssuerDirectory};
 use warren_contract::envelope::EnvelopeTrust;
 use warren_contract::route_kem::{self, RouteKemSignatureError};
 use warren_contract::route_kem_v2;
-use warrenguard_multihop::{RouteKemPublicKey, RouteSealError};
+use warrenguard_multihop::{RouteKem, RouteKemPublicKey, RouteSealError};
 
 /// Why a directory's route admission block cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -107,6 +109,10 @@ impl CompositeServer {
 #[derive(Clone)]
 pub struct RouteAdmission {
     kem: RouteKemPublicKey,
+    /// The route admission `v2` key, taken only from an entry of
+    /// `kem_keys` the composite server anchor vouches for.
+    #[cfg(feature = "pq-hpke")]
+    kem_v2: Option<warrenguard_multihop::RouteKemPublicKeyV2>,
     max_routes_per_anchor: u32,
     exits: BTreeSet<[u8; 16]>,
     info: RouteAdmissionInfo,
@@ -160,10 +166,15 @@ impl RouteAdmission {
         composite: Option<&EnvelopeTrust>,
         now_unix_secs: u64,
     ) -> Result<Self, RouteAdmissionError> {
-        let admission = Self::from_info(info, pinned_server_keys, now_unix_secs)?;
+        #[cfg_attr(not(feature = "pq-hpke"), allow(unused_mut))]
+        let mut admission = Self::from_info(info, pinned_server_keys, now_unix_secs)?;
         if let Some(trust) = composite {
             route_kem_v2::verify(info, trust, now_unix_secs)
                 .map_err(|_| RouteAdmissionError::Unenveloped)?;
+            #[cfg(feature = "pq-hpke")]
+            {
+                admission.kem_v2 = post_quantum_key(info, trust, now_unix_secs);
+            }
         }
         Ok(admission)
     }
@@ -205,6 +216,8 @@ impl RouteAdmission {
             .map_err(RouteAdmissionError::UnusableKey)?;
         Ok(Self {
             kem,
+            #[cfg(feature = "pq-hpke")]
+            kem_v2: None,
             max_routes_per_anchor: info.max_routes_per_anchor,
             exits: info
                 .exit_ids_hex
@@ -234,10 +247,23 @@ impl RouteAdmission {
         &self.info
     }
 
-    /// The key the engine seals the anchor and each route locator to.
+    /// The frozen `v1` key of the block.
     #[must_use]
     pub fn kem(&self) -> &RouteKemPublicKey {
         &self.kem
+    }
+
+    /// The key the engine seals the anchor and each route locator to
+    /// (`RouteAnchorConfig { kem }`): the post-quantum `v2` key when the
+    /// block serves one under the composite server anchor and this build
+    /// seals `v2`, the `v1` key otherwise.
+    #[must_use]
+    pub fn route_kem(&self) -> RouteKem {
+        #[cfg(feature = "pq-hpke")]
+        if let Some(v2) = &self.kem_v2 {
+            return v2.clone().into();
+        }
+        self.kem.clone().into()
     }
 
     /// The most route sessions one anchor admits at once.
@@ -253,11 +279,30 @@ impl RouteAdmission {
     }
 }
 
+/// The `v2` key of `info.kem_keys` that `trust` vouches for at
+/// `now_unix_secs` and that parses as an X-Wing key, if any. A refused entry
+/// costs only the upgrade: the block's `v1` key stays in use.
+#[cfg(feature = "pq-hpke")]
+fn post_quantum_key(
+    info: &RouteAdmissionInfo,
+    trust: &EnvelopeTrust,
+    now_unix_secs: u64,
+) -> Option<warrenguard_multihop::RouteKemPublicKeyV2> {
+    info.kem_keys
+        .iter()
+        .filter(|key| key.version == ROUTE_ADMISSION_VERSION_V2)
+        .filter(|key| route_kem_v2::verify_key(key, trust, now_unix_secs).is_ok())
+        .find_map(|key| {
+            let bytes = hex::decode(&key.kem_pubkey_hex).ok()?;
+            warrenguard_multihop::RouteKemPublicKeyV2::new(key.kem_key_id, &bytes).ok()
+        })
+}
+
 // Exit ids name the fleet's exits: render counts only.
 impl std::fmt::Debug for RouteAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RouteAdmission")
-            .field("kem", &self.kem)
+            .field("kem", &self.route_kem().version())
             .field("max_routes_per_anchor", &self.max_routes_per_anchor)
             .field("exits", &self.exits.len())
             .finish()
@@ -310,6 +355,7 @@ mod tests {
             exit_ids_hex: vec![ExitId::from_bytes([3; 16]), ExitId::from_bytes([4; 16])],
             kem_signature: None,
             kem_key_envelope: None,
+            kem_keys: Vec::new(),
         }
     }
 
@@ -559,6 +605,82 @@ mod tests {
         assert_eq!(
             check_under(&info, &composite).err(),
             Some(RouteAdmissionError::Unenveloped)
+        );
+    }
+
+    /// [`enveloped`] serving the `v2` key derived from the server seed,
+    /// its entry signed by `entry_signer`.
+    #[cfg(feature = "pq-hpke")]
+    fn with_v2_key(
+        key: &warrenguard_suite::signature::SigningKey,
+        entry_signer: &warrenguard_suite::signature::SigningKey,
+    ) -> RouteAdmissionInfo {
+        let v2 = warrenguard_multihop::RouteKemSecretKeyV2::derive(&SERVER_SEED, 1).expect("v2");
+        let mut entry = warren_contract::dto::RouteKemKey {
+            version: ROUTE_ADMISSION_VERSION_V2,
+            kem_key_id: 1,
+            kem_pubkey_hex: hex::encode(v2.public_key().to_bytes()),
+            kem_key_envelope: None,
+        };
+        entry.kem_key_envelope = Some(
+            route_kem_v2::sign_key(&entry, &[(entry_signer, [9; 32])], NOW + 86_400)
+                .expect("signs"),
+        );
+        let mut info = enveloped(key);
+        info.kem_keys.push(entry);
+        info
+    }
+
+    #[cfg(feature = "pq-hpke")]
+    #[test]
+    fn the_v2_key_is_sealed_to_only_under_the_composite_anchor_that_vouches_for_it() {
+        let key = composite_server_key(0x31);
+        let composite = CompositeServer::default();
+        let served = with_v2_key(&key, &key);
+
+        assert_eq!(
+            check_under(&served, &composite)
+                .expect("frozen rule")
+                .route_kem()
+                .version(),
+            1,
+            "before the stack shows its composite anchor, the v1 key"
+        );
+        composite.learned(composite_trust(&key));
+        let admission = check_under(&served, &composite).expect("valid");
+        assert_eq!(admission.route_kem().version(), 2);
+        assert_eq!(
+            admission.route_kem(),
+            warrenguard_multihop::RouteKemSecretKeyV2::derive(&SERVER_SEED, 1)
+                .expect("v2")
+                .public_key()
+                .clone()
+                .into()
+        );
+
+        let stranger = with_v2_key(&key, &composite_server_key(0x41));
+        assert_eq!(
+            check_under(&stranger, &composite)
+                .expect("the v1 key stays usable")
+                .route_kem()
+                .version(),
+            1,
+            "an entry another key signed is ignored"
+        );
+        let mut swapped = with_v2_key(&key, &key);
+        swapped.kem_keys[0].kem_pubkey_hex = hex::encode(
+            warrenguard_multihop::RouteKemSecretKeyV2::derive(&[0x72; 32], 1)
+                .expect("v2")
+                .public_key()
+                .to_bytes(),
+        );
+        assert_eq!(
+            check_under(&swapped, &composite)
+                .expect("v1")
+                .route_kem()
+                .version(),
+            1,
+            "a key substituted under a valid envelope is ignored"
         );
     }
 }

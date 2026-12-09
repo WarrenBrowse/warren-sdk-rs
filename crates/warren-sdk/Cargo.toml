@@ -74,7 +74,7 @@ nix = { version = "0.31", default-features = false, features = ["net"] }
 default = ["reqwest-transport", "pq-hpke"]
 reqwest-transport = ["warren-api/reqwest-transport", "dep:reqwest"]
 # Forwards the post-quantum X-Wing multihop seal to the transport.
-pq-hpke = ["warren-transport/pq-hpke"]
+pq-hpke = ["warren-transport/pq-hpke", "warren-api/pq-hpke"]
 # Socket-marked control-plane transport for the privileged daemon (warrend): its
 # control-plane fetch carries the Warren tunnel fwmark so a `meta mark` lockdown
 # guard permits it. Off by default (only the daemon needs it).

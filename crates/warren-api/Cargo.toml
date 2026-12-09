@@ -71,6 +71,8 @@ warrenguard-tun-core = { workspace = true, optional = true }
 
 [features]
 default = []
+# Seals route admission `v2` (X-Wing) when the directory serves its key.
+pq-hpke = ["warrenguard-multihop/pq-hpke"]
 reqwest-transport = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]
 marked-transport = [
     "dep:hyper",

@@ -700,7 +700,7 @@ async fn main() -> Result<(), Error> {
         .ok_or("no main node with that prefix")?
         .clone();
     let anchor = RouteAnchorHandle::new(RouteAnchorConfig {
-        kem: admission.kem().clone(),
+        kem: admission.route_kem(),
     });
     let probe = Arc::new(Probe {
         operational: dir.operational_pubkey,
