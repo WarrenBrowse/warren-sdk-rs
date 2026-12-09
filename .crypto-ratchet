@@ -7,4 +7,3 @@
 # that existed when it was written, with its cause and its fix; it may only
 # shrink, and the workspace check stays red while one exists.
 ratchet warren-sdk-rs algorithm-names 18 fixed-lengths 43
-open    warren-sdk-rs fixed-lengths 1  warren-sdk/src/placement.rs hand-parses an exit id as 32 hex digits; fix: ExitId::from_hex (warrenguard-wire)

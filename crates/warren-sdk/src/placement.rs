@@ -28,6 +28,8 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Mutex;
 
+use warrenguard_wire::ExitId;
+
 /// One exit's assignment: `(exit id, inner IPv4)`.
 type Assignment = ([u8; 16], Ipv4Addr);
 
@@ -47,24 +49,17 @@ struct State {
     file: Option<std::fs::File>,
 }
 
-/// `<exit id as 32 lowercase hex digits> <IPv4>`.
+/// `<exit id as 32 lowercase hex digits> <IPv4>`, the engine's hex form.
 fn encode((exit, address): Assignment) -> String {
-    let hex: String = exit.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{hex} {address}\n")
+    format!("{} {address}\n", ExitId::from_bytes(exit).to_hex())
 }
 
 /// [`encode`]'s line, or `None` for anything else.
 fn decode(line: &str) -> Option<Assignment> {
     let (hex, address) = line.trim().split_once(' ')?;
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut exit = [0u8; 16];
-    for (i, byte) in exit.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
+    let exit = ExitId::from_hex(hex).ok()?;
     let address = address.parse::<Ipv4Addr>().ok()?;
-    (!address.is_unspecified()).then_some((exit, address))
+    (!address.is_unspecified()).then_some((*exit.as_bytes(), address))
 }
 
 impl SessionPlacement {
@@ -206,5 +201,32 @@ mod tests {
         std::fs::write(&path, "10.66.3.9\n").expect("write");
 
         assert_eq!(SessionPlacement::kept_at(&path).named_for(EXIT), None);
+    }
+
+    #[test]
+    fn the_mirror_line_keeps_the_app_format_and_refuses_a_malformed_exit_id() {
+        let line = format!("{} 10.66.3.9\n", "5a".repeat(16));
+
+        assert_eq!(
+            encode((EXIT, ADDRESS)),
+            line,
+            "warren-app's mirror file has this format"
+        );
+        assert_eq!(decode(&line), Some((EXIT, ADDRESS)));
+        assert_eq!(
+            decode(&line.to_uppercase()),
+            Some((EXIT, ADDRESS)),
+            "a hand-edited file in capitals still names the same exit"
+        );
+        for malformed in [
+            format!("{} 10.66.3.9", "5a".repeat(15)),
+            format!("{}5 10.66.3.9", "5a".repeat(15)),
+            format!("{}zz 10.66.3.9", "5a".repeat(15)),
+            format!("{} 10.66.3.9", "+a".repeat(16)),
+            format!("{}\u{e9} 10.66.3.9", "5a".repeat(15)),
+            format!("{} 0.0.0.0", "5a".repeat(16)),
+        ] {
+            assert_eq!(decode(&malformed), None, "{malformed:?} must not decode");
+        }
     }
 }

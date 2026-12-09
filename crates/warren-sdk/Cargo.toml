@@ -24,6 +24,9 @@ warren-pin-return = { path = "../warren-pin-return" }
 warren-contract = { workspace = true }
 zeroize = { workspace = true }
 warrenguard-config = { workspace = true }
+# The engine's exit id: the placement mirror reads and writes it in the
+# engine's hex form instead of parsing its own.
+warrenguard-wire = { workspace = true }
 # Privileged TUN device open for the experimental `start_tun_multihop` facade
 # (feature-gated; the default build pulls none of it and stays unsafe-free).
 warren-tun = { path = "../warren-tun", optional = true }
@@ -106,7 +109,6 @@ data-encoding = { workspace = true }
 # supervisors directly and runs its own HTTPS echo over the SDK netstack.
 warrenguard-transport = { workspace = true }
 warrenguard-multihop = { workspace = true }
-warrenguard-wire = { workspace = true }
 # The fake exit gateway that answers the forwarded UDP socket's NAT-PMP.
 warrenguard-natpmp-protocol = { workspace = true }
 warrenguard-backoff = { workspace = true }
