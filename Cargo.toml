@@ -48,7 +48,7 @@ publish = false
 # override these with the sibling `../warrenguard` via the `[patch]` at the foot of
 # this file (CI's checkout-engine action clones it there at the same rev). Keep the
 # rev below in lockstep with `.warrenguard-version`.
-warrenguard-wire = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
+warrenguard-wire ={ git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
 warrenguard-identity = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
 warrenguard-multihop = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
 warrenguard-daita = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
@@ -69,7 +69,7 @@ warrenguard-tun-device = { git = "https://github.com/WarrenBrowse/warrenguard.gi
 # re-deriving the mechanism (doc-94 B2). Privileged (pulls the OS killswitch), so
 # the SDK gates it behind `experimental-tun` and it never enters the userland
 # closure.
-warrenguard-route-split = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
+warrenguard-route-split ={ git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
 # The OS killswitch (pf sub-anchor on macOS, nft table on Linux): the single home
 # the experimental TUN datapath installs so it fails closed, replacing the deleted
 # in-tree plan/apply killswitch (doc-94 B1). Privileged, so gated by experimental-tun.
@@ -85,7 +85,7 @@ warrenguard-socket-bypass = { git = "https://github.com/WarrenBrowse/warrenguard
 # rekey/epoch, setup-over-stream, sync datagram send/recv) lives once in
 # `warrenguard_transport::multihop::MultiHopClient`; `warren-transport`'s
 # MultihopSession/MultihopClientTunnel are thin wrappers around it.
-warrenguard-transport = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
+warrenguard-transport ={ git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
 # Shared engine transport core: the client transport profile
 # (`warren_transport_config_client`) `warren-transport` dials with, and the
 # inner-MTU budget (`inner_mtu`) `warren-net` sizes the proxy datapath from.
@@ -97,14 +97,17 @@ warrenguard-config = { git = "https://github.com/WarrenBrowse/warrenguard.git", 
 # implement its `CoverSink` and drive its `IdleCoverDriver`, replacing the former
 # in-tree `warren-transport/src/idle_cover.rs` twin.
 warrenguard-pump = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
+# The signature suites: a test signs a route KEM key envelope with a composite
+# key, as the API does.
+warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
 
 # Neutral client<->server contract (SS58, X-Warren signing, /v1 DTOs) and the
 # signed-relay-list discovery core. Git-dep + rev so the SDK self-resolves for a
 # downstream consumer with no sibling checkout; local dev and CI override with
 # the `../warren-contract` sibling via the `[patch]` at the foot of this file.
 # Keep the rev in lockstep with `.warren-contract-version`.
-warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "4556c3535d7ee5cd8041b2eeb73afca9763abb35" }
-warren-discovery-core = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "4556c3535d7ee5cd8041b2eeb73afca9763abb35" }
+warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "a31750854fe418f49156e5520d37d4a62149016f" }
+warren-discovery-core = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "a31750854fe418f49156e5520d37d4a62149016f" }
 
 # Identity / crypto. Leaf RustCrypto and ecosystem crates, kept minimal
 # so each can be mapped 1:1 to the other language SDKs.
@@ -227,6 +230,7 @@ warrenguard-transport = { path = "../warrenguard/crates/warrenguard-transport" }
 warrenguard-transport-core = { path = "../warrenguard/crates/warrenguard-transport-core" }
 warrenguard-config = { path = "../warrenguard/crates/warrenguard-config" }
 warrenguard-pump = { path = "../warrenguard/crates/warrenguard-pump" }
+warrenguard-suite = { path = "../warrenguard/crates/warrenguard-suite" }
 
 [patch."https://github.com/WarrenBrowse/warren-contract.git"]
 warren-contract = { path = "../warren-contract" }

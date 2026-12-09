@@ -22,7 +22,9 @@
 use std::collections::BTreeSet;
 
 use warren_contract::dto::{ROUTE_ADMISSION_VERSION, RouteAdmissionInfo, TokenIssuerDirectory};
+use warren_contract::envelope::EnvelopeTrust;
 use warren_contract::route_kem::{self, RouteKemSignatureError};
+use warren_contract::route_kem_v2;
 use warrenguard_multihop::{RouteKemPublicKey, RouteSealError};
 
 /// Why a directory's route admission block cannot be used.
@@ -46,6 +48,57 @@ pub enum RouteAdmissionError {
     /// The block admits no route per anchor.
     #[error("route admission block admits no route")]
     NoRoutes,
+    /// The stack signs under its composite server anchor ([`CompositeServer`])
+    /// and the block carries no `route-kem-key/v2` envelope that anchor
+    /// vouches for: missing, refused, naming another key, or expired.
+    #[error("route admission key is not vouched for by the composite server anchor")]
+    Unenveloped,
+}
+
+/// The composite server anchor of the stack, once the client has learned that
+/// the stack signs under it: a `/v3` document verified under that anchor.
+///
+/// The transition rule is the one of the `/v3` directory. A client whose
+/// stack serves no `/v3` copy (a `404`, or a copy that does not verify) reads
+/// the frozen routes, and takes a route KEM key under the frozen Ed25519
+/// signature alone. Once it has read a `/v3` copy under the anchor, it holds
+/// the route KEM key to the envelope of the same anchor as well, and refuses
+/// a block without it. Whoever can make `/v3` fail can still hold a client to
+/// the frozen rule, as for the directory; the refusal of the frozen rule comes
+/// with the removal of the `/v2` routes. A refused block costs only route
+/// admission: every route falls back to a token route.
+///
+/// The value is shared: clones observe the same anchor.
+#[derive(Clone, Debug, Default)]
+pub struct CompositeServer(std::sync::Arc<std::sync::RwLock<Option<EnvelopeTrust>>>);
+
+impl CompositeServer {
+    /// The process-wide value, for a client whose directory reader and token
+    /// manager are built apart (one stack per process).
+    #[must_use]
+    pub fn process() -> Self {
+        static PROCESS: std::sync::OnceLock<CompositeServer> = std::sync::OnceLock::new();
+        PROCESS.get_or_init(Self::default).clone()
+    }
+
+    /// Records that a `/v3` document verified under `server`, the stack's
+    /// composite server anchor.
+    pub fn learned(&self, server: EnvelopeTrust) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server);
+    }
+
+    /// The anchor a route KEM key envelope must verify under, `None` while
+    /// the stack has not shown that it signs under one.
+    #[must_use]
+    pub fn required(&self) -> Option<EnvelopeTrust> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// A validated route admission block: the key route anchors and locators
@@ -71,11 +124,48 @@ impl RouteAdmission {
         pinned_server_keys: &[&str],
         now_unix_secs: u64,
     ) -> Result<Option<Self>, RouteAdmissionError> {
+        Self::from_directory_under(directory, pinned_server_keys, None, now_unix_secs)
+    }
+
+    /// [`Self::from_directory`], the block also held to `composite` when the
+    /// stack signs under it ([`Self::from_info_under`]).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::from_info_under`].
+    pub fn from_directory_under(
+        directory: &TokenIssuerDirectory,
+        pinned_server_keys: &[&str],
+        composite: Option<&EnvelopeTrust>,
+        now_unix_secs: u64,
+    ) -> Result<Option<Self>, RouteAdmissionError> {
         directory
             .route_admission
             .as_ref()
-            .map(|info| Self::from_info(info, pinned_server_keys, now_unix_secs))
+            .map(|info| Self::from_info_under(info, pinned_server_keys, composite, now_unix_secs))
             .transpose()
+    }
+
+    /// [`Self::from_info`], and with `composite` (the stack's composite
+    /// server anchor, [`CompositeServer::required`]) the block's
+    /// `route-kem-key/v2` envelope must verify under it too.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::from_info`]; [`RouteAdmissionError::Unenveloped`] for a
+    /// block whose envelope is missing or refused under `composite`.
+    pub fn from_info_under(
+        info: &RouteAdmissionInfo,
+        pinned_server_keys: &[&str],
+        composite: Option<&EnvelopeTrust>,
+        now_unix_secs: u64,
+    ) -> Result<Self, RouteAdmissionError> {
+        let admission = Self::from_info(info, pinned_server_keys, now_unix_secs)?;
+        if let Some(trust) = composite {
+            route_kem_v2::verify(info, trust, now_unix_secs)
+                .map_err(|_| RouteAdmissionError::Unenveloped)?;
+        }
+        Ok(admission)
     }
 
     /// Validates one block, its KEM key signed by one of
@@ -219,6 +309,7 @@ mod tests {
             max_routes_per_anchor: 32,
             exit_ids_hex: vec![ExitId::from_bytes([3; 16]), ExitId::from_bytes([4; 16])],
             kem_signature: None,
+            kem_key_envelope: None,
         }
     }
 
@@ -370,5 +461,104 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("exits: 2"), "{rendered}");
+    }
+
+    /// The stack's composite server key, as the API derives it.
+    fn composite_server_key(seed: u8) -> warrenguard_suite::signature::SigningKey {
+        warrenguard_suite::signature::SigningKey::derive(
+            &warrenguard_suite::signature::HolderSeed::from_bytes([seed; 32]),
+            warrenguard_suite::signature::KeyClass::new("server").expect("a class"),
+            warrenguard_suite::SigAlg::ANCHOR,
+            warrenguard_suite::signature::KeyPurpose::Objects,
+        )
+        .expect("a composite key")
+    }
+
+    fn composite_trust(key: &warrenguard_suite::signature::SigningKey) -> EnvelopeTrust {
+        use warrenguard_suite::signature::{AnchorKey, TrustAnchor};
+        use warrenguard_suite::{PolicyRow, SigAlg, SigPolicy};
+        EnvelopeTrust {
+            anchor: TrustAnchor::new(
+                b"warren/test/server".to_vec(),
+                1,
+                vec![AnchorKey {
+                    key: key.public_key().clone(),
+                    purpose: key.purpose(),
+                }],
+            ),
+            row: PolicyRow::new(
+                SigPolicy::Hybrid,
+                vec![SigAlg::ANCHOR],
+                vec![SigAlg::ANCHOR],
+                Vec::new(),
+            )
+            .expect("a hybrid row"),
+        }
+    }
+
+    /// [`info`] with the envelope of `key` beside its Ed25519 signature.
+    fn enveloped(key: &warrenguard_suite::signature::SigningKey) -> RouteAdmissionInfo {
+        let mut info = info();
+        info.kem_key_envelope =
+            Some(route_kem_v2::sign(&info, &[(key, [9; 32])], NOW + 86_400).expect("signs"));
+        info
+    }
+
+    fn check_under(
+        info: &RouteAdmissionInfo,
+        composite: &CompositeServer,
+    ) -> Result<RouteAdmission, RouteAdmissionError> {
+        RouteAdmission::from_info_under(
+            info,
+            &[server_pin().as_str()],
+            composite.required().as_ref(),
+            NOW,
+        )
+    }
+
+    #[test]
+    fn a_block_without_envelope_is_taken_until_the_stack_shows_its_composite_anchor() {
+        let key = composite_server_key(0x31);
+        let composite = CompositeServer::default();
+
+        check_under(&info(), &composite).expect("the frozen rule while /v3 is not served");
+
+        composite.clone().learned(composite_trust(&key));
+
+        assert_eq!(
+            check_under(&info(), &composite).err(),
+            Some(RouteAdmissionError::Unenveloped),
+            "a stack that signs under its composite anchor vouches for its key under it too"
+        );
+        check_under(&enveloped(&key), &composite).expect("the envelope of the anchor");
+    }
+
+    #[test]
+    fn an_envelope_by_another_composite_key_is_refused() {
+        let composite = CompositeServer::default();
+        composite.learned(composite_trust(&composite_server_key(0x31)));
+
+        assert_eq!(
+            check_under(&enveloped(&composite_server_key(0x41)), &composite).err(),
+            Some(RouteAdmissionError::Unenveloped)
+        );
+    }
+
+    #[test]
+    fn an_envelope_vouching_for_another_key_is_refused_beside_a_valid_frozen_signature() {
+        let key = composite_server_key(0x31);
+        let composite = CompositeServer::default();
+        composite.learned(composite_trust(&key));
+        let mut elsewhere = unsigned();
+        elsewhere.kem_pubkey_hex = PubkeyHex::try_from("5a".repeat(32).as_str()).expect("64 hex");
+        let mut info = info();
+        info.kem_key_envelope =
+            Some(route_kem_v2::sign(&elsewhere, &[(&key, [9; 32])], NOW + 86_400).expect("signs"));
+
+        check(&info).expect("the frozen signature alone still holds");
+        assert_eq!(
+            check_under(&info, &composite).err(),
+            Some(RouteAdmissionError::Unenveloped)
+        );
     }
 }

@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use warren_api::{DeviceId, DeviceListResponse, HttpTransport, WarrenApiClient};
+use warren_api::{ClientError, DeviceId, DeviceListResponse, HttpTransport, WarrenApiClient};
 use warren_discovery::{
     CircuitPolicy, DEFAULT_RTT_TTL_SECS, ExitQuery, ExitSelector, PATH_QUALITY_VERSION,
     PathAwareParams, PathQualityAdvisory, Relay, RttCache, SelectorError, VerifiedEntry,
@@ -123,6 +123,7 @@ pub struct WarrenClientBuilder {
     pub(crate) api_alternative_hosts: Vec<String>,
     pub(crate) server_pubkey_pins: Vec<String>,
     pub(crate) multihop_root_pubkey_pins: Vec<String>,
+    pub(crate) directory_trust_v3: Option<warren_discovery::DirectoryTrustV3>,
     pub(crate) allow_any_server_key: bool,
     pub(crate) auto_local_ip: bool,
     pub(crate) wants_ipv6: bool,
@@ -263,15 +264,31 @@ impl WarrenClientBuilder {
         self
     }
 
+    /// Reads the multi-hop directory from `/v3` under the composite anchors
+    /// of `trust` (set by [`Self::trust_anchors`] for the ones a build
+    /// ships), falling back to `/v2` while the backend answers `404` or
+    /// serves a `/v3` copy that does not verify. The `/v2` pins stay
+    /// required for that fallback.
+    #[must_use]
+    pub fn directory_trust_v3(mut self, trust: warren_discovery::DirectoryTrustV3) -> Self {
+        self.directory_trust_v3 = Some(trust);
+        self
+    }
+
     /// Pins every server key and every multi-hop root of `anchors`, the sets
     /// a build resolves for its channel with
-    /// [`TrustAnchors::resolve`](crate::product::TrustAnchors::resolve).
+    /// [`TrustAnchors::resolve`](crate::product::TrustAnchors::resolve), and
+    /// the composite anchors of its `/v3` directory when the table holds
+    /// them.
     #[must_use]
     pub fn trust_anchors(mut self, anchors: &crate::product::TrustAnchors) -> Self {
         self.server_pubkey_pins
             .extend(anchors.server_pubkeys_hex.iter().cloned());
         self.multihop_root_pubkey_pins
             .extend(anchors.multihop_root_pubkeys_hex.iter().cloned());
+        if let Some(trust) = anchors.directory_trust_v3() {
+            self.directory_trust_v3 = Some(trust);
+        }
         self
     }
 
@@ -572,6 +589,7 @@ impl WarrenClientBuilder {
             },
             server_pubkey_pins: pins,
             multihop_root_pubkey_pins: self.multihop_root_pubkey_pins,
+            directory_trust_v3: self.directory_trust_v3,
             auto_local_ip: self.auto_local_ip,
             wants_ipv6: self.wants_ipv6,
             daita: self.daita,
@@ -621,6 +639,9 @@ pub struct WarrenClient<T> {
     pub(crate) server_pubkey_pins: Vec<String>,
     /// Pinned offline multihop-directory root keys (empty = root TOFU).
     pub(crate) multihop_root_pubkey_pins: Vec<String>,
+    /// The composite anchors the `/v3` directory is verified under (`None`
+    /// = read `/v2` alone).
+    pub(crate) directory_trust_v3: Option<warren_discovery::DirectoryTrustV3>,
     /// Pin the QUIC endpoint to the default-route source IP for each exit.
     pub(crate) auto_local_ip: bool,
     /// Request a dual-stack IPv6 allocation from the exit on multihop tunnels.
@@ -663,6 +684,7 @@ impl WarrenClient<()> {
             api_alternative_hosts: Vec::new(),
             server_pubkey_pins: Vec::new(),
             multihop_root_pubkey_pins: Vec::new(),
+            directory_trust_v3: None,
             allow_any_server_key: false,
             auto_local_ip: false,
             wants_ipv6: false,
@@ -991,6 +1013,72 @@ impl<T: HttpTransport> WarrenClient<T> {
     pub async fn fetch_multihop_directory_full(
         &self,
     ) -> Result<warren_discovery::VerifiedDirectory, SdkError> {
+        let verified = match self.fetch_multihop_directory_v3().await? {
+            Some(verified) => verified,
+            None => self.fetch_multihop_directory_v2().await?,
+        };
+
+        if now_unix_secs() >= verified.expires_at {
+            return Err(SdkError::StaleMultihopDirectory);
+        }
+        // Anti-rollback on the directory's own generation sequence (separate from
+        // the signed exit list): reject a replayed older-but-signed directory.
+        let floor = self.multihop_generation_store.load_floor();
+        if verified.generation < floor {
+            return Err(SdkError::RolledBackMultihopDirectory {
+                got: verified.generation,
+                floor,
+            });
+        }
+        self.multihop_generation_store
+            .store_floor(verified.generation);
+        Ok(verified)
+    }
+
+    /// The `/v3` directory under the configured composite anchors, or `None`
+    /// to read `/v2`: no anchors configured, a `404` or another status, an
+    /// expired copy or one that does not verify. While `/v2` is served a
+    /// `404` already leads there, so refusing a bad `/v3` copy would add no
+    /// protection and would cost the client its directory on a
+    /// misconfigured stack.
+    ///
+    /// # Errors
+    ///
+    /// The transport error when no API host answers: `/v2` lives on the same
+    /// hosts, and asking it would only cost the caller a second timeout.
+    async fn fetch_multihop_directory_v3(
+        &self,
+    ) -> Result<Option<warren_discovery::VerifiedDirectory>, SdkError> {
+        let Some(trust) = self.directory_trust_v3.as_ref() else {
+            return Ok(None);
+        };
+        let json = match self.api.fetch_multihop_directory_v3().await {
+            Ok(Some(json)) => json,
+            Ok(None) => return Ok(None),
+            Err(e @ (ClientError::Transport(_) | ClientError::AllHostsBlocked)) => {
+                return Err(e.into());
+            }
+            Err(e) => {
+                tracing::warn!("multihop directory: /v3 fetch failed, reading /v2: {e}");
+                return Ok(None);
+            }
+        };
+        match warren_discovery::verify_multihop_directory_v3(&json, trust) {
+            Ok(verified) if now_unix_secs() < verified.expires_at => Ok(Some(verified)),
+            Ok(_) => {
+                tracing::warn!("multihop directory: /v3 copy expired, reading /v2");
+                Ok(None)
+            }
+            Err(e) => {
+                tracing::warn!("multihop directory: /v3 copy refused, reading /v2: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn fetch_multihop_directory_v2(
+        &self,
+    ) -> Result<warren_discovery::VerifiedDirectory, SdkError> {
         let json = self
             .api
             .fetch_multihop_directory()
@@ -1008,23 +1096,7 @@ impl<T: HttpTransport> WarrenClient<T> {
             .iter()
             .map(String::as_str)
             .collect();
-        let verified = verify_multihop_directory(&json, &pins, &roots)?;
-
-        if now_unix_secs() >= verified.expires_at {
-            return Err(SdkError::StaleMultihopDirectory);
-        }
-        // Anti-rollback on the directory's own generation sequence (separate from
-        // the signed exit list): reject a replayed older-but-signed directory.
-        let floor = self.multihop_generation_store.load_floor();
-        if verified.generation < floor {
-            return Err(SdkError::RolledBackMultihopDirectory {
-                got: verified.generation,
-                floor,
-            });
-        }
-        self.multihop_generation_store
-            .store_floor(verified.generation);
-        Ok(verified)
+        Ok(verify_multihop_directory(&json, &pins, &roots)?)
     }
 
     /// Best-effort fetch of the UNSIGNED path-quality advisory

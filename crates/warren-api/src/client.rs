@@ -5,7 +5,9 @@ use std::sync::Arc;
 use rand::RngCore;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use warren_discovery_core::{MULTIHOP_DIRECTORY_PATH_V1, MULTIHOP_DIRECTORY_PATH_V2};
+use warren_discovery_core::{
+    MULTIHOP_DIRECTORY_PATH_V1, MULTIHOP_DIRECTORY_PATH_V2, MULTIHOP_DIRECTORY_PATH_V3,
+};
 use warren_identity::WarrenIdentity;
 
 use warren_contract::auth::SIGNATURE_WINDOW_SECS;
@@ -247,6 +249,20 @@ impl<T: HttpTransport> WarrenApiClient<T> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Public `GET /v3/multihop/directory`: the directory as a signature-set
+    /// envelope with the `/v3` chain, for
+    /// `warren_discovery::verify_multihop_directory_v3`. `None` on `404`: a
+    /// backend that predates the route, or one with no anchor keys loaded,
+    /// and the caller then reads [`Self::fetch_multihop_directory`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] on transport failure or a non-200/404 status.
+    pub async fn fetch_multihop_directory_v3(&self) -> Result<Option<String>, ClientError> {
+        self.fetch_multihop_directory_at(MULTIHOP_DIRECTORY_PATH_V3)
+            .await
     }
 
     async fn fetch_multihop_directory_at(&self, path: &str) -> Result<Option<String>, ClientError> {

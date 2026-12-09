@@ -38,7 +38,7 @@ pub use dto::{
     TokenEpochResponse, TokenIssueRequest, TokenIssueResponse, TokenIssuerDirectory,
     TokenIssuerKey,
 };
-pub use route_admission::{RouteAdmission, RouteAdmissionError};
+pub use route_admission::{CompositeServer, RouteAdmission, RouteAdmissionError};
 pub use token_blinding::{
     BLINDING_PURPOSE_BROWSER_PROXY, BLINDING_PURPOSE_PORT_ENTITLEMENT, BLINDING_PURPOSE_SESSION,
     BLINDING_SALT, BlindingKey,

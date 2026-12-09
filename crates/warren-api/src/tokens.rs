@@ -35,7 +35,7 @@ use crate::dto::{
     DeviceId, DeviceRegistration, DeviceRevocation, DeviceView, TokenEpochRequest,
     TokenIssueRequest, TokenIssuerDirectory,
 };
-use crate::route_admission::RouteAdmission;
+use crate::route_admission::{CompositeServer, RouteAdmission};
 use crate::token_blinding::BlindingKey;
 use crate::transport::HttpTransport;
 
@@ -557,19 +557,23 @@ impl CredentialClass {
 }
 
 /// The usable route admission block of a session directory, its KEM key
-/// signed by one of `server_pubkey_pins`. An unusable or unauthenticated one
-/// reads as none: it must never cost the main session its tokens.
+/// signed by one of `server_pubkey_pins`, and by the composite server anchor
+/// in its envelope once the stack has shown it signs under one
+/// ([`CompositeServer`]). An unusable or unauthenticated one reads as none:
+/// it must never cost the main session its tokens.
 fn route_admission_of(
     class: CredentialClass,
     directory: &TokenIssuerDirectory,
     server_pubkey_pins: &[String],
+    composite_server: &CompositeServer,
     now_unix_secs: u64,
 ) -> Option<RouteAdmission> {
     if class != CredentialClass::Session {
         return None;
     }
     let pins: Vec<&str> = server_pubkey_pins.iter().map(String::as_str).collect();
-    RouteAdmission::from_directory(directory, &pins, now_unix_secs)
+    let composite = composite_server.required();
+    RouteAdmission::from_directory_under(directory, &pins, composite.as_ref(), now_unix_secs)
         .ok()
         .flatten()
 }
@@ -673,6 +677,9 @@ pub struct TokenManager<T> {
     /// The API server keys trusted to sign the route KEM key
     /// ([`Self::with_server_pubkey_pins`]). Empty: no route admission.
     server_pubkey_pins: Vec<String>,
+    /// Whether the stack signs under a composite server anchor the route KEM
+    /// key's envelope must verify under ([`Self::with_composite_server`]).
+    composite_server: CompositeServer,
     /// The registered device this manager asks as ([`Self::with_device`]),
     /// kept whole so an issuer that does not know it yet can be told.
     device: Option<Mutex<DeviceRegistration>>,
@@ -748,6 +755,7 @@ impl<T: HttpTransport> TokenManager<T> {
             live: Arc::default(),
             rotation: rand::random(),
             server_pubkey_pins: Vec::new(),
+            composite_server: CompositeServer::default(),
             device: None,
         }
     }
@@ -962,6 +970,16 @@ impl<T: HttpTransport> TokenManager<T> {
         self
     }
 
+    /// Holds the route KEM key to the `route-kem-key/v2` envelope of the
+    /// stack's composite server anchor once `composite_server` has learned
+    /// it, from the reader of the `/v3` directory. A manager without one
+    /// keeps the frozen Ed25519 rule of [`Self::with_server_pubkey_pins`].
+    #[must_use]
+    pub fn with_composite_server(mut self, composite_server: CompositeServer) -> Self {
+        self.composite_server = composite_server;
+        self
+    }
+
     /// Starts every [`Self::session_stack`] at `rotation` rather than at a
     /// start drawn for this manager.
     ///
@@ -1066,6 +1084,7 @@ impl<T: HttpTransport> TokenManager<T> {
                 self.class(),
                 &directory,
                 &self.server_pubkey_pins,
+                &self.composite_server,
                 now_unix_secs,
             );
             directory

@@ -92,6 +92,8 @@ tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "sync"] }
 # A local TLS server that issues session tickets, for the reqwest transport's
 # no-resumption test.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# Signs a route KEM key envelope with a composite key, as the API does.
+warrenguard-suite = { workspace = true, features = ["signatures"] }
 
 [lints]
 workspace = true

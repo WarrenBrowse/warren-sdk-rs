@@ -1157,6 +1157,7 @@ fn kem_signature(kem_hex: &str, valid_until: u64) -> serde_json::Value {
         max_routes_per_anchor: 1,
         exit_ids_hex: Vec::new(),
         kem_signature: None,
+        kem_key_envelope: None,
     };
     serde_json::to_value(warren_contract::route_kem::sign(
         &info,

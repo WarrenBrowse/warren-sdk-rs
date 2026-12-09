@@ -70,9 +70,20 @@ pub struct TrustAnchors {
     pub server_pubkeys_hex: Vec<String>,
     /// Offline multi-hop directory roots (64-char hex).
     pub multihop_root_pubkeys_hex: Vec<String>,
+    /// The environment whose composite anchors verify the `/v3` directory,
+    /// `None` when an override replaces a pinned key: that stack signs with
+    /// no anchor of this build, so its directory is read from `/v2` alone.
+    pub composite_environment: Option<Environment>,
 }
 
 impl TrustAnchors {
+    /// The `/v3` directory trust of [`Self::composite_environment`], `None`
+    /// while that environment's table holds no composite key.
+    #[must_use]
+    pub fn directory_trust_v3(&self) -> Option<warren_discovery::DirectoryTrustV3> {
+        warren_discovery::DirectoryTrustV3::shipped(self.composite_environment?).ok()
+    }
+
     /// Resolves the anchors of `channel` from the contract's table. A
     /// non-blank override (the development escape of
     /// [`SERVER_PUBKEY_HEX_ENV`] and [`MULTIHOP_ROOT_PUBKEY_ENV`]) replaces
@@ -90,12 +101,15 @@ impl TrustAnchors {
         root_override: Option<&str>,
     ) -> Result<Self, UnprovisionedAnchor> {
         let environment = channel.environment();
+        let overridden = |over: Option<&str>| over.is_some_and(|key| !key.trim().is_empty());
         Ok(Self {
             server_pubkeys_hex: pins(server_override, environment.server_pubkeys_hex())?,
             multihop_root_pubkeys_hex: pins(
                 root_override,
                 environment.multihop_root_pubkeys_hex(),
             )?,
+            composite_environment: (!overridden(server_override) && !overridden(root_override))
+                .then_some(environment),
         })
     }
 }
@@ -132,6 +146,23 @@ pub const API_URL: &str = CHANNEL.api_url();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_v3_directory_trust_follows_the_composite_anchors_of_the_channel() {
+        let resolve = |server: Option<&str>, root: Option<&str>| {
+            TrustAnchors::resolve(Channel::Beta, server, root)
+                .expect("beta is provisioned")
+                .directory_trust_v3()
+        };
+        assert!(resolve(None, None).is_some());
+        assert!(resolve(Some("  "), None).is_some());
+        let other = "ab".repeat(32);
+        assert!(
+            resolve(Some(&other), None).is_none(),
+            "an overridden stack signs with no anchor of this build"
+        );
+        assert!(resolve(None, Some(&other)).is_none());
+    }
 
     #[test]
     fn per_channel_api_bases() {

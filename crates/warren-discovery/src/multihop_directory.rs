@@ -4,7 +4,9 @@
 //! (the freshness metadata the caller enforces) over the neutral verifier's flat
 //! exit view, so the SDK's public API is unchanged.
 
-pub use warren_discovery_core::{CircuitPolicy, DirectoryError, VerifiedEntry, VerifiedExit};
+pub use warren_discovery_core::{
+    CircuitPolicy, DirectoryError, DirectoryTrustV3, DirectoryV3Error, VerifiedEntry, VerifiedExit,
+};
 
 /// Verified directory: trusted exits plus the freshness metadata the caller
 /// enforces (`generation` anti-rollback, `expires_at`).
@@ -58,20 +60,44 @@ pub fn verify_multihop_directory(
         expected_server_pubkeys,
         expected_root_pubkeys,
     )?;
-    Ok(VerifiedDirectory {
+    Ok(project(&v))
+}
+
+/// Verifies the `/v3` multi-hop directory under the composite anchors of
+/// `trust` (the server envelope, the root's certificate of the operational
+/// key set, the operational signature over the node list, then each node's
+/// `/v2` descriptors) and returns the same view as
+/// [`verify_multihop_directory`].
+///
+/// # Errors
+///
+/// [`DirectoryV3Error`] on any verification failure.
+pub fn verify_multihop_directory_v3(
+    json: &str,
+    trust: &DirectoryTrustV3,
+) -> Result<VerifiedDirectory, DirectoryV3Error> {
+    Ok(project(
+        &warren_discovery_core::verify_multihop_directory_v3(json, trust)?.directory,
+    ))
+}
+
+fn project(v: &warren_discovery_core::VerifiedMultiHopDirectory) -> VerifiedDirectory {
+    VerifiedDirectory {
         exits: v.exits(),
         entries: v.entries(),
-        policy: CircuitPolicy::for_directory(&v),
+        policy: CircuitPolicy::for_directory(v),
         generation: v.generation,
         signed_at: v.signed_at,
         expires_at: v.expires_at,
         dropped: v.dropped,
-    })
+    }
 }
 
 /// Directory-minting fixtures, re-exported from the neutral crate for other
 /// crates' tests (the SDK facade). Gated behind `test-helpers`.
 #[cfg(feature = "test-helpers")]
 pub mod test_helpers {
-    pub use warren_discovery_core::test_helpers::mint_directory_json;
+    pub use warren_discovery_core::test_helpers::{
+        DirectoryV3Signers, mint_directory_json, mint_directory_v3_json,
+    };
 }
