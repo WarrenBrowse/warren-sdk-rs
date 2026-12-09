@@ -17,6 +17,9 @@ warren-wire = { path = "../warren-wire" }
 warrenguard-multihop = { workspace = true }
 # Single home of the client ALPN, so the fake exit matches the real client.
 warrenguard-config = { workspace = true }
+# The node proof `/v2` an upgraded fake exit sends, with the node key it signs.
+warrenguard-tls = { workspace = true, features = ["node-proof"] }
+warrenguard-suite = { workspace = true }
 ed25519-dalek = { workspace = true }
 quinn = { workspace = true }
 # The classical-only key-exchange list of an exit built before the hybrid.

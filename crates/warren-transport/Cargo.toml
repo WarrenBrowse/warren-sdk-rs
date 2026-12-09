@@ -28,7 +28,9 @@ warrenguard-multihop = { workspace = true }
 # datagram send/recv): MultihopSession/MultihopClientTunnel below own a
 # `warrenguard_transport::multihop::MultiHopClient` and delegate to it, so the
 # protocol logic lives once, shared with warren-core via the same engine crate.
-warrenguard-transport = { workspace = true }
+# `node-proof`: a dialed node the verified directory names with a composite
+# identity proves it in band (the node proof `/v2`).
+warrenguard-transport = { workspace = true, features = ["node-proof"] }
 # The shared engine client transport profile (`warren_transport_config_client`,
 # plus its idle-cover variant) the dialer builds every QUIC connection from.
 warrenguard-transport-core = { workspace = true }

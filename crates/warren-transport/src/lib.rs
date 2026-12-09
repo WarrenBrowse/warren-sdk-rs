@@ -32,9 +32,12 @@ pub use daita_driver::{DaitaDriver, DaitaDriverHandle};
 pub use lease_refresh::LeaseRefreshSchedule;
 pub use multihop::{
     Carrier, ClockSkewWatch, DRAIN_CLOSE_LABEL, DrainAdvisory, MultihopClientTunnel, MultihopError,
-    MultihopMetrics, MultihopMetricsSnapshot, MultihopSession, PathQuality, RebindError,
-    RebindPolicy, RekeyPolicy, SetupClock, close_label, exit_offers_seal_at,
+    MultihopMetrics, MultihopMetricsSnapshot, MultihopSession, NodeIdentityBook, PathQuality,
+    RebindError, RebindPolicy, RekeyPolicy, SetupClock, close_label, exit_offers_seal_at,
 };
+// The identity a node proves in band, which a `NodeIdentityBook` holds,
+// re-exported so a consumer filling the book does not reach into the engine.
+pub use warrenguard_transport::NodeIdentity;
 // The engine setup-failure type carried by `MultihopError::Setup`, re-exported so
 // a consumer can match on / construct the policy verdict (`Rejected`,
 // `IpExhausted`) without reaching into the engine crate directly.

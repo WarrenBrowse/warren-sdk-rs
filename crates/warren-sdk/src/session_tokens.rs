@@ -539,6 +539,11 @@ pub(crate) struct DialAuth {
     /// The seal floor every tunnel of the client dials with
     /// ([`crate::WarrenClientBuilder::min_suite`]).
     pub(crate) min_suite: warren_transport::KemSuite,
+    /// The identity each dialed node must prove in band, as the last
+    /// verified multi-hop directory names it. Shared by every clone, so a
+    /// supervisor dialing on its own copy reads the directory the client
+    /// verified last.
+    pub(crate) node_identities: warren_transport::NodeIdentityBook,
 }
 
 impl DialAuth {
@@ -554,6 +559,7 @@ impl DialAuth {
             placement: Arc::default(),
             // The in-process fake exits publish no ML-KEM key.
             min_suite: warren_transport::KemSuite::Dhkem,
+            node_identities: warren_transport::NodeIdentityBook::default(),
         }
     }
 
@@ -569,7 +575,8 @@ impl DialAuth {
     pub(crate) async fn tunnel(&self) -> MultihopClientTunnel {
         let mut tunnel = MultihopClientTunnel::new(self.signing.clone())
             .with_session_admission(self.admission.clone())
-            .with_min_suite(self.min_suite);
+            .with_min_suite(self.min_suite)
+            .with_node_identities(self.node_identities.clone());
         if let Some(clock) = &self.setup_clock {
             tunnel = tunnel.with_setup_clock(Arc::clone(clock));
         }

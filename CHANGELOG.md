@@ -23,6 +23,15 @@ the pre-release `0.0.x` line.
   account key set under `/v2`, and a client under `/v2` believes only that
   statement. `account_public_keys_from_mnemonic` gives the FFI the two public
   keys a phrase derives.
+- The node proof `/v2` (plan rules R16 and R17). A `/v3` directory names each
+  node's identity key set (`VerifiedDirectory::node_identities`); a dial to a
+  node it names with a key beyond the Ed25519 TLS one requires that node to
+  prove the set in band on the dialed connection, before the setup reply is
+  read, and refuses it with `MultihopError::RelayIdentity` otherwise (no
+  proof, a proof made on another connection or by another key set). A node
+  named by its Ed25519 key alone, and every node of a directory read under
+  `/v2`, is dialed as before. `MultihopClientTunnel::with_node_identities`
+  takes the book a client fills from each directory it verifies.
 
 ### Fixed
 

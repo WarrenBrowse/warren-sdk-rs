@@ -4,9 +4,59 @@
 //! (the freshness metadata the caller enforces) over the neutral verifier's flat
 //! exit view, so the SDK's public API is unchanged.
 
+use warren_discovery_core::suite_types::{
+    AnchorKey, KeyPurpose, NodeDescriptorV3, PublicKey, SigAlg,
+};
+use warren_discovery_core::warren_types::WarrenPubkey;
 pub use warren_discovery_core::{
     CircuitPolicy, DirectoryError, DirectoryTrustV3, DirectoryV3Error, VerifiedEntry, VerifiedExit,
 };
+
+/// The identity key set a verified `/v3` directory names for one node: what
+/// a dial to that node requires it to prove in band, with the node proof
+/// `/v2`, when the set holds more than the key its TLS presents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeIdentityKeys {
+    /// The key the node's TLS presents: the one a dial to the node pins, the
+    /// dialed hop's `exit_ed25519_pubkey` in a [`VerifiedExit`].
+    pub tls_key: WarrenPubkey,
+    /// The identity keys the directory names for the node, each signing
+    /// objects. A key of a suite this build does not know is left out: it
+    /// could verify nothing.
+    pub keys: Vec<AnchorKey>,
+    /// The directory names a key beyond the TLS one, known to this build or
+    /// not: the node then proves its identity in band, and a node whose
+    /// composite key this build cannot read is refused rather than trusted
+    /// on its TLS key alone.
+    pub composite: bool,
+}
+
+impl NodeIdentityKeys {
+    /// The identity `descriptor` names, or `None` for a node without the key
+    /// its TLS presents (no dial can pin it).
+    fn of(descriptor: &NodeDescriptorV3) -> Option<Self> {
+        let tls_key = WarrenPubkey::from_bytes(descriptor.legacy_identity().ok()?);
+        let tls_suite = SigAlg::FROZEN_FORMATS.id();
+        let composite = descriptor.identity_keys.iter().any(|k| k.id != tls_suite);
+        let keys = descriptor
+            .identity_keys
+            .iter()
+            .filter_map(|typed| {
+                let suite = SigAlg::try_from(typed.id).ok()?;
+                let key = PublicKey::decode(suite, &typed.public_key).ok()?;
+                Some(AnchorKey {
+                    key,
+                    purpose: KeyPurpose::Objects,
+                })
+            })
+            .collect();
+        Some(Self {
+            tls_key,
+            keys,
+            composite,
+        })
+    }
+}
 
 /// Verified directory: trusted exits plus the freshness metadata the caller
 /// enforces (`generation` anti-rollback, `expires_at`).
@@ -30,6 +80,10 @@ pub struct VerifiedDirectory {
     pub expires_at: u64,
     /// Nodes dropped during verification (unvouched or anti-downgrade).
     pub dropped: usize,
+    /// The identity key set of each node, as a `/v3` directory names it.
+    /// Empty for a directory read under `/v2`, which names none: its nodes
+    /// are dialed on their TLS key alone, as before.
+    pub node_identities: Vec<NodeIdentityKeys>,
 }
 
 impl VerifiedDirectory {
@@ -37,6 +91,15 @@ impl VerifiedDirectory {
     #[must_use]
     pub fn is_expired(&self, now_unix_secs: u64) -> bool {
         now_unix_secs >= self.expires_at
+    }
+
+    /// The identity the directory names for the node whose TLS presents
+    /// `tls_key` (the dialed hop's `exit_ed25519_pubkey`), if any.
+    #[must_use]
+    pub fn node_identity(&self, tls_key: &WarrenPubkey) -> Option<&NodeIdentityKeys> {
+        self.node_identities
+            .iter()
+            .find(|node| node.tls_key == *tls_key)
     }
 }
 
@@ -76,9 +139,14 @@ pub fn verify_multihop_directory_v3(
     json: &str,
     trust: &DirectoryTrustV3,
 ) -> Result<VerifiedDirectory, DirectoryV3Error> {
-    Ok(project(
-        &warren_discovery_core::verify_multihop_directory_v3(json, trust)?.directory,
-    ))
+    let verified = warren_discovery_core::verify_multihop_directory_v3(json, trust)?;
+    let mut directory = project(&verified.directory);
+    directory.node_identities = verified
+        .descriptors
+        .iter()
+        .filter_map(NodeIdentityKeys::of)
+        .collect();
+    Ok(directory)
 }
 
 fn project(v: &warren_discovery_core::VerifiedMultiHopDirectory) -> VerifiedDirectory {
@@ -90,6 +158,7 @@ fn project(v: &warren_discovery_core::VerifiedMultiHopDirectory) -> VerifiedDire
         signed_at: v.signed_at,
         expires_at: v.expires_at,
         dropped: v.dropped,
+        node_identities: Vec::new(),
     }
 }
 

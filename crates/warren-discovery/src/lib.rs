@@ -21,8 +21,9 @@ pub mod signed;
 
 pub use exit_id::{EXIT_ID_LEN, ExitId, ExitIdError};
 pub use multihop_directory::{
-    CircuitPolicy, DirectoryError, DirectoryTrustV3, DirectoryV3Error, VerifiedDirectory,
-    VerifiedEntry, VerifiedExit, verify_multihop_directory, verify_multihop_directory_v3,
+    CircuitPolicy, DirectoryError, DirectoryTrustV3, DirectoryV3Error, NodeIdentityKeys,
+    VerifiedDirectory, VerifiedEntry, VerifiedExit, verify_multihop_directory,
+    verify_multihop_directory_v3,
 };
 pub use proximity::{DEFAULT_RTT_TTL_SECS, RttCache};
 pub use query::{ExitQuery, IpAvailability, LocationConstraint};

@@ -612,6 +612,7 @@ impl WarrenClientBuilder {
                         .unwrap_or_default(),
                 ),
                 min_suite: self.min_suite,
+                node_identities: warren_transport::NodeIdentityBook::default(),
             },
             server_pubkey_pins: pins,
             multihop_root_pubkey_pins: self.multihop_root_pubkey_pins,
@@ -1074,6 +1075,22 @@ impl<T: HttpTransport> WarrenClient<T> {
         }
         self.multihop_generation_store
             .store_floor(verified.generation);
+        // Every dial of this client, the supervised ones included, requires a
+        // node this directory names with a composite identity to prove it in
+        // band. A directory that names none (`/v2`) empties the book.
+        let node_row = warren_contract::account_keys::KeyHolder::Node.login_row();
+        self.auth.node_identities.replace(
+            verified
+                .node_identities
+                .iter()
+                .filter(|node| node.composite)
+                .map(|node| {
+                    (
+                        node.tls_key,
+                        warren_transport::NodeIdentity::new(node.keys.clone(), node_row.clone()),
+                    )
+                }),
+        );
         Ok(verified)
     }
 

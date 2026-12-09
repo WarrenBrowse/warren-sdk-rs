@@ -61,6 +61,7 @@
 //! contract of [`MultihopSession::recv_packet`] (a single malformed, replayed, or
 //! misdirected datagram is dropped and retried, never surfaced as a fatal error).
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -87,7 +88,7 @@ use crate::session_tokens::{
 use crate::tls;
 use warren_wire::{MAX_SESSION_TOKENS, SessionToken};
 use warrenguard_socket_bypass::SocketBypass;
-use warrenguard_transport::{KemSuite, KxFloor};
+use warrenguard_transport::{KemSuite, KxFloor, NodeIdentity};
 
 /// DAITA dummy first byte (padding traffic), dropped on the receive path.
 const DAITA_DUMMY_FIRST_BYTE: u8 = 0xFF;
@@ -747,6 +748,53 @@ pub struct MultihopClientTunnel {
     /// Where a clock refusal is counted. Set via
     /// [`Self::with_clock_skew_watch`].
     clock_skew: ClockSkewWatch,
+    /// The identity each dialed node must prove in band. Set via
+    /// [`Self::with_node_identities`]; empty asks no node for a proof.
+    node_identities: NodeIdentityBook,
+}
+
+/// The identity key set each node a client may dial must prove with the
+/// node proof `/v2`, by the key its TLS presents (the key a dial pins).
+/// Clones share one book, so the client that verified a directory and
+/// every tunnel it builds read the same entries. A node absent from the
+/// book is dialed on its TLS key alone, as a node the directory names by
+/// its Ed25519 key only, or a directory read under `/v2`, requires.
+#[derive(Clone, Default)]
+pub struct NodeIdentityBook(Arc<std::sync::RwLock<HashMap<tls::WarrenPubkey, NodeIdentity>>>);
+
+impl NodeIdentityBook {
+    /// Replace every entry with `entries`, the identities of the directory
+    /// just verified.
+    pub fn replace(&self, entries: impl IntoIterator<Item = (tls::WarrenPubkey, NodeIdentity)>) {
+        let fresh = entries.into_iter().collect();
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
+    }
+
+    /// The identity the node whose TLS presents `tls_key` must prove.
+    #[must_use]
+    pub fn identity_for(&self, tls_key: &tls::WarrenPubkey) -> Option<NodeIdentity> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(tls_key)
+            .cloned()
+    }
+}
+
+impl std::fmt::Debug for NodeIdentityBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let nodes = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        f.debug_struct("NodeIdentityBook")
+            .field("nodes", &nodes)
+            .finish()
+    }
 }
 
 /// What a bonded leg repeats of the session it joins.
@@ -790,9 +838,21 @@ impl MultihopClientTunnel {
             exits_retried_dated_setup: std::sync::Mutex::default(),
             setup_clock: None,
             clock_skew: ClockSkewWatch::process(),
+            node_identities: NodeIdentityBook::default(),
             #[cfg(test)]
             rekey_policy_for_test: None,
         }
+    }
+
+    /// Require each node this tunnel dials to prove the identity `book`
+    /// holds for the key its TLS presents, with the node proof `/v2`, before
+    /// the setup reply is read: a node that sends no proof, or a proof made
+    /// on another connection or by another key set, fails the dial with
+    /// [`MultihopError::RelayIdentity`].
+    #[must_use]
+    pub fn with_node_identities(mut self, book: NodeIdentityBook) -> Self {
+        self.node_identities = book;
+        self
     }
 
     /// Test seam: the sessions this tunnel opens rotate on `policy` instead
@@ -1567,6 +1627,17 @@ impl MultihopClientTunnel {
             relay_auth_pubkey,
         )
         .map_err(map_engine_err)?;
+        // A node the verified directory names with a composite identity
+        // proves it in band on this very connection, after the setup frame
+        // and before the reply is read; the TLS key alone carries no trust
+        // for it.
+        let inner = match self
+            .node_identities
+            .identity_for(&tls::WarrenPubkey::from_bytes(exit_pubkey))
+        {
+            Some(identity) => inner.with_node_identity(identity),
+            None => inner,
+        };
         // The session keeps the engine's default rekey policy, the one the
         // production apps run: it rotates on its own, invisibly to the
         // traffic, with no caller action.

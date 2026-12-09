@@ -5886,6 +5886,8 @@ dependencies = [
  "warrenguard-config",
  "warrenguard-multihop",
  "warrenguard-natpmp-server",
+ "warrenguard-suite",
+ "warrenguard-tls",
  "warrenguard-token",
 ]
 
@@ -6154,7 +6156,9 @@ dependencies = [
  "ring",
  "rustls",
  "thiserror 2.0.21",
+ "tokio",
  "warren-quinn",
+ "warrenguard-suite",
  "warrenguard-wire",
  "webpki-root-certs",
  "x25519-dalek",
@@ -6202,6 +6206,7 @@ dependencies = [
  "warrenguard-multihop",
  "warrenguard-pump",
  "warrenguard-socket-bypass",
+ "warrenguard-suite",
  "warrenguard-tcp-fallback",
  "warrenguard-tls",
  "warrenguard-transport-core",

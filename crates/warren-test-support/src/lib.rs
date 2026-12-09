@@ -189,7 +189,22 @@ fn exit_seal(
 ///
 /// Panics on any setup failure (test helper).
 pub async fn spawn_fake_multihop_exit(exit_key: SigningKey) -> (SocketAddr, MultihopExitKeys) {
-    spawn_fake_multihop_exit_with(exit_key, default_crypto_provider()).await
+    spawn_fake_multihop_exit_with(exit_key, default_crypto_provider(), None).await
+}
+
+/// [`spawn_fake_multihop_exit`] that proves `node_key` in band, with the
+/// node proof `/v2` over its one connection, as an upgraded node does. The
+/// proof stream opens once the handshake is done; a client reads it after
+/// sending its setup frame, as it reads a real node's.
+///
+/// # Panics
+///
+/// Panics on any setup failure (test helper).
+pub async fn spawn_proving_multihop_exit(
+    exit_key: SigningKey,
+    node_key: warrenguard_suite::signature::SigningKey,
+) -> (SocketAddr, MultihopExitKeys) {
+    spawn_fake_multihop_exit_with(exit_key, default_crypto_provider(), Some(node_key)).await
 }
 
 /// [`spawn_fake_multihop_exit`] whose TLS server accepts only the classical
@@ -202,12 +217,13 @@ pub async fn spawn_fake_multihop_exit(exit_key: SigningKey) -> (SocketAddr, Mult
 /// Panics on any setup failure (test helper).
 pub async fn spawn_classical_multihop_exit(exit_key: SigningKey) -> (SocketAddr, MultihopExitKeys) {
     let classical = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    spawn_fake_multihop_exit_with(exit_key, classical).await
+    spawn_fake_multihop_exit_with(exit_key, classical, None).await
 }
 
 async fn spawn_fake_multihop_exit_with(
     exit_key: SigningKey,
     tls_provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+    node_proof: Option<warrenguard_suite::signature::SigningKey>,
 ) -> (SocketAddr, MultihopExitKeys) {
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (recipient_priv, recipient_pub) =
@@ -227,6 +243,11 @@ async fn spawn_fake_multihop_exit_with(
             .expect("incoming")
             .await
             .expect("conn");
+        if let Some(node_key) = &node_proof {
+            warrenguard_tls::node_proof::send_node_proof(&conn, &[(node_key, [7; 32])])
+                .await
+                .expect("node proof sent");
+        }
         serve_echo_connection(conn, &recipient_priv, exit_id, None, None).await;
         drop(endpoint);
     });
