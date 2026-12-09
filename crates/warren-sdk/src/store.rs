@@ -19,9 +19,9 @@ use crate::{GenerationStore, ServerKeyStore};
 /// (decimal text). Writes are best-effort (the trait cannot report I/O errors);
 /// the in-memory cache always reflects the highest value seen this run.
 ///
-/// Each write is whole, through a side file ([`write_whole`]), and starts
-/// from the file as it is under an advisory lock on `<path>.lock`, so
-/// processes sharing one state directory never lower each other's floor in
+/// Each write is whole, through a side file synced before its rename, and
+/// starts from the file as it is under an advisory lock on `<path>.lock`,
+/// so processes sharing one state directory never lower each other's floor in
 /// the file; a process adopts a higher floor another one kept at its next
 /// store, and reads its own until then. A file that exists but cannot be
 /// read is never written over. A side file a writer left when it died is
@@ -88,9 +88,10 @@ impl GenerationStore for FileGenerationStore {
 /// A [`ServerKeyStore`] that persists the trust-on-first-use server pin (hex text)
 /// to a file, so the pin learned on the first fetch survives a restart.
 ///
-/// The pin is written whole, through a side file ([`write_whole`]), under an
-/// advisory lock on `<path>.lock`: of processes sharing one state directory
-/// that learn a pin at once, the first one kept is the pin of every one. A
+/// The pin is written whole, through a side file synced before its rename,
+/// under an advisory lock on `<path>.lock`: of processes sharing one state
+/// directory that learn a pin at once, the first one kept is the pin of
+/// every one. A
 /// file that exists but cannot be read is never written over. The first
 /// pin waits for another process holding the lock, on the thread that
 /// stores it.
