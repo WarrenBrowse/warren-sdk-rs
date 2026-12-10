@@ -65,17 +65,18 @@ fn decode(line: &str) -> Option<Assignment> {
 impl SessionPlacement {
     /// A memory mirrored at `path`: read back now, written at every new
     /// assignment. A file another process holds, or one that cannot be
-    /// opened, leaves the memory process-local: the address is a hint, and a
-    /// connect never depends on it.
+    /// opened (a link planted at `path` among them), leaves the memory
+    /// process-local: the address is a hint, and a connect never depends on
+    /// it.
     pub(crate) fn kept_at(path: &Path) -> Self {
         let placement = Self::default();
-        let Ok(mut file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-        else {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        // The mirror is rewritten in place: a link planted there is never
+        // followed, so no write lands in another file.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, nix::libc::O_NOFOLLOW);
+        let Ok(mut file) = options.open(path) else {
             return placement;
         };
         if crate::file_lock::lock_exclusive(&file, false).is_err() {
@@ -201,6 +202,23 @@ mod tests {
         std::fs::write(&path, "10.66.3.9\n").expect("write");
 
         assert_eq!(SessionPlacement::kept_at(&path).named_for(EXIT), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_at_the_mirror_is_never_written_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "untouched").expect("write");
+        let path = dir.path().join("placement");
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+
+        SessionPlacement::kept_at(&path).placed(EXIT, ADDRESS);
+
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).expect("read"),
+            "untouched"
+        );
     }
 
     #[test]
