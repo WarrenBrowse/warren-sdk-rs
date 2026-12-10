@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use warren_api::{AnchorStore, DeviceIdentity};
 use warren_contract::product::AnchorSuccessionChain;
+use warren_contract::v3_read::V3Seen;
 
 use crate::{GenerationStore, ServerKeyStore};
 
@@ -164,14 +165,20 @@ impl ServerKeyStore for FileServerKeyStore {
 /// drop each other's.
 ///
 /// The `/v3` routes a document was verified from
-/// ([`AnchorStore::store_seen`]) sit beside it, in `<path>.v3-seen`: one
-/// sorted list of route paths per API environment, which only grows, also
-/// when several processes mark at once (each rewrite holds an advisory lock
-/// on `<path>.v3-seen.lock`). A marks file that cannot be read or does not
-/// parse refuses the store at [`FileAnchorStore::new`]: read as no mark, it
-/// would turn every sticky route back into one that falls back. The marks
-/// read there hold for the process, also when the file is damaged later,
-/// and one that cannot be written leaves the marks to the process.
+/// ([`AnchorStore::store_seen`]) sit beside it, in `<path>.v3-seen`: a JSON
+/// object holding the sorted route paths of each API environment, which
+/// only grow, also when several processes mark at once (each rewrite holds
+/// an advisory lock on `<path>.v3-seen.lock`). A marks file that cannot be
+/// read, holds another shape or is empty, at open or later, heals to every
+/// route marked ([`V3Seen::all`]): it is rewritten whole as
+/// `{"all_routes_marked":true}`, the store logs one warning that names no
+/// path, and a `404` on any `/v3` document route is refused from then on.
+/// Read as no mark, it would turn every sticky route back into one that
+/// falls back. Why that form: [`V3Seen`]. Earlier builds of this store read
+/// it as damage: from 45cba53 to db07d63 they refuse to open on it, which
+/// stays closed; from 4724d50 to daa6fee they read it as no mark, and
+/// write their own list over it at their next mark. A marks file that
+/// cannot be written leaves the marks to the process.
 ///
 /// A side file a writer left when it died between its write and its rename
 /// is removed at the next open, or the next write, that takes that file's
@@ -181,22 +188,108 @@ impl ServerKeyStore for FileServerKeyStore {
 pub struct FileAnchorStore {
     path: PathBuf,
     kept: Mutex<Vec<AnchorSuccessionChain>>,
-    seen: Mutex<std::collections::BTreeMap<String, Vec<String>>>,
+    seen: Mutex<Marks>,
+}
+
+/// The marks file of a [`FileAnchorStore`]: a JSON object holding one
+/// [`V3Seen::persisted_value`] per API environment, or the form of
+/// [`V3Seen::all`] alone, `{"all_routes_marked":true}`, for every route of
+/// every environment marked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Marks {
+    all: bool,
+    scopes: std::collections::BTreeMap<String, V3Seen>,
+}
+
+impl Marks {
+    fn all() -> Self {
+        Self {
+            all: true,
+            scopes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The marks of `scope`.
+    fn get(&self, scope: &str) -> V3Seen {
+        if self.all {
+            return V3Seen::all();
+        }
+        self.scopes.get(scope).cloned().unwrap_or_default()
+    }
+
+    /// Joins `seen` to the marks of `scope`, dropping none.
+    fn add(&mut self, scope: &str, seen: &V3Seen) {
+        if !self.all {
+            warren_api::followed::keep_seen(&mut self.scopes, scope, seen);
+        }
+    }
+
+    /// Joins `other`, dropping no mark.
+    fn join(&mut self, other: &Self) {
+        if self.all {
+            return;
+        }
+        if other.all {
+            *self = Self::all();
+            return;
+        }
+        for (scope, seen) in &other.scopes {
+            self.add(scope, seen);
+        }
+    }
+
+    /// The marks a file holds, `None` when it holds another shape.
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        if V3Seen::from_persisted_value(&value).is_some_and(|seen| seen.is_all()) {
+            return Some(Self::all());
+        }
+        let serde_json::Value::Object(scopes) = value else {
+            return None;
+        };
+        let scopes = scopes
+            .iter()
+            .map(|(scope, seen)| Some((scope.clone(), V3Seen::from_persisted_value(seen)?)))
+            .collect::<Option<_>>()?;
+        Some(Self { all: false, scopes })
+    }
+
+    /// The bytes of the file that holds these marks.
+    fn to_json(&self) -> Vec<u8> {
+        if self.all {
+            return V3Seen::all().persisted_json();
+        }
+        serde_json::Value::Object(
+            self.scopes
+                .iter()
+                .map(|(scope, seen)| (scope.clone(), seen.persisted_value()))
+                .collect(),
+        )
+        .to_string()
+        .into_bytes()
+    }
+}
+
+/// What the marks file holds.
+enum OnDisk {
+    /// Marks it holds, none when it is missing.
+    Read(Marks),
+    /// It holds another shape, or cannot be read.
+    Damaged,
 }
 
 impl FileAnchorStore {
     /// Opens (or initializes) the store at `path`, reading what it kept. A
     /// missing chains file, or one that does not parse, keeps nothing; a
-    /// missing marks file keeps no mark.
+    /// missing marks file keeps no mark; a marks file that cannot be read or
+    /// does not parse heals to every route marked (see [`FileAnchorStore`]).
     ///
     /// # Errors
     ///
-    /// [`std::io::Error`] if `path` exists but cannot be read, if
-    /// `<path>.v3-seen` exists but cannot be read, or does not parse
-    /// ([`std::io::ErrorKind::InvalidData`]; the file is left as it is), or
-    /// if its directory does not take a new file (missing, read-only) or
-    /// does not let one be removed: such a store would keep the `/v3` marks
-    /// for the process only.
+    /// [`std::io::Error`] if `path` exists but cannot be read, or if its
+    /// directory does not take a new file (missing, read-only) or does not
+    /// let one be removed: such a store would keep the `/v3` marks for the
+    /// process only.
     pub fn new(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let kept = match std::fs::read(&path) {
@@ -204,20 +297,10 @@ impl FileAnchorStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let seen = match std::fs::read(beside(&path, ".v3-seen")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the /v3 marks file does not parse",
-                )
-            })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::collections::BTreeMap::new(),
-            Err(e) => return Err(e),
-        };
         let store = Self {
             path,
             kept: Mutex::new(kept),
-            seen: Mutex::new(seen),
+            seen: Mutex::new(Marks::default()),
         };
         // Side files a writer that died between its write and its rename
         // left behind.
@@ -228,6 +311,13 @@ impl FileAnchorStore {
         // route the API does not serve: refuse it here, where the caller
         // can still choose.
         store.probe_writable()?;
+        {
+            let mut memory = store.seen.lock().unwrap_or_else(|e| e.into_inner());
+            match store.seen_on_disk() {
+                OnDisk::Read(marks) => *memory = marks,
+                OnDisk::Damaged => store.sync_seen(&mut memory, None),
+            }
+        }
         Ok(store)
     }
 
@@ -260,13 +350,55 @@ impl FileAnchorStore {
         beside(&self.path, ".v3-seen.lock")
     }
 
-    /// The marks file as it is now, empty when it cannot be read: the
-    /// marks read at open stay in memory, and a rewrite carries them.
-    fn seen_on_disk(&self) -> std::collections::BTreeMap<String, Vec<String>> {
-        std::fs::read(self.seen_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// The marks file as it is now.
+    fn seen_on_disk(&self) -> OnDisk {
+        match std::fs::read(self.seen_path()) {
+            Ok(bytes) => Marks::parse(&bytes).map_or(OnDisk::Damaged, OnDisk::Read),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Read(Marks::default()),
+            Err(_) => OnDisk::Damaged,
+        }
+    }
+
+    /// Joins what the marks file holds, `memory`, and `added`, rewrites the
+    /// file whole when it lacks any of it, and leaves the join in `memory`.
+    /// The read, the join and the write run under an advisory lock on
+    /// `<path>.v3-seen.lock`, so a process marking at once drops none of
+    /// this one's marks, nor this one of its. A lock that cannot be taken
+    /// does not hold the write back.
+    ///
+    /// A file that cannot be read, or holds another shape, heals: it is read
+    /// as every route marked ([`V3Seen::all`]), which drops no mark it held,
+    /// and rewritten in that form. The store logs it once, when its own
+    /// marks turn to every route marked.
+    fn sync_seen(&self, memory: &mut Marks, added: Option<(&str, &V3Seen)>) {
+        let held = locked(&self.seen_lock_path(), true);
+        if held.is_some() {
+            remove_side_files(&self.seen_path());
+        }
+        let (mut merged, on_disk) = match self.seen_on_disk() {
+            OnDisk::Read(marks) => (marks.clone(), Some(marks)),
+            OnDisk::Damaged => {
+                if !memory.all {
+                    // No path, and none of the bytes read: the file sits
+                    // in the client's state directory, beside its identity.
+                    tracing::warn!(
+                        "the /v3 marks could not be read and now count every /v3 document \
+                         route as verified: a 404 on any of them is refused"
+                    );
+                }
+                (Marks::all(), None)
+            }
+        };
+        merged.join(memory);
+        if let Some((scope, seen)) = added {
+            merged.add(scope, seen);
+        }
+        // Compared with the file rather than with memory, so a write that
+        // failed is tried again at the next mark.
+        if on_disk.as_ref() != Some(&merged) {
+            let _ = write_whole(&self.seen_path(), &merged.to_json());
+        }
+        *memory = merged;
     }
 }
 
@@ -327,40 +459,20 @@ impl AnchorStore for FileAnchorStore {
         *kept = merged;
     }
 
-    fn load_seen(&self, scope: &str) -> Vec<String> {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        for (kept_scope, routes) in self.seen_on_disk() {
-            warren_api::followed::keep_seen(&mut seen, &kept_scope, &routes);
+    fn load_seen(&self, scope: &str) -> V3Seen {
+        let mut memory = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        // Another process may have marked since: what the file holds joins
+        // the marks here. A file damaged since heals.
+        match self.seen_on_disk() {
+            OnDisk::Read(marks) => memory.join(&marks),
+            OnDisk::Damaged => self.sync_seen(&mut memory, None),
         }
-        seen.get(scope).cloned().unwrap_or_default()
+        memory.get(scope)
     }
 
-    fn store_seen(&self, scope: &str, routes: &[String]) {
-        use warren_api::followed::keep_seen;
-
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        // Another process on the same state directory may be marking too:
-        // the read, the merge and the write run under an advisory lock on
-        // `<path>.v3-seen.lock`, so neither drops the other's marks. A lock
-        // that cannot be taken does not hold the write back.
-        let held = locked(&self.seen_lock_path(), true);
-        if held.is_some() {
-            remove_side_files(&self.seen_path());
-        }
-        // As for the chains: start from the file, add what this process
-        // holds, and write when the file lacks any of it.
-        let on_disk = self.seen_on_disk();
-        let mut merged = on_disk.clone();
-        for (kept_scope, kept_routes) in seen.iter() {
-            keep_seen(&mut merged, kept_scope, kept_routes);
-        }
-        keep_seen(&mut merged, scope, routes);
-        if merged != on_disk
-            && let Ok(json) = serde_json::to_vec(&merged)
-        {
-            let _ = write_whole(&self.seen_path(), &json);
-        }
-        *seen = merged;
+    fn store_seen(&self, scope: &str, seen: &V3Seen) {
+        let mut memory = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_seen(&mut memory, Some((scope, seen)));
     }
 }
 

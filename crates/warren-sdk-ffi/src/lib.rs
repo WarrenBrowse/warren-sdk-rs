@@ -951,19 +951,8 @@ fn build_client_with_identity(
         let key_store = FileServerKeyStore::new(dir.join("server_key")).map_err(io_err)?;
         // The anchor generation reached, and the `/v3` routes a document
         // was verified from, whose `404` a restarted client still refuses.
-        // A marks file that does not parse is named, so a host can deal
-        // with that one file and keep the rest of the state beside it.
-        let anchor_store = FileAnchorStore::new(dir.join("anchors")).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidData {
-                FfiError::Client {
-                    message: "the /v3 marks file anchors.v3-seen in the persistence state \
-                              directory does not parse"
-                        .to_owned(),
-                }
-            } else {
-                io_err(e)
-            }
-        })?;
+        // A marks file that cannot be read heals to every route marked.
+        let anchor_store = FileAnchorStore::new(dir.join("anchors")).map_err(io_err)?;
         builder = builder
             .generation_store(Arc::new(relay_gen))
             .multihop_generation_store(Arc::new(mh_gen))
@@ -1089,10 +1078,11 @@ impl WarrenFfiClient {
     /// # Errors
     ///
     /// [`FfiError::InvalidMnemonic`] for a bad phrase, or [`FfiError::Client`] if
-    /// `state_dir` cannot be created or its existing state cannot be read, or
-    /// if its `/v3` marks file `anchors.v3-seen` does not parse (the message
-    /// names that file). Removing that file is a choice: every route it
-    /// marked then falls back to its legacy route on a `404` again.
+    /// `state_dir` cannot be created or its existing state cannot be read. A
+    /// `/v3` marks file `anchors.v3-seen` that cannot be read or does not
+    /// parse is no error: it heals to every `/v3` route marked, so a `404`
+    /// on any of them is refused. Removing that file is a choice: every
+    /// route it marked then falls back to its legacy route on a `404` again.
     #[uniffi::constructor]
     pub fn with_persistence(
         mnemonic: String,
@@ -1123,9 +1113,9 @@ impl WarrenFfiClient {
     /// # Errors
     ///
     /// [`FfiError::InvalidMnemonic`] for a bad phrase, or [`FfiError::Client`] if
-    /// a persistence `state_dir` cannot be created or read, or if its `/v3`
-    /// marks file `anchors.v3-seen` does not parse (the message names that
-    /// file).
+    /// a persistence `state_dir` cannot be created or read (a `/v3` marks
+    /// file that does not parse heals instead, as
+    /// [`with_persistence`](Self::with_persistence) says).
     #[uniffi::constructor]
     pub fn with_options(
         mnemonic: String,
@@ -1146,8 +1136,8 @@ impl WarrenFfiClient {
     /// # Errors
     ///
     /// [`FfiError::Client`] if a persistence `state_dir` cannot be created or
-    /// read, or if its `/v3` marks file `anchors.v3-seen` does not parse (the
-    /// message names that file).
+    /// read (a `/v3` marks file that does not parse heals instead, as
+    /// [`with_persistence`](Self::with_persistence) says).
     #[uniffi::constructor]
     pub fn from_wallet(
         wallet: Arc<WarrenWallet>,
@@ -2725,9 +2715,11 @@ mod tests {
         // What a previous run of this install marked.
         {
             use warren_sdk::api::AnchorStore as _;
+            let mut exits = warren_sdk::api::V3Seen::new();
+            exits.restore(&["/v3/exits"]);
             FileAnchorStore::new(state.join("anchors"))
                 .unwrap()
-                .store_seen(&scope, &["/v3/exits".to_owned()]);
+                .store_seen(&scope, &exits);
         }
         let (server, root) = beta_pins();
 
@@ -2771,28 +2763,34 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_v3_marks_file_refuses_the_build_and_names_the_file() {
+    fn a_damaged_v3_marks_file_heals_to_every_route_marked_and_the_client_builds() {
         let id = generate_identity();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("warren-state");
         std::fs::create_dir_all(&state).unwrap();
+        // What a writer that crashed before its data reached the disk left.
         std::fs::write(state.join("anchors.v3-seen"), "").unwrap();
         let (server, root) = beta_pins();
 
-        let built = WarrenFfiClient::with_persistence(
+        let client = WarrenFfiClient::with_persistence(
             id.mnemonic.clone(),
             "https://api.example.test".to_owned(),
             server,
             vec![root],
             state.to_string_lossy().into_owned(),
-        );
+        )
+        .expect("a damaged marks file never refuses the client");
 
-        // The host can remove that one file, and keep the floors, the pin
-        // and the device identity beside it.
-        assert!(
-            matches!(&built, Err(FfiError::Client { message }) if message.contains("anchors.v3-seen")),
-            "{:?}",
-            built.err()
+        let seen = client
+            .inner
+            .api()
+            .followed_anchors()
+            .expect("beta's")
+            .v3_seen();
+        assert!(seen.is_all(), "{seen:?}");
+        assert_eq!(
+            std::fs::read(state.join("anchors.v3-seen")).unwrap(),
+            b"{\"all_routes_marked\":true}"
         );
     }
 

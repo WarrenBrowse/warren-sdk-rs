@@ -58,6 +58,9 @@ pub use warren_contract::device_revocation::DeviceRevocationError;
 /// The port-forward attribution tag and the entitlement envelope a
 /// [`PortEntitlementManager`] slot presents (warren-core doc 105).
 pub use warren_contract::pf_attribution::{AttributionTag, EntitlementEnvelope};
+/// The `/v3` routes a client verified a document from, as an
+/// [`AnchorStore`] keeps them.
+pub use warren_contract::v3_read::V3Seen;
 
 #[cfg(feature = "reqwest-transport")]
 pub use reqwest_transport::ReqwestTransport;

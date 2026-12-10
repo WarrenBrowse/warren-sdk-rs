@@ -154,14 +154,24 @@ the pre-release `0.0.x` line.
   generation, and a chain claims no more hex than `MAX_ENVELOPE_LEN`, the
   most a succession route serves, so a forged store file costs one bounded
   pass instead of a quadratic one.
-- `FileAnchorStore::new` refuses a `<path>.v3-seen` that cannot be read,
-  or that does not parse (`std::io::ErrorKind::InvalidData`, the file left
-  as it is), as it refuses a chain file it cannot read: a marks file read
-  as no mark would turn every sticky `/v3` route back into one that falls
-  back to the legacy route. The marks read at open hold for the process,
-  also when the file is damaged afterwards. `warren-sdk-ffi` names
-  `anchors.v3-seen` in the `FfiError::Client` message of that refusal, so
-  a host can deal with that file alone.
+- A `<path>.v3-seen` marks file that cannot be read, holds another shape
+  or is empty (a zero-length file a crash of an earlier build left
+  included) heals to every route marked, at open or later: a `404` on any
+  `/v3` document route is refused from then on, a succession route under
+  `/v3/anchors/` is never marked, the file is rewritten whole under its
+  lock as `{"all_routes_marked":true}`, and the process logs one warning
+  that names no path and none of the bytes read. Read as no mark, the file
+  would turn every sticky `/v3` route back into one that falls back to the
+  legacy route. `FileAnchorStore::new` no longer refuses such a file, and
+  `warren-sdk-ffi` and `warren-bolthole` start on it. A marking on a store
+  that healed changes nothing on disk. The form, `V3Seen::all` of
+  warren-contract, is an object so that a reader of the route lists alone
+  refuses it: this SDK from 45cba53 to db07d63 refuses to open on it,
+  closed; from 4724d50 to daa6fee it reads it as no mark, as it reads any
+  damaged marks file. `AnchorStore::load_seen` and `store_seen` take and
+  return a `V3Seen` (re-exported as `warren_api::V3Seen`) instead of a
+  route list, so a store can hold every route marked; `keep_seen` joins
+  `V3Seen`s. The contract is pinned at the commit that adds that state.
 - `FileGenerationStore` and `FileServerKeyStore` write whole, through a
   side file synced before its rename, under an advisory lock on
   `<path>.lock`, and remove the side files a writer that died left, as

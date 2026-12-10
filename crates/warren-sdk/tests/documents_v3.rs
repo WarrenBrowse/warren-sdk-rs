@@ -20,7 +20,7 @@ use warren_discovery_core::{
 };
 use warren_sdk::api::{
     AnchorStore, ClientError, FollowedAnchors, HttpRequest, HttpResponse, HttpTransport,
-    InMemoryAnchorStore, TransportError,
+    InMemoryAnchorStore, TransportError, V3Seen,
 };
 use warren_sdk::identity::WarrenIdentity;
 use warren_sdk::{
@@ -200,6 +200,11 @@ struct Client {
 /// A client trusting the legacy key on first use (so a `/v2` read is seen
 /// in its store) and following `server` when given.
 fn client(routes: &Routes, server: Option<&SigningKey>) -> Client {
+    client_following(routes, server.map(anchors))
+}
+
+/// [`client`], following `anchors` when given.
+fn client_following(routes: &Routes, anchors: Option<FollowedAnchors>) -> Client {
     let (identity, _mnemonic) = WarrenIdentity::generate();
     let floor = Arc::new(InMemoryGenerationStore::default());
     let tofu = Arc::new(KeyStore::default());
@@ -208,8 +213,8 @@ fn client(routes: &Routes, server: Option<&SigningKey>) -> Client {
         .api_base(BASE)
         .server_key_store(tofu.clone())
         .generation_store(floor.clone());
-    let builder = match server {
-        Some(server) => builder.followed_anchors(anchors(server)),
+    let builder = match anchors {
+        Some(anchors) => builder.followed_anchors(anchors),
         None => builder,
     };
     Client {
@@ -418,11 +423,91 @@ impl AnchorStore for Recording {
 
     fn store(&self, _reached: &AnchorSuccessionChain) {}
 
-    fn load_seen(&self, _scope: &str) -> Vec<String> {
-        Vec::new()
+    fn load_seen(&self, _scope: &str) -> V3Seen {
+        V3Seen::new()
     }
 
-    fn store_seen(&self, _scope: &str, _routes: &[String]) {}
+    fn store_seen(&self, _scope: &str, _seen: &V3Seen) {}
+}
+
+/// The marks of `routes`.
+fn marks(routes: &[&str]) -> V3Seen {
+    let mut seen = V3Seen::new();
+    seen.restore(routes);
+    seen
+}
+
+/// The marks file of a store healed to every route marked.
+const ALL_ROUTES_MARKED: &[u8] = b"{\"all_routes_marked\":true}";
+
+/// Collects what the SDK logs.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `run` on this thread, and returns what it logged at `WARN` and
+/// above, one line per event.
+fn warnings_of<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, run);
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    (out, text.lines().map(str::to_owned).collect())
+}
+
+/// The one warning of a heal names no path, and none of the bytes read.
+fn assert_one_redacted_warning(warnings: &[String], dir: &std::path::Path, read: &str) {
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = &warnings[0];
+    assert!(warning.contains("WARN"), "{warning}");
+    for leak in [
+        dir.to_string_lossy().as_ref(),
+        "anchors",
+        "v3-seen",
+        "warren/",
+    ] {
+        assert!(!warning.contains(leak), "{leak} in {warning}");
+    }
+    if !read.is_empty() {
+        assert!(!warning.contains(read), "{warning}");
+    }
+}
+
+/// Which file sits at `path`: every whole write renames a new one there.
+#[cfg(unix)]
+fn written_file(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).unwrap().ino()
+}
+
+/// Which file sits at `path`, as far as this platform tells: its bytes.
+#[cfg(not(unix))]
+fn written_file(path: &std::path::Path) -> Vec<u8> {
+    std::fs::read(path).unwrap()
+}
+
+/// A route of every kind a store that healed answers for: a route this
+/// build reads, one of a later build, and a succession route, never marked.
+fn assert_every_route_marked(seen: &V3Seen) {
+    assert!(seen.is_all(), "{seen:?}");
+    assert!(seen.is_seen("/v3/exits"));
+    assert!(seen.is_seen("/v3/a-route-of-a-later-build"));
+    assert!(!seen.is_seen("/v3/anchors/server/succession"));
 }
 
 #[test]
@@ -531,32 +616,34 @@ fn a_file_anchor_store_moves_forward_on_the_chain_of_a_build_that_ships_a_later_
 fn a_file_anchor_store_keeps_the_v3_marks_of_each_environment_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anchors");
-    let routes = |routes: &[&str]| routes.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>();
     {
         let store = FileAnchorStore::new(&path).expect("opens");
-        store.store_seen("warren/beta/server", &routes(&["/v3/exits"]));
+        store.store_seen("warren/beta/server", &marks(&["/v3/exits"]));
         store.store_seen(
             "warren/beta/server",
-            &routes(&["/v3/tokens/keys", "/v3/a-later-route"]),
+            &marks(&["/v3/tokens/keys", "/v3/a-later-route"]),
         );
-        store.store_seen(
-            "warren/staging/server",
-            &routes(&["/v3/multihop/directory"]),
-        );
+        store.store_seen("warren/staging/server", &marks(&["/v3/multihop/directory"]));
     }
 
     let restarted = FileAnchorStore::new(&path).expect("reopens");
 
     assert_eq!(
         restarted.load_seen("warren/beta/server"),
-        routes(&["/v3/a-later-route", "/v3/exits", "/v3/tokens/keys"]),
-        "only ever grows, unknown routes kept, sorted"
+        marks(&["/v3/a-later-route", "/v3/exits", "/v3/tokens/keys"]),
+        "only ever grows, unknown routes kept"
     );
     assert_eq!(
         restarted.load_seen("warren/staging/server"),
-        routes(&["/v3/multihop/directory"])
+        marks(&["/v3/multihop/directory"])
     );
-    assert!(restarted.load_seen("warren/prod/server").is_empty());
+    assert_eq!(restarted.load_seen("warren/prod/server"), V3Seen::new());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("anchors.v3-seen")).unwrap(),
+        "{\"warren/beta/server\":[\"/v3/a-later-route\",\"/v3/exits\",\"/v3/tokens/keys\"],\
+         \"warren/staging/server\":[\"/v3/multihop/directory\"]}",
+        "the sorted route lists of the earlier builds, one per environment"
+    );
 }
 
 #[test]
@@ -807,7 +894,7 @@ fn side_files_a_dead_writer_left_are_removed() {
         subject: "warren/beta/server".to_owned(),
         statements_hex: vec!["aa".to_owned()],
     });
-    store.store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
+    store.store_seen("warren/beta/server", &marks(&["/v3/exits"]));
 
     assert_eq!(
         side_files(dir.path()),
@@ -868,7 +955,7 @@ fn a_fresh_side_file_is_kept_even_with_its_lock_free() {
         subject: "warren/beta/server".to_owned(),
         statements_hex: vec!["aa".to_owned()],
     });
-    store.store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
+    store.store_seen("warren/beta/server", &marks(&["/v3/exits"]));
 
     assert_eq!(
         side_files(dir.path()),
@@ -889,7 +976,10 @@ fn processes_marking_one_file_at_once_lose_no_mark() {
             let store = FileAnchorStore::new(&path).expect("opens");
             std::thread::spawn(move || {
                 start.wait();
-                store.store_seen("warren/beta/server", &[format!("/v3/route-{i:02}")]);
+                store.store_seen(
+                    "warren/beta/server",
+                    &marks(&[&format!("/v3/route-{i:02}")]),
+                );
             })
         })
         .collect();
@@ -901,24 +991,83 @@ fn processes_marking_one_file_at_once_lose_no_mark() {
         .expect("reopens")
         .load_seen("warren/beta/server");
 
-    assert_eq!(kept.len(), writers, "{kept:?}");
+    assert_eq!(kept.persisted().len(), writers, "{kept:?}");
 }
 
 #[test]
-fn a_marks_file_that_cannot_be_written_leaves_the_marks_to_the_process() {
+fn a_v3_marks_file_damaged_of_another_shape_or_empty_heals_to_every_route_marked() {
+    for damaged in [
+        "not json",
+        "",
+        "{\"warren/beta/server\":\"/v3/exits\"}",
+        "[\"/v3/exits\"]",
+        "{\"all_routes_marked\":false}",
+        "{\"warren/beta/server\":[\"/v3/exits\"],\"warren/prod/server\":3}",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchors");
+        let marks_file = dir.path().join("anchors.v3-seen");
+        std::fs::write(&marks_file, damaged).unwrap();
+
+        let (store, warnings) = warnings_of(|| FileAnchorStore::new(&path));
+        let store = store.expect("a damaged marks file never refuses the store");
+
+        for scope in ["warren/beta/server", "warren/prod/server"] {
+            assert_every_route_marked(&store.load_seen(scope));
+        }
+        assert_eq!(
+            std::fs::read(&marks_file).unwrap(),
+            ALL_ROUTES_MARKED,
+            "{damaged:?} is rewritten whole"
+        );
+        assert_one_redacted_warning(&warnings, dir.path(), damaged);
+        let restarted = FileAnchorStore::new(&path).expect("reopens");
+        assert_every_route_marked(&restarted.load_seen("warren/beta/server"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_v3_marks_file_this_process_cannot_read_heals_and_is_rewritten() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anchors");
-    let store = FileAnchorStore::new(&path).expect("opens");
-    // A directory where the marks file goes, once the store is open: no
+    let marks_file = dir.path().join("anchors.v3-seen");
+    FileAnchorStore::new(&path)
+        .unwrap()
+        .store_seen("warren/beta/server", &marks(&["/v3/exits"]));
+    std::fs::set_permissions(&marks_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&marks_file).is_ok() {
+        // Running as a user that reads any file: nothing to test here.
+        return;
+    }
+
+    let (store, warnings) = warnings_of(|| FileAnchorStore::new(&path));
+
+    assert_every_route_marked(&store.expect("opens").load_seen("warren/beta/server"));
+    assert_eq!(std::fs::read(&marks_file).unwrap(), ALL_ROUTES_MARKED);
+    assert_one_redacted_warning(&warnings, dir.path(), "");
+}
+
+#[test]
+fn a_v3_marks_path_that_is_no_file_heals_in_memory_and_warns_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // A directory where the marks file goes: it cannot be read, and no
     // rename lands there.
     std::fs::create_dir(dir.path().join("anchors.v3-seen")).unwrap();
 
-    store.store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
+    let (store, warnings) = warnings_of(|| {
+        let store = FileAnchorStore::new(dir.path().join("anchors")).expect("opens");
+        store.store_seen("warren/beta/server", &marks(&["/v3/exits"]));
+        let seen = store.load_seen("warren/beta/server");
+        store.store_seen("warren/prod/server", &marks(&["/v3/notices"]));
+        assert_every_route_marked(&seen);
+        store
+    });
 
-    assert_eq!(
-        store.load_seen("warren/beta/server"),
-        vec!["/v3/exits".to_owned()]
-    );
+    assert_every_route_marked(&store.load_seen("warren/prod/server"));
+    assert_one_redacted_warning(&warnings, dir.path(), "");
     let left: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -927,54 +1076,114 @@ fn a_marks_file_that_cannot_be_written_leaves_the_marks_to_the_process() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+#[cfg(unix)]
 #[test]
-fn a_v3_marks_file_that_does_not_parse_is_refused() {
+fn a_v3_marks_file_that_cannot_be_written_leaves_the_marks_to_the_process() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anchors");
-    let marks = dir.path().join("anchors.v3-seen");
-    // Damaged, or of another shape: read as no mark, it would turn every
-    // sticky route back into one that falls back.
-    for damaged in ["not json", "{\"warren/beta/server\":\"/v3/exits\"}"] {
-        std::fs::write(&marks, damaged).unwrap();
+    let marks_file = dir.path().join("anchors.v3-seen");
+    let store = FileAnchorStore::new(&path).expect("opens");
+    store.store_seen("warren/beta/server", &marks(&["/v3/exits"]));
+    let written = std::fs::read(&marks_file).unwrap();
+    // The directory stops taking files once the store is open: no side
+    // file, so no rename.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let writable = std::fs::File::create(dir.path().join("probe")).is_ok();
 
-        let opened = FileAnchorStore::new(&path);
+    store.store_seen("warren/beta/server", &marks(&["/v3/notices"]));
+    let seen = store.load_seen("warren/beta/server");
 
-        assert_eq!(
-            opened.err().map(|e| e.kind()),
-            Some(std::io::ErrorKind::InvalidData),
-            "{damaged}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&marks).unwrap(),
-            damaged,
-            "left for whoever repairs it"
-        );
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if writable {
+        // Running as a user that writes any directory: nothing to test here.
+        return;
+    }
+    assert_eq!(seen, marks(&["/v3/exits", "/v3/notices"]));
+    assert_eq!(
+        std::fs::read(&marks_file).unwrap(),
+        written,
+        "the file stays as it was"
+    );
+}
+
+#[test]
+fn a_healthy_v3_marks_file_is_read_as_it_is_and_logs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let marks_file = dir.path().join("anchors.v3-seen");
+    FileAnchorStore::new(&path)
+        .unwrap()
+        .store_seen("warren/beta/server", &marks(&["/v3/exits"]));
+    let written = std::fs::read(&marks_file).unwrap();
+
+    let (store, warnings) = warnings_of(|| {
+        let store = FileAnchorStore::new(&path).expect("reopens");
+        let seen = store.load_seen("warren/beta/server");
+        (store, seen)
+    });
+
+    assert_eq!(store.1, marks(&["/v3/exits"]));
+    assert_eq!(store.0.load_seen("warren/prod/server"), V3Seen::new());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(std::fs::read(&marks_file).unwrap(), written);
+}
+
+#[test]
+fn a_v3_marks_file_damaged_while_open_heals_and_drops_no_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("anchors");
+    let marks_file = dir.path().join("anchors.v3-seen");
+    let store = FileAnchorStore::new(&path).expect("opens");
+    store.store_seen("warren/beta/server", &marks(&["/v3/exits"]));
+    // Another process marked a route since; then the file was damaged.
+    let other = FileAnchorStore::new(&path).expect("opens");
+    other.store_seen("warren/staging/server", &marks(&["/v3/notices"]));
+    std::fs::write(&marks_file, "{\"warren/beta/se").unwrap();
+
+    let (_, warnings) = warnings_of(|| {
+        let seen = store.load_seen("warren/staging/server");
+        assert_every_route_marked(&seen);
+        let healed = written_file(&marks_file);
+        // A mark on a store that healed changes nothing on disk.
+        store.store_seen("warren/prod/server", &marks(&["/v3/tokens/keys"]));
+        assert_eq!(written_file(&marks_file), healed, "not written again");
+    });
+
+    assert_eq!(std::fs::read(&marks_file).unwrap(), ALL_ROUTES_MARKED);
+    assert_one_redacted_warning(&warnings, dir.path(), "{\"warren/beta/se");
+    for scope in ["warren/beta/server", "warren/staging/server"] {
+        assert_every_route_marked(&store.load_seen(scope));
+        assert_every_route_marked(&other.load_seen(scope));
     }
 }
 
-#[test]
-fn a_v3_marks_path_that_cannot_be_read_is_refused() {
+#[tokio::test]
+async fn a_client_whose_v3_marks_file_is_empty_starts_and_refuses_a_404_on_the_v3_relay_list() {
+    let (server, legacy) = (composite(1), LegacyKey::from_bytes(&[3; 32]));
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("anchors.v3-seen")).unwrap();
+    // What a writer that crashed before its data reached the disk left.
+    std::fs::write(dir.path().join("anchors.v3-seen"), "").unwrap();
+    let store = FileAnchorStore::new(dir.path().join("anchors")).expect("opens");
+    let routes = Routes::default();
+    // `/v3/exits` answers 404, and so does the succession route: an anchor
+    // never rotated, read as before.
+    routes.serve("/v2/exits", 200, v2(&legacy));
+    let c = client_following(&routes, Some(anchors_in(&server, Arc::new(store))));
 
-    assert!(FileAnchorStore::new(dir.path().join("anchors")).is_err());
-}
+    let refused = c.client.fetch_exits().await;
 
-#[test]
-fn the_v3_marks_read_at_open_hold_for_the_process_once_the_file_is_damaged() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("anchors");
-    FileAnchorStore::new(&path)
-        .expect("opens")
-        .store_seen("warren/beta/server", &["/v3/exits".to_owned()]);
-    let store = FileAnchorStore::new(&path).expect("reopens");
-
-    std::fs::write(dir.path().join("anchors.v3-seen"), "not json").unwrap();
-
-    assert_eq!(
-        store.load_seen("warren/beta/server"),
-        vec!["/v3/exits".to_owned()]
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Api(ClientError::DocumentWithdrawn { .. }))
+        ),
+        "{:?}",
+        refused.err()
     );
+    assert!(!routes.asked("/v2/exits"));
+    assert!(routes.asked("/v3/exits"));
 }
 
 #[test]

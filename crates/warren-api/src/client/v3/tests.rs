@@ -8,7 +8,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
 use warren_contract::product::{Anchor, AnchorSuccessionChain};
-use warren_contract::v3_read::FollowedAnchor;
+use warren_contract::v3_read::{FollowedAnchor, V3Seen};
 use warren_discovery_core::{
     BROWSER_PROXY_DIRECTORY_PATH, DirectoryTrustV3, EnvelopeTrust, PORT_ENTITLEMENT_DIRECTORY_PATH,
     RelayListV3, SESSION_TOKEN_DIRECTORY_PATH, SignedEnvelope, VerifiedRelayList, schema,
@@ -537,7 +537,7 @@ async fn a_refused_document_follows_the_chain_and_is_verified_once_more() {
     );
     assert!(store.load(SUBJECT).is_some(), "the reached anchor is kept");
     assert_eq!(
-        store.load_seen(SUBJECT),
+        store.load_seen(SUBJECT).persisted(),
         vec!["/v3/exits".to_owned()],
         "a document verified once followed marks its route"
     );
@@ -1432,7 +1432,10 @@ async fn the_mark_survives_a_restart_through_the_store() {
     Doc::RelayList.serve_legacy(&routes);
     let first = client(&routes, Some(anchors_with(&a, store.clone())));
     assert!(relay(&first).await.expect("verified").is_some());
-    assert_eq!(store.load_seen(SUBJECT), vec!["/v3/exits".to_owned()]);
+    assert_eq!(
+        store.load_seen(SUBJECT).persisted(),
+        vec!["/v3/exits".to_owned()]
+    );
 
     routes.serve("/v3/exits", 404, "not found");
     let restarted = client(&routes, Some(anchors_with(&a, store)));
@@ -1470,8 +1473,11 @@ async fn each_environment_keeps_its_own_marks() {
     let prod = client(&routes, Some(other));
 
     assert!(matches!(relay(&prod).await, Ok(None)));
-    assert!(store.load_seen("warren/other/server").is_empty());
-    assert_eq!(store.load_seen(SUBJECT), vec!["/v3/exits".to_owned()]);
+    assert_eq!(store.load_seen("warren/other/server"), V3Seen::new());
+    assert_eq!(
+        store.load_seen(SUBJECT).persisted(),
+        vec!["/v3/exits".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -1501,7 +1507,9 @@ async fn a_mark_another_client_set_over_the_same_store_is_honoured() {
 async fn a_marked_route_with_no_anchor_to_verify_under_is_refused() {
     let a = key(1);
     let store: Arc<dyn AnchorStore> = Arc::new(InMemoryAnchorStore::default());
-    store.store_seen(SUBJECT, &["/v3/multihop/directory".to_owned()]);
+    let mut directory = V3Seen::new();
+    directory.restore(&["/v3/multihop/directory"]);
+    store.store_seen(SUBJECT, &directory);
     let routes = Routes::default();
     // A client that held the root anchor once, and holds none now.
     let client = client(&routes, Some(anchors_with(&a, store)));
@@ -1540,14 +1548,14 @@ impl AnchorStore for Counting {
         self.inner.store(reached);
     }
 
-    fn load_seen(&self, scope: &str) -> Vec<String> {
+    fn load_seen(&self, scope: &str) -> V3Seen {
         *self.loaded_seen.lock().unwrap() += 1;
         self.inner.load_seen(scope)
     }
 
-    fn store_seen(&self, scope: &str, routes: &[String]) {
+    fn store_seen(&self, scope: &str, seen: &V3Seen) {
         *self.stored_seen.lock().unwrap() += 1;
-        self.inner.store_seen(scope, routes);
+        self.inner.store_seen(scope, seen);
     }
 }
 
@@ -1570,6 +1578,7 @@ struct Probing {
     inner: InMemoryAnchorStore,
     anchors: std::sync::OnceLock<FollowedAnchors>,
     read_while_storing: Mutex<Option<bool>>,
+    read_while_loading_seen: Mutex<Option<bool>>,
 }
 
 impl AnchorStore for Probing {
@@ -1589,13 +1598,32 @@ impl AnchorStore for Probing {
         self.inner.store(reached);
     }
 
-    fn load_seen(&self, scope: &str) -> Vec<String> {
+    fn load_seen(&self, scope: &str) -> V3Seen {
+        if let Some(anchors) = self.anchors.get().cloned() {
+            let (read, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = read.send(anchors.holds_mark("/v3/exits"));
+            });
+            *self.read_while_loading_seen.lock().unwrap() =
+                Some(done.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+        }
         self.inner.load_seen(scope)
     }
 
-    fn store_seen(&self, scope: &str, routes: &[String]) {
-        self.inner.store_seen(scope, routes);
+    fn store_seen(&self, scope: &str, seen: &V3Seen) {
+        self.inner.store_seen(scope, seen);
     }
+}
+
+#[test]
+fn a_store_asked_for_its_marks_holds_up_no_reader_of_the_marks() {
+    let store = Arc::new(Probing::default());
+    let anchors = anchors_with(&key(1), store.clone());
+    assert!(store.anchors.set(anchors.clone()).is_ok());
+
+    assert!(!anchors.is_marked("/v3/exits"));
+
+    assert_eq!(*store.read_while_loading_seen.lock().unwrap(), Some(true));
 }
 
 #[test]
