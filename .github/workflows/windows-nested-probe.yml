@@ -1,0 +1,71 @@
+name: Windows nested probe
+
+# A released warren-proxy beside a released Warren desktop app on Windows,
+# against the beta fleet: the one real run of the SDK's Windows nesting
+# (IP_UNICAST_IF into the app's Wintun adapter). Manual only. The wallet is the
+# repository secret WARREN_PROBE_MNEMONIC: a beta wallet on a short voucher,
+# set for the run and deleted after it. The log is public, so the probe prints
+# no exit address and no wallet address.
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_tag:
+        description: "warren-app release tag (e.g. beta-v1.1.68)"
+        required: true
+      proxy_tag:
+        description: "warren-proxy release tag of this repository (e.g. proxy-beta-v0.4.0)"
+        required: true
+      same:
+        description: "the app's exit (country code)"
+        default: de
+      other:
+        description: "another exit (country code)"
+        default: nl
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/windows-nested-probe
+      - name: Fetch the app installer and the proxy
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TAG: ${{ inputs.app_tag }}
+          PROXY_TAG: ${{ inputs.proxy_tag }}
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'dl'
+          New-Item -ItemType Directory -Force -Path (Join-Path $d app), (Join-Path $d proxy) | Out-Null
+          function Check($dir, $file) {
+            $want = (Select-String -Path (Join-Path $dir SHA256SUMS) -Pattern ([regex]::Escape($file.Name))).Line.Split(' ')[0]
+            $got = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            if ($want -ne $got) { throw "checksum mismatch: $($file.Name)" }
+          }
+          gh release download $env:APP_TAG -R WarrenBrowse/warren-app -D (Join-Path $d app) -p '*-windows-x64.exe' -p SHA256SUMS
+          $exe = Get-ChildItem (Join-Path $d app) -Filter '*-windows-x64.exe' | Select-Object -First 1
+          Check (Join-Path $d app) $exe
+          gh release download $env:PROXY_TAG -R ${{ github.repository }} -D (Join-Path $d proxy) -p '*-windows-x86_64.zip' -p SHA256SUMS
+          $zip = Get-ChildItem (Join-Path $d proxy) -Filter '*-windows-x86_64.zip' | Select-Object -First 1
+          Check (Join-Path $d proxy) $zip
+          Expand-Archive $zip.FullName -DestinationPath (Join-Path $d proxy-x)
+          $px = Get-ChildItem (Join-Path $d proxy-x) -Recurse -Filter 'warren-proxy.exe' | Select-Object -First 1
+          "APP_INSTALLER=$($exe.FullName)" >> $env:GITHUB_ENV
+          "PROXY_EXE=$($px.FullName)" >> $env:GITHUB_ENV
+          & $px.FullName --version
+      - name: Probe
+        # A step timeout fails the step and keeps its log; the job timeout
+        # cancels the job and GitHub then drops the log of the running step.
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          WARREN_PROBE_MNEMONIC: ${{ secrets.WARREN_PROBE_MNEMONIC }}
+          SAME: ${{ inputs.same }}
+          OTHER: ${{ inputs.other }}
+        run: ./scripts/windows-nested-probe/probe.ps1
