@@ -78,7 +78,7 @@ impl SessionPlacement {
         else {
             return placement;
         };
-        if file.try_lock().is_err() {
+        if crate::file_lock::lock_exclusive(&file, false).is_err() {
             return placement;
         }
         let mut text = String::new();

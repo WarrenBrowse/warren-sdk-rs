@@ -591,12 +591,8 @@ fn locked(lock: &Path, wait: bool) -> Option<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, nix::libc::O_NOFOLLOW);
     let file = options.open(lock).ok()?;
-    let taken = if wait {
-        file.lock().is_ok()
-    } else {
-        file.try_lock().is_ok()
-    };
-    taken.then_some(file)
+    crate::file_lock::lock_exclusive(&file, wait).ok()?;
+    Some(file)
 }
 
 /// How old a side file is before it counts as a dead writer's: a write and
@@ -1054,6 +1050,48 @@ mod tests {
             assert_eq!(std::fs::read(&pin_path).unwrap(), b"ab");
         }
         assert_eq!(floor.load_floor(), 5, "the process keeps what it verified");
+    }
+
+    /// The lock every writer of a store file takes, on every platform a
+    /// client runs on (Android included, where std's own lock answers
+    /// `Unsupported` at the toolchains that build it).
+    #[test]
+    fn a_store_lock_is_refused_while_held_and_taken_again_once_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("gen.lock");
+
+        let first = locked(&lock, false);
+        assert!(first.is_some(), "a free lock is taken");
+        assert!(locked(&lock, false).is_none(), "a held lock is refused");
+        drop(first);
+
+        assert!(
+            locked(&lock, false).is_some(),
+            "a released lock is taken again"
+        );
+    }
+
+    #[test]
+    fn a_writer_waits_for_the_store_lock_another_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("gen.lock");
+        let holder = locked(&lock, false).expect("a free lock is taken");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let released_at = std::time::Instant::now();
+            drop(holder);
+            released_at
+        });
+
+        let waited = locked(&lock, true);
+        let taken_at = std::time::Instant::now();
+        let released_at = release.join().unwrap();
+
+        assert!(waited.is_some(), "the lock is taken once released");
+        assert!(
+            taken_at >= released_at,
+            "the writer waited for the holder to release it"
+        );
     }
 
     #[cfg(unix)]

@@ -68,6 +68,11 @@ if-addrs = "0.15"
 # getifaddrs(3) as the system reports it; the `getifaddrs` crate dropped the
 # Warren utun beside a Tailscale one (2026-09-29). Already in the graph.
 nix = { version = "0.31", default-features = false, features = ["net"] }
+# The advisory lock on a state file, through flock(2) on every Unix: std's
+# File::lock answers Unsupported on Android at the pinned toolchains. Safe
+# bindings, since the workspace forbids unsafe code. Already in Cargo.lock
+# (tempfile's), at the same version.
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
 [features]
 # Bundle the reqwest transport so an app can build a working client with one
