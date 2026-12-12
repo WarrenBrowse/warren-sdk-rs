@@ -97,9 +97,38 @@ struct FakeIssuer {
     /// nothing, as warren-api answers a wallet that holds no subscription
     /// (a bare 403 today; a `not_subscribed` body read the same).
     never_subscribed: Mutex<Option<&'static str>>,
+    /// Per epoch, the key of the exempt rate class, listed apart from the
+    /// default keys as warren-api lists it.
+    class_keys: HashMap<u64, IssuerSecretKey>,
+    /// When set, the account is due its rate class key: a batch naming
+    /// another key is refused `rate_class`, the refusal naming the due key.
+    account_classed: bool,
 }
 
 impl FakeIssuer {
+    /// The fake for an account whose bandwidth class is exempt.
+    fn classed(epochs: &[u64]) -> Self {
+        let mut rng = StdRng::seed_from_u64(4343);
+        Self {
+            class_keys: epochs
+                .iter()
+                .map(|&e| (e, IssuerSecretKey::generate(&mut rng).unwrap()))
+                .collect(),
+            account_classed: true,
+            ..Self::new(epochs)
+        }
+    }
+
+    /// The key the account is due for `epoch`.
+    fn due_key(&self, epoch: u64) -> &IssuerSecretKey {
+        let keys = if self.account_classed {
+            &self.class_keys
+        } else {
+            &self.keys
+        };
+        keys.get(&epoch).expect("key for requested epoch")
+    }
+
     fn new(epochs: &[u64]) -> Self {
         let mut rng = StdRng::seed_from_u64(4242);
         let keys = epochs
@@ -132,6 +161,8 @@ impl FakeIssuer {
             device_limit_reached: AtomicBool::new(false),
             issue_gate: None,
             never_subscribed: Mutex::new(None),
+            class_keys: HashMap::new(),
+            account_classed: false,
         }
     }
 
@@ -200,21 +231,26 @@ impl FakeIssuer {
     }
 
     fn directory(&self) -> TokenIssuerDirectory {
-        let mut keys: Vec<TokenIssuerKey> = self
-            .keys
-            .iter()
-            .map(|(&epoch, sk)| {
-                let pk = sk.public_key();
-                TokenIssuerKey {
-                    epoch,
-                    token_key_id: pk.key_id().to_hex(),
-                    spki_b64: BASE64URL_NOPAD.encode(&pk.to_spki()),
-                    not_before: epoch * EPOCH_SECS,
-                    not_after: (epoch + 1) * EPOCH_SECS,
-                }
-            })
-            .collect();
-        keys.sort_by_key(|k| k.epoch);
+        let listed = |keys: &HashMap<u64, IssuerSecretKey>, rate_bps: Option<u64>| {
+            let mut listed: Vec<TokenIssuerKey> = keys
+                .iter()
+                .map(|(&epoch, sk)| {
+                    let pk = sk.public_key();
+                    TokenIssuerKey {
+                        epoch,
+                        token_key_id: pk.key_id().to_hex(),
+                        spki_b64: BASE64URL_NOPAD.encode(&pk.to_spki()),
+                        not_before: epoch * EPOCH_SECS,
+                        not_after: (epoch + 1) * EPOCH_SECS,
+                        rate_bps,
+                    }
+                })
+                .collect();
+            listed.sort_by_key(|k| k.epoch);
+            listed
+        };
+        let keys = listed(&self.keys, None);
+        let rate_class_keys = listed(&self.class_keys, Some(0));
         TokenIssuerDirectory {
             issuer_name: ISSUER_NAME.to_owned(),
             token_type: warrenguard_token::TokenSuite::ISSUED.id(),
@@ -223,6 +259,7 @@ impl FakeIssuer {
             quota_per_epoch: QUOTA,
             prefetch_epochs: 48,
             keys,
+            rate_class_keys,
             attribution_verifying_key_hex: None,
             route_admission: None,
         }
@@ -275,6 +312,25 @@ impl HttpTransport for FakeIssuer {
         }
         let mut epochs = Vec::new();
         for e in &req.epochs {
+            let sk = match &e.token_key_id {
+                None => self.keys.get(&e.epoch).expect("key for requested epoch"),
+                Some(named) => {
+                    let due = self.due_key(e.epoch);
+                    let due_id = due.public_key().key_id().to_hex();
+                    if *named != due_id {
+                        epochs.push(TokenEpochResponse {
+                            epoch: e.epoch,
+                            issued: false,
+                            blind_signatures: Vec::new(),
+                            token_key_id: Some(due_id),
+                            reject_reason: Some("rate_class".to_owned()),
+                            attribution_tags: Vec::new(),
+                        });
+                        continue;
+                    }
+                    due
+                }
+            };
             let taken_by_another_batch = self.replay_ledger
                 && self
                     .ledger
@@ -305,7 +361,6 @@ impl HttpTransport for FakeIssuer {
                 });
                 continue;
             }
-            let sk = self.keys.get(&e.epoch).expect("key for requested epoch");
             let sigs = e
                 .blinded
                 .iter()
@@ -405,6 +460,51 @@ async fn keys_fetch_is_unsigned_and_issue_is_wallet_signed() {
     );
     assert_eq!(parsed.epochs.len(), 1);
     assert_eq!(parsed.epochs[0].blinded.len(), QUOTA as usize);
+}
+
+#[tokio::test]
+async fn an_issue_request_names_the_key_it_blinded_under() {
+    let c = client(FakeIssuer::new(&[100]));
+    let directory = c.token_keys().await.unwrap();
+    mint_tokens(&c, &directory, &[100], &session_key())
+        .await
+        .unwrap();
+
+    let (_, parsed) = c.transport().last_issue.lock().unwrap().take().unwrap();
+    assert_eq!(
+        parsed.epochs[0].token_key_id,
+        Some(directory.keys[0].token_key_id.clone()),
+        "the issuer refuses a key the account is not due only when the request names it"
+    );
+}
+
+#[tokio::test]
+async fn an_account_with_a_rate_class_mints_tokens_of_its_class_key() {
+    let c = client(FakeIssuer::classed(&[100, 101]));
+    let directory = c.token_keys().await.unwrap();
+
+    let minted = mint_tokens(&c, &directory, &[100, 101], &session_key())
+        .await
+        .expect("the refusal names the class key, and the second round mints under it");
+
+    assert_eq!(
+        minted.iter().map(|m| m.epoch).collect::<Vec<_>>(),
+        vec![100, 101]
+    );
+    for m in &minted {
+        let class_key = c.transport().class_keys[&m.epoch].public_key();
+        assert_eq!(m.tokens.len(), QUOTA as usize);
+        for t in &m.tokens {
+            class_key
+                .verify_token(t)
+                .expect("the exit reads the account's rate from the key that signed the token");
+        }
+    }
+    assert_eq!(
+        c.transport().issue_calls.load(Ordering::SeqCst),
+        2,
+        "one refused round under the default key, one served under the class key"
+    );
 }
 
 #[tokio::test]

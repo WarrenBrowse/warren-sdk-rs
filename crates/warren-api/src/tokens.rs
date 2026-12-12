@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 use crate::client::{ClientError, WarrenApiClient};
 use crate::dto::{
     DeviceId, DeviceRegistration, DeviceRevocation, DeviceRevocationV2, DeviceView,
-    TokenEpochRequest, TokenIssueRequest, TokenIssuerDirectory,
+    TokenEpochRequest, TokenIssueRequest, TokenIssuerDirectory, TokenIssuerKey,
 };
 use crate::route_admission::{CompositeServer, RouteAdmission};
 use crate::token_blinding::BlindingKey;
@@ -187,6 +187,34 @@ pub fn epoch_key(
         .iter()
         .find(|k| k.epoch == epoch)
         .ok_or(TokenClientError::MissingEpochKey { epoch })?;
+    validated_key(directory, entry)
+}
+
+/// The validated key of `epoch` whose id is `token_key_id`, among the default
+/// keys and the rate class keys, validated as [`epoch_key`] validates one.
+///
+/// # Errors
+/// As [`epoch_key`]; [`TokenClientError::MissingEpochKey`] when the epoch lists
+/// no key of that id.
+pub fn epoch_key_with_id(
+    directory: &TokenIssuerDirectory,
+    epoch: u64,
+    token_key_id: &str,
+) -> Result<IssuerPublicKey, TokenClientError> {
+    let entry = directory
+        .keys
+        .iter()
+        .chain(&directory.rate_class_keys)
+        .find(|k| k.epoch == epoch && k.token_key_id == token_key_id)
+        .ok_or(TokenClientError::MissingEpochKey { epoch })?;
+    validated_key(directory, entry)
+}
+
+fn validated_key(
+    directory: &TokenIssuerDirectory,
+    entry: &TokenIssuerKey,
+) -> Result<IssuerPublicKey, TokenClientError> {
+    let epoch = entry.epoch;
     let spki = BASE64URL_NOPAD
         .decode(entry.spki_b64.as_bytes())
         .map_err(|_| TokenClientError::BadDirectoryKey { epoch })?;
@@ -307,77 +335,102 @@ async fn mint_batches<T: HttpTransport>(
         CredentialClass::Session | CredentialClass::BrowserProxy => None,
     };
 
-    // Blind locally, per epoch, before anything leaves the device.
-    let mut per_epoch = Vec::with_capacity(epochs.len());
-    let mut request_epochs = Vec::with_capacity(epochs.len());
+    let mut keys = Vec::with_capacity(epochs.len());
     for &epoch in epochs {
-        let pk = epoch_key(directory, epoch)?;
-        let challenge =
-            TokenChallenge::for_epoch(&directory.issuer_name, &directory.context_label, epoch)?;
-        let mut blinded = Vec::with_capacity(quota);
-        let mut states = Vec::with_capacity(quota);
-        for index in 0..directory.quota_per_epoch {
-            let (req, state) = blind(&pk, &challenge, epoch, index)?;
-            blinded.push(BASE64URL_NOPAD.encode(&req));
-            states.push(state);
-        }
-        request_epochs.push(TokenEpochRequest { epoch, blinded });
-        per_epoch.push((epoch, pk, states));
+        keys.push((epoch, epoch_key(directory, epoch)?));
     }
 
-    let mut response = client
-        .issue_tokens_for(
-            class,
-            &TokenIssueRequest {
-                epochs: request_epochs,
-                device_id,
-            },
-        )
-        .await?;
-
-    // Finalize, matching response epochs by value (never by position).
-    let mut minted = Vec::with_capacity(per_epoch.len());
-    for (epoch, pk, states) in per_epoch {
-        let out = response
-            .epochs
-            .iter_mut()
-            .find(|e| e.epoch == epoch)
-            .ok_or(TokenClientError::BatchMismatch { epoch })?;
-        if !out.issued {
-            return Err(TokenClientError::EpochRefused {
+    let mut minted = Vec::with_capacity(epochs.len());
+    // The default key is the first guess. An account with a bandwidth rate
+    // class is told its class key instead, and the second round blinds under
+    // that one.
+    for round in 0..2 {
+        // Blind locally, per epoch, before anything leaves the device.
+        let mut per_epoch = Vec::with_capacity(keys.len());
+        let mut request_epochs = Vec::with_capacity(keys.len());
+        for (epoch, pk) in std::mem::take(&mut keys) {
+            let challenge =
+                TokenChallenge::for_epoch(&directory.issuer_name, &directory.context_label, epoch)?;
+            let mut blinded = Vec::with_capacity(quota);
+            let mut states = Vec::with_capacity(quota);
+            for index in 0..directory.quota_per_epoch {
+                let (req, state) = blind(&pk, &challenge, epoch, index)?;
+                blinded.push(BASE64URL_NOPAD.encode(&req));
+                states.push(state);
+            }
+            request_epochs.push(TokenEpochRequest {
                 epoch,
-                reason: out.reject_reason.clone(),
+                blinded,
+                token_key_id: Some(pk.key_id().to_hex()),
+            });
+            per_epoch.push((epoch, pk, states));
+        }
+
+        let mut response = client
+            .issue_tokens_for(
+                class,
+                &TokenIssueRequest {
+                    epochs: request_epochs,
+                    device_id,
+                },
+            )
+            .await?;
+
+        // Finalize, matching response epochs by value (never by position).
+        for (epoch, pk, states) in per_epoch {
+            let out = response
+                .epochs
+                .iter_mut()
+                .find(|e| e.epoch == epoch)
+                .ok_or(TokenClientError::BatchMismatch { epoch })?;
+            if !out.issued {
+                match (round, out.reject_reason.as_deref(), &out.token_key_id) {
+                    (0, Some(REJECT_RATE_CLASS), Some(due)) => {
+                        keys.push((epoch, epoch_key_with_id(directory, epoch, due)?));
+                        continue;
+                    }
+                    _ => {
+                        return Err(TokenClientError::EpochRefused {
+                            epoch,
+                            reason: out.reject_reason.clone(),
+                        });
+                    }
+                }
+            }
+            if out.blind_signatures.len() != states.len() {
+                return Err(TokenClientError::BatchMismatch { epoch });
+            }
+            let attribution_tags = match &attribution_key {
+                Some(key) => checked_attribution_tags(
+                    epoch,
+                    std::mem::take(&mut out.attribution_tags),
+                    out.blind_signatures.len(),
+                    key,
+                )?,
+                None => Vec::new(),
+            };
+            let mut tokens = Vec::with_capacity(states.len());
+            for (state, sig_b64) in states.into_iter().zip(&out.blind_signatures) {
+                let sig = BASE64URL_NOPAD
+                    .decode(sig_b64.as_bytes())
+                    .map_err(|_| TokenClientError::BatchMismatch { epoch })?;
+                let token = pk.finalize_token(state, &sig)?;
+                // Belt and braces: a token that does not verify under the key we
+                // requested it from must never enter the store.
+                pk.verify_token(&token)?;
+                tokens.push(token);
+            }
+            minted.push(MintedEpoch {
+                epoch,
+                tokens,
+                attribution_tags,
             });
         }
-        if out.blind_signatures.len() != states.len() {
-            return Err(TokenClientError::BatchMismatch { epoch });
+        if keys.is_empty() {
+            break;
         }
-        let attribution_tags = match &attribution_key {
-            Some(key) => checked_attribution_tags(
-                epoch,
-                std::mem::take(&mut out.attribution_tags),
-                out.blind_signatures.len(),
-                key,
-            )?,
-            None => Vec::new(),
-        };
-        let mut tokens = Vec::with_capacity(states.len());
-        for (state, sig_b64) in states.into_iter().zip(&out.blind_signatures) {
-            let sig = BASE64URL_NOPAD
-                .decode(sig_b64.as_bytes())
-                .map_err(|_| TokenClientError::BatchMismatch { epoch })?;
-            let token = pk.finalize_token(state, &sig)?;
-            // Belt and braces: a token that does not verify under the key we
-            // requested it from must never enter the store.
-            pk.verify_token(&token)?;
-            tokens.push(token);
-        }
-        minted.push(MintedEpoch {
-            epoch,
-            tokens,
-            attribution_tags,
-        });
     }
+    minted.sort_by_key(|m| epochs.iter().position(|&e| e == m.epoch));
     Ok(minted)
 }
 
@@ -613,6 +666,10 @@ const REJECT_ALREADY_ISSUED: &str = "already_issued";
 /// The issuer's reject code for an epoch no active subscription covers
 /// (`warren-api/src/handlers/token.rs::reject_reason`).
 const REJECT_NOT_SUBSCRIBED: &str = "not_subscribed";
+
+/// The issuer's reject code for a batch blinded under a key other than the
+/// account's bandwidth rate class key; the refusal names the due key.
+const REJECT_RATE_CLASS: &str = "rate_class";
 
 struct ManagerState {
     store: TokenStore,
