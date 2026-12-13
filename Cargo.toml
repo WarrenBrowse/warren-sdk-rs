@@ -108,8 +108,8 @@ warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", r
 # downstream consumer with no sibling checkout; local dev and CI override with
 # the `../warren-contract` sibling via the `[patch]` at the foot of this file.
 # Keep the rev in lockstep with `.warren-contract-version`.
-warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "120b823a6c66f800436737cb079338440294239c" }
-warren-discovery-core = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "120b823a6c66f800436737cb079338440294239c" }
+warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "1278841dc1ad4e98c5015e7bf9896352ea080a04" }
+warren-discovery-core = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "1278841dc1ad4e98c5015e7bf9896352ea080a04" }
 
 # Identity / crypto. Leaf RustCrypto and ecosystem crates, kept minimal
 # so each can be mapped 1:1 to the other language SDKs.

@@ -1280,12 +1280,16 @@ fn an_entry_that_does_not_rise_claims_nothing() {
 }
 
 #[test]
-fn an_environment_whose_anchors_are_not_provisioned_ships_none() {
+fn every_shipped_environment_follows_its_own_anchors() {
     use warren_contract::product::Environment;
 
     let store = || -> Arc<dyn AnchorStore> { Arc::new(InMemoryAnchorStore::default()) };
-    assert!(FollowedAnchors::shipped(Environment::Prod, store()).is_none());
-    assert!(FollowedAnchors::shipped(Environment::Beta, store()).is_some());
+    for environment in [Environment::Prod, Environment::Beta, Environment::Staging] {
+        assert!(
+            FollowedAnchors::shipped(environment, store()).is_some(),
+            "{environment:?}"
+        );
+    }
 }
 
 #[test]

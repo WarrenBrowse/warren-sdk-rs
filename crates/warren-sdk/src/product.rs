@@ -273,6 +273,8 @@ mod tests {
 
     const BETA_KEY: &str = "4c2c9253c426ae4db4cc88703f9ac802a020420c7fea6479c87af530ada72c3e";
     const BETA_ROOT: &str = "33cd9279ad06d1ee884235e763b876fa70598094944bdcfb82375bd9aaa67b08";
+    const PROD_KEY: &str = "f8712a9b80a663ba2a1f2fe37520346930745e4c4bcb69151d577f652e3cfc78";
+    const PROD_ROOT: &str = "b615ca773fef303678955afb2f92ea3aacbc0a6181a04a2eccea1c1759e7d0d1";
 
     #[test]
     fn each_channel_reads_the_anchors_of_its_own_environment() {
@@ -301,20 +303,31 @@ mod tests {
     }
 
     #[test]
-    fn a_prod_build_trusts_no_server_key_until_the_table_holds_one() {
-        let refusal = TrustAnchors::resolve(Channel::Prod, None, None)
-            .expect_err("prod has no server key in the table");
+    fn a_prod_build_pins_the_prod_sets_of_the_table() {
+        let anchors =
+            TrustAnchors::resolve(Channel::Prod, None, None).expect("prod is provisioned");
 
-        assert_eq!(refusal.environment, Environment::Prod);
-        assert_eq!(refusal.anchor, Anchor::ServerKey);
+        assert_eq!(anchors.server_pubkeys_hex, vec![PROD_KEY.to_owned()]);
+        assert_eq!(
+            anchors.multihop_root_pubkeys_hex,
+            vec![PROD_ROOT.to_owned()]
+        );
+        assert_eq!(anchors.composite_environment, Some(Environment::Prod));
     }
 
     #[test]
-    fn a_server_key_override_does_not_stand_in_for_a_missing_root() {
-        let refusal = TrustAnchors::resolve(Channel::Prod, Some(BETA_KEY), None)
-            .expect_err("prod has no multi-hop root in the table");
+    fn an_unprovisioned_anchor_is_refused_unless_an_override_supplies_it() {
+        let missing = UnprovisionedAnchor {
+            environment: Environment::Prod,
+            anchor: Anchor::MultihopRoot,
+        };
 
-        assert_eq!(refusal.anchor, Anchor::MultihopRoot);
+        assert_eq!(pins(None, Err(missing)), Err(missing));
+        assert_eq!(pins(Some(" "), Err(missing)), Err(missing));
+        assert_eq!(
+            pins(Some(BETA_ROOT), Err(missing)),
+            Ok(vec![BETA_ROOT.to_owned()])
+        );
     }
 
     #[test]
@@ -413,6 +426,11 @@ mod tests {
             anchors.multihop_root_pubkeys_hex,
             vec![BETA_ROOT.to_owned()]
         );
-        assert!(TrustAnchors::resolve(Channel::Prod, Some(""), None).is_err());
+        assert_eq!(
+            TrustAnchors::resolve(Channel::Prod, Some(""), None)
+                .expect("resolved")
+                .server_pubkeys_hex,
+            vec![PROD_KEY.to_owned()]
+        );
     }
 }
