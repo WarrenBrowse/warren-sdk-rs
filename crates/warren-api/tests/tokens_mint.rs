@@ -103,9 +103,20 @@ struct FakeIssuer {
     /// When set, the account is due its rate class key: a batch naming
     /// another key is refused `rate_class`, the refusal naming the due key.
     account_classed: bool,
+    /// When set, the batch an operator's device limit gives the account: a
+    /// batch of another size under the due key is refused `account_quota`.
+    account_quota: Option<u32>,
 }
 
 impl FakeIssuer {
+    /// The fake for an account an operator gave a device limit of its own.
+    fn device_limited(epochs: &[u64], quota: u32) -> Self {
+        Self {
+            account_quota: Some(quota),
+            ..Self::new(epochs)
+        }
+    }
+
     /// The fake for an account whose bandwidth class is exempt.
     fn classed(epochs: &[u64]) -> Self {
         let mut rng = StdRng::seed_from_u64(4343);
@@ -163,6 +174,7 @@ impl FakeIssuer {
             never_subscribed: Mutex::new(None),
             class_keys: HashMap::new(),
             account_classed: false,
+            account_quota: None,
         }
     }
 
@@ -317,14 +329,25 @@ impl HttpTransport for FakeIssuer {
                 Some(named) => {
                     let due = self.due_key(e.epoch);
                     let due_id = due.public_key().key_id().to_hex();
-                    if *named != due_id {
+                    let reject = if *named != due_id {
+                        Some("rate_class")
+                    } else if self
+                        .account_quota
+                        .is_some_and(|quota| e.blinded.len() != quota as usize)
+                    {
+                        Some("account_quota")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reject {
                         epochs.push(TokenEpochResponse {
                             epoch: e.epoch,
                             issued: false,
                             blind_signatures: Vec::new(),
                             token_key_id: Some(due_id),
-                            reject_reason: Some("rate_class".to_owned()),
+                            reject_reason: Some(reason.to_owned()),
                             attribution_tags: Vec::new(),
+                            quota: self.account_quota,
                         });
                         continue;
                     }
@@ -347,6 +370,7 @@ impl HttpTransport for FakeIssuer {
                     token_key_id: None,
                     reject_reason: Some("already_issued".to_owned()),
                     attribution_tags: Vec::new(),
+                    quota: None,
                 });
                 continue;
             }
@@ -358,6 +382,7 @@ impl HttpTransport for FakeIssuer {
                     token_key_id: None,
                     reject_reason: Some(self.refuse_reason.clone()),
                     attribution_tags: Vec::new(),
+                    quota: None,
                 });
                 continue;
             }
@@ -376,6 +401,7 @@ impl HttpTransport for FakeIssuer {
                 token_key_id: Some(sk.public_key().key_id().to_hex()),
                 reject_reason: None,
                 attribution_tags: Vec::new(),
+                quota: None,
             });
         }
         *self.last_issue.lock().unwrap() = Some((request.clone(), req));
@@ -505,6 +531,38 @@ async fn an_account_with_a_rate_class_mints_tokens_of_its_class_key() {
         2,
         "one refused round under the default key, one served under the class key"
     );
+}
+
+#[tokio::test]
+async fn an_account_with_a_device_limit_mints_the_batch_the_issuer_names() {
+    let quota = QUOTA + 3;
+    let c = client(FakeIssuer::device_limited(&[100, 101], quota));
+    let directory = c.token_keys().await.unwrap();
+
+    let minted = mint_tokens(&c, &directory, &[100, 101], &session_key())
+        .await
+        .expect("the refusal names the account's batch, and the second round blinds that many");
+
+    assert_eq!(
+        minted.iter().map(|m| m.tokens.len()).collect::<Vec<_>>(),
+        vec![quota as usize; 2],
+        "one token per device the operator allowed the account"
+    );
+    assert_eq!(c.transport().issue_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_batch_size_past_the_issuer_cap_is_refused_before_blinding() {
+    let c = client(FakeIssuer::device_limited(&[100], 65));
+    let directory = c.token_keys().await.unwrap();
+
+    let refused = mint_tokens(&c, &directory, &[100], &session_key()).await;
+
+    assert!(
+        matches!(refused, Err(TokenClientError::BatchMismatch { epoch: 100 })),
+        "an issuer's word cannot make the client blind an unbounded batch: {refused:?}"
+    );
+    assert_eq!(c.transport().issue_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

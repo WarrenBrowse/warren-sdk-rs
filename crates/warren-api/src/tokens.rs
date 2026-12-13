@@ -337,23 +337,27 @@ async fn mint_batches<T: HttpTransport>(
 
     let mut keys = Vec::with_capacity(epochs.len());
     for &epoch in epochs {
-        keys.push((epoch, epoch_key(directory, epoch)?));
+        keys.push((
+            epoch,
+            epoch_key(directory, epoch)?,
+            directory.quota_per_epoch,
+        ));
     }
 
     let mut minted = Vec::with_capacity(epochs.len());
-    // The default key is the first guess. An account with a bandwidth rate
-    // class is told its class key instead, and the second round blinds under
-    // that one.
+    // The default key and the directory's batch are the first guess. An
+    // account with a bandwidth rate class or an operator's device limit is
+    // told its key and its batch instead, and the second round blinds those.
     for round in 0..2 {
         // Blind locally, per epoch, before anything leaves the device.
         let mut per_epoch = Vec::with_capacity(keys.len());
         let mut request_epochs = Vec::with_capacity(keys.len());
-        for (epoch, pk) in std::mem::take(&mut keys) {
+        for (epoch, pk, batch) in std::mem::take(&mut keys) {
             let challenge =
                 TokenChallenge::for_epoch(&directory.issuer_name, &directory.context_label, epoch)?;
             let mut blinded = Vec::with_capacity(quota);
             let mut states = Vec::with_capacity(quota);
-            for index in 0..directory.quota_per_epoch {
+            for index in 0..batch {
                 let (req, state) = blind(&pk, &challenge, epoch, index)?;
                 blinded.push(BASE64URL_NOPAD.encode(&req));
                 states.push(state);
@@ -385,8 +389,12 @@ async fn mint_batches<T: HttpTransport>(
                 .ok_or(TokenClientError::BatchMismatch { epoch })?;
             if !out.issued {
                 match (round, out.reject_reason.as_deref(), &out.token_key_id) {
-                    (0, Some(REJECT_RATE_CLASS), Some(due)) => {
-                        keys.push((epoch, epoch_key_with_id(directory, epoch, due)?));
+                    (0, Some(REJECT_RATE_CLASS | REJECT_ACCOUNT_QUOTA), Some(due)) => {
+                        let batch = out.quota.unwrap_or(directory.quota_per_epoch);
+                        if batch == 0 || batch > MAX_ACCOUNT_BATCH {
+                            return Err(TokenClientError::BatchMismatch { epoch });
+                        }
+                        keys.push((epoch, epoch_key_with_id(directory, epoch, due)?, batch));
                         continue;
                     }
                     _ => {
@@ -670,6 +678,15 @@ const REJECT_NOT_SUBSCRIBED: &str = "not_subscribed";
 /// The issuer's reject code for a batch blinded under a key other than the
 /// account's bandwidth rate class key; the refusal names the due key.
 const REJECT_RATE_CLASS: &str = "rate_class";
+
+/// The issuer's reject code for a batch that is not the size an operator's
+/// device limit gives the account; the refusal names the due size.
+const REJECT_ACCOUNT_QUOTA: &str = "account_quota";
+
+/// The largest batch the client blinds on an issuer's word, so a hostile or
+/// broken answer cannot make it spend unbounded work on one epoch. It matches
+/// the issuer's own cap on a device limit.
+const MAX_ACCOUNT_BATCH: u32 = 64;
 
 struct ManagerState {
     store: TokenStore,

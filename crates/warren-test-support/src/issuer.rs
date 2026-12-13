@@ -394,6 +394,7 @@ impl FakeEntitlementIssuer {
                         token_key_id: None,
                         reject_reason: Some("not_subscribed".to_owned()),
                         attribution_tags: Vec::new(),
+                        quota: None,
                     };
                 }
                 let sk = self.keys.get(&e.epoch).expect("key for requested epoch");
@@ -415,6 +416,7 @@ impl FakeEntitlementIssuer {
                     attribution_tags: (0..e.blinded.len())
                         .map(|i| self.tag(e.epoch, u8::try_from(i).expect("small batch")))
                         .collect(),
+                    quota: None,
                 }
             })
             .collect();

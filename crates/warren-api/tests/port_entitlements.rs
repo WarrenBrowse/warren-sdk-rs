@@ -254,6 +254,7 @@ impl HttpTransport for FakeIssuer {
                         token_key_id: None,
                         reject_reason: Some("already_issued".to_owned()),
                         attribution_tags: Vec::new(),
+                        quota: None,
                     };
                 }
                 let sk = self.keys.get(&e.epoch).expect("key for requested epoch");
@@ -271,6 +272,7 @@ impl HttpTransport for FakeIssuer {
                     token_key_id: Some(sk.public_key().key_id().to_hex()),
                     reject_reason: None,
                     attribution_tags: self.tags(e.epoch, e.blinded.len(), call),
+                    quota: None,
                 }
             })
             .collect();
