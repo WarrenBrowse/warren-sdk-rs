@@ -195,6 +195,7 @@ mod tests {
             signed_at: 1_700_000_000,
             expires_at: 1_700_086_400,
             evicted: vec!["22".repeat(32)],
+            seal_rotations: Vec::new(),
         };
         let raw = serde_json::to_string(&sign_relay_list_v3(&list, &[&server]).unwrap()).unwrap();
 

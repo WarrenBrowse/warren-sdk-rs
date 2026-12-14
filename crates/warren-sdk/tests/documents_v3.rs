@@ -175,6 +175,7 @@ fn v3(signer: &SigningKey) -> String {
         signed_at,
         expires_at,
         evicted: Vec::new(),
+        seal_rotations: Vec::new(),
     };
     serde_json::to_string(&sign_relay_list_v3(&list, &[signer]).unwrap()).unwrap()
 }
@@ -264,6 +265,7 @@ async fn a_forged_v3_relay_list_is_an_error_and_v2_is_never_read() {
                 signed_at,
                 expires_at,
                 evicted: Vec::new(),
+                seal_rotations: Vec::new(),
             },
             &[&server],
         )
@@ -374,6 +376,7 @@ async fn a_stale_v3_relay_list_marks_nothing() {
         signed_at: signed_at - 7200,
         expires_at: signed_at - 3600,
         evicted: Vec::new(),
+        seal_rotations: Vec::new(),
     };
     let routes = Routes::default();
     routes

@@ -243,6 +243,7 @@ fn relay_list(generation: u64) -> RelayListV3 {
         signed_at: now() - 60,
         expires_at: now() + 3600,
         evicted: Vec::new(),
+        seal_rotations: Vec::new(),
     }
 }
 
