@@ -279,6 +279,9 @@ pub(crate) struct Roster {
     /// The signed directory's own generation: a directory republished
     /// without an evicted exit is adopted by it, whatever the list's version.
     pub directory_generation: u64,
+    /// The exits the signed list names as evicted: withdrawn in every shape
+    /// of the list, its expiry included.
+    pub evicted: Vec<warrenguard_wire::WarrenPubkey>,
 }
 
 impl Roster {
@@ -288,6 +291,18 @@ impl Roster {
             generation: self.generation,
             signed_at: self.signed_at,
         }
+    }
+
+    /// This roster's list judged over its directory, read `list_age` seconds
+    /// ago, past its signed expiry or not.
+    fn judge(&self, list_age: u64, expired: bool) -> ListJudge {
+        ListJudge::new(
+            self.directory.iter().map(|e| e.exit_ed25519_pubkey),
+            self.relays.iter().map(|r| (r.endpoint_id(), r.marks())),
+            list_age,
+            expired,
+        )
+        .with_evicted(&self.evicted)
     }
 }
 
@@ -650,12 +665,7 @@ impl PinnedConnector {
         let list_age = inner
             .roster_read
             .map_or(u64::MAX, |read| read.age_secs_at(self.read_now()));
-        Some(ListJudge::new(
-            roster.directory.iter().map(|e| e.exit_ed25519_pubkey),
-            roster.relays.iter().map(|r| (r.endpoint_id(), r.marks())),
-            list_age,
-            (self.unix_now)() >= roster.expires_at,
-        ))
+        Some(roster.judge(list_age, (self.unix_now)() >= roster.expires_at))
     }
 
     /// The exits of `pin` (any when `None`) that meet `need` under `judge`,

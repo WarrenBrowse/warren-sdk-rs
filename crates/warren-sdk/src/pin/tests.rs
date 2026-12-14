@@ -109,6 +109,7 @@ impl Served {
                     signed_at: crate::pin::next_signed_at(),
                     generation: 1,
                     directory_generation: 1,
+                    evicted: Vec::new(),
                     directory: vec![exit(1, "NL"), exit(2, "DE")],
                     relays: vec![
                         listed(1, nl_active).with_stale(nl_stale),
@@ -311,6 +312,7 @@ async fn a_strict_pin_is_dialled_when_the_list_withdrawing_it_has_expired() {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -368,6 +370,7 @@ async fn prefer_with_nothing_servable_anywhere_waits_like_strict() {
                     signed_at: crate::pin::next_signed_at(),
                     generation: 1,
                     directory_generation: 1,
+                    evicted: Vec::new(),
                     directory: vec![exit(1, "NL")],
                     relays: vec![listed(1, nl_active)],
                 })
@@ -408,6 +411,7 @@ async fn an_exit_that_cannot_resolve_names_is_skipped_without_a_host_resolver() 
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
                 directory: vec![no_dns, exit(2, "NL")],
                 relays: vec![listed(1, true), listed(2, true)],
             })
@@ -510,6 +514,7 @@ async fn a_failed_exit_goes_behind_a_live_one_of_the_pin_until_its_avoid_window_
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -548,6 +553,7 @@ async fn prefer_leaves_a_pinned_exit_for_its_own_country_first() {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -663,6 +669,7 @@ async fn blocked_rereads_cannot_keep_a_prefer_client_off_its_pin_past_the_lists_
                     signed_at: crate::pin::next_signed_at(),
                     generation: 1,
                     directory_generation: 1,
+                    evicted: Vec::new(),
                 })
             })
         })
@@ -711,6 +718,7 @@ async fn an_exit_convicted_of_forwarding_nothing_goes_behind_a_live_one() {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -756,6 +764,7 @@ fn counted_list() -> (RosterFetch, Arc<AtomicUsize>) {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -835,6 +844,32 @@ async fn a_session_the_exit_closed_for_a_drain_reads_the_list_before_the_redial(
     pinned.next_exit().await;
 
     assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn an_exit_the_list_names_as_evicted_is_not_servable_even_past_its_expiry() {
+    let roster = Roster {
+        expires_at: 0,
+        signed_at: 1,
+        generation: 1,
+        directory_generation: 1,
+        directory: vec![exit(1, "NL"), exit(2, "NL")],
+        relays: vec![listed(1, true), listed(2, true)],
+        evicted: vec![warrenguard_wire::WarrenPubkey::from_bytes([1; 32])],
+    };
+
+    let picked = servable(
+        &roster.directory,
+        Some(&nl()),
+        &roster.judge(0, true),
+        Need::Dial,
+    );
+
+    assert_eq!(
+        picked.iter().map(|e| e.exit_id[0]).collect::<Vec<_>>(),
+        vec![2],
+        "an evicted exit must never be dialled, whatever the list's age"
+    );
 }
 
 #[test]
@@ -1150,6 +1185,7 @@ fn the_same_stale_list(signed_at: u64) -> RosterFetch {
                 signed_at,
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     })
@@ -1240,6 +1276,7 @@ async fn a_known_fresh_exit_of_the_pin_is_dialled_before_one_whose_mark_is_not_b
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -1275,6 +1312,7 @@ async fn two_signatures_served_in_turn_do_not_renew_a_stale_mark() {
                 signed_at,
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -1321,6 +1359,7 @@ fn nl_read_as(first: (bool, u64, u64), later: (bool, u64, u64)) -> RosterFetch {
                 signed_at,
                 generation,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     })
@@ -1390,6 +1429,7 @@ fn list_carrying(listed: &'static [u8], failing_after_first: bool) -> RosterFetc
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     })
@@ -1472,6 +1512,7 @@ async fn a_held_list_past_its_expiry_still_withdraws_an_exit_it_dropped() {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -1516,6 +1557,7 @@ async fn a_republished_directory_is_adopted_though_the_list_is_not_newer() {
                 signed_at: 1_000,
                 generation: 1,
                 directory_generation,
+                evicted: Vec::new(),
             })
         })
     });
@@ -1562,6 +1604,7 @@ async fn automatic_selection_leaves_out_an_exit_without_a_suite_at_or_above_the_
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });
@@ -1601,6 +1644,7 @@ async fn a_signed_seal_floor_raised_after_the_connector_is_built_reaches_its_nex
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             })
         })
     });

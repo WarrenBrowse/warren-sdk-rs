@@ -116,6 +116,12 @@ impl ExitSelector {
         self.relays.relays()
     }
 
+    /// The exits the underlying signed list names as evicted.
+    #[must_use]
+    pub fn evicted(&self) -> &[warrenguard_wire::WarrenPubkey] {
+        self.relays.evicted()
+    }
+
     /// Deterministically selects the first matching relay. A relay weighted
     /// to zero is parked and never returned, here as on the weighted paths.
     ///
@@ -609,5 +615,15 @@ mod tests {
             city: "kassel".to_owned(),
         });
         assert!(sel.select(&q).is_ok());
+    }
+
+    #[test]
+    fn an_exit_the_signed_list_names_as_evicted_is_never_selected() {
+        let list = RelayList::new(vec![in_country(1, 100, "DE"), in_country(2, 100, "FR")])
+            .with_evicted(vec![warrenguard_wire::WarrenPubkey::from_bytes([1; 32])]);
+        let sel = ExitSelector::read_at(list, crate::ListRead::now());
+
+        assert!(sel.select(&ExitQuery::country("de")).is_err());
+        assert!(sel.select(&ExitQuery::country("fr")).is_ok());
     }
 }

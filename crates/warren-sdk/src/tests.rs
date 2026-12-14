@@ -6165,6 +6165,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -6294,6 +6295,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         })
@@ -6415,6 +6417,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -6473,6 +6476,7 @@ mod pinned_proxy {
             signed_at: crate::pin::next_signed_at(),
             generation: 1,
             directory_generation: 1,
+            evicted: Vec::new(),
         };
         let fetch: crate::pin::RosterFetch = std::sync::Arc::new(move || {
             let roster = roster.clone();
@@ -6569,6 +6573,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         })
@@ -6684,6 +6689,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move {
                 if slow {
@@ -6748,6 +6754,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -6839,6 +6846,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -6914,6 +6922,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move {
                 if slow {
@@ -6971,6 +6980,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -7051,6 +7061,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move {
                 if !first {
@@ -7172,6 +7183,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         });
@@ -7262,6 +7274,7 @@ mod pinned_proxy {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         })
@@ -7861,6 +7874,7 @@ mod no_wallet_without_a_token {
                 signed_at: crate::pin::next_signed_at(),
                 generation: 1,
                 directory_generation: 1,
+                evicted: Vec::new(),
             };
             Box::pin(async move { Ok(roster) })
         });

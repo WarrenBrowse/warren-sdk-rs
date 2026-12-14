@@ -243,6 +243,7 @@ impl Relay {
 #[derive(Debug, Clone, Default)]
 pub struct RelayList {
     relays: Vec<Relay>,
+    evicted: Vec<warrenguard_wire::WarrenPubkey>,
 }
 
 impl RelayList {
@@ -263,12 +264,31 @@ impl RelayList {
             list_age_secs,
             false,
         )
+        .with_evicted(&self.evicted)
+    }
+
+    /// This list carrying the exits its signed source names as evicted: the
+    /// judge withdraws them in every shape of the list, and they leave the
+    /// fleet over which the fresh share is counted.
+    #[must_use]
+    pub fn with_evicted(mut self, evicted: Vec<warrenguard_wire::WarrenPubkey>) -> Self {
+        self.evicted = evicted;
+        self
+    }
+
+    /// The exits the signed list names as evicted.
+    #[must_use]
+    pub fn evicted(&self) -> &[warrenguard_wire::WarrenPubkey] {
+        &self.evicted
     }
 
     /// Builds a list from a vector of relays.
     #[must_use]
     pub fn new(relays: Vec<Relay>) -> Self {
-        Self { relays }
+        Self {
+            relays,
+            evicted: Vec::new(),
+        }
     }
 
     /// Immutable slice of relays.

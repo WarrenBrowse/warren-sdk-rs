@@ -5616,6 +5616,7 @@ dependencies = [
  "thiserror 2.0.21",
  "warren-discovery-core",
  "warren-identity",
+ "warrenguard-wire",
 ]
 
 [[package]]

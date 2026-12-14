@@ -73,7 +73,8 @@ impl From<warren_discovery_core::VerifiedRelayList> for VerifiedRelayList {
 
 fn project(v: warren_discovery_core::VerifiedRelayList) -> VerifiedRelayList {
     VerifiedRelayList {
-        relays: RelayList::new(v.relays.relays().iter().map(relay_from_warren).collect()),
+        relays: RelayList::new(v.relays.relays().iter().map(relay_from_warren).collect())
+            .with_evicted(v.evicted),
         generation: v.generation,
         signed_at: v.signed_at,
         expires_at: v.expires_at,
@@ -193,6 +194,7 @@ mod tests {
             generation: 4,
             signed_at: 1_700_000_000,
             expires_at: 1_700_086_400,
+            evicted: vec!["22".repeat(32)],
         };
         let raw = serde_json::to_string(&sign_relay_list_v3(&list, &[&server]).unwrap()).unwrap();
 
@@ -206,6 +208,11 @@ mod tests {
         assert_eq!(relays.len(), 1);
         assert_eq!(relays[0].endpoint_id()[0], 0x11);
         assert_eq!(relays[0].port_forward(), Some(true));
+        assert_eq!(
+            verified.relays.evicted(),
+            [warrenguard_wire::WarrenPubkey::from_bytes([0x22; 32])],
+            "an exit the signed list names as evicted must reach the judge of the flat list"
+        );
     }
 
     #[test]

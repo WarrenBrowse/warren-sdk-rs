@@ -2353,6 +2353,7 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                     directory: directory.exits,
                     directory_generation: directory.generation,
                     relays: exits.relays().to_vec(),
+                    evicted: exits.evicted().to_vec(),
                     expires_at,
                     signed_at,
                     generation,
