@@ -684,6 +684,7 @@ impl WarrenClientBuilder {
             multihop_generation_store: self.multihop_generation_store,
             server_key_store: self.server_key_store,
             rtt_cache: Arc::new(Mutex::new(RttCache::new())),
+            seal_rotations: Mutex::default(),
             stand_aside_api_base,
             #[cfg(test)]
             drain_fraction: None,
@@ -752,6 +753,9 @@ pub struct WarrenClient<T> {
     /// populate it. Empty until the first connect, so selection is
     /// weight-only until real measurements accumulate.
     pub(crate) rtt_cache: Arc<Mutex<RttCache>>,
+    /// The seal rotation statements of the latest relay list this client
+    /// verified, applied to every multihop directory it reads after it.
+    pub(crate) seal_rotations: Mutex<Vec<Vec<u8>>>,
     /// The API base a supervised proxy checks the host route against, when it
     /// was built to stand aside behind a system Warren tunnel.
     pub(crate) stand_aside_api_base: Option<String>,
@@ -998,6 +1002,9 @@ impl<T: HttpTransport> WarrenClient<T> {
         let floor = self.generation_store.load_floor();
         accept_relay_list(verified.expires_at, verified.generation, floor)?;
         self.generation_store.store_floor(verified.generation);
+        if let Ok(mut held) = self.seal_rotations.lock() {
+            *held = verified.relays.seal_rotations().to_vec();
+        }
         if !legacy && let Some(anchors) = self.api.followed_anchors() {
             // The stack signs under the composite server anchor: its route
             // KEM key is held to that anchor's envelope from now on.
@@ -1102,6 +1109,10 @@ impl<T: HttpTransport> WarrenClient<T> {
     /// exit's Ed25519 identity should additionally be cross-checked against
     /// [`Self::fetch_exits`] before use.
     ///
+    /// An exit carries the seal keys it certified with its node key when the
+    /// latest relay list [`Self::fetch_exits`] verified serves a valid
+    /// statement for it, and the keys the directory names otherwise.
+    ///
     /// # Errors
     ///
     /// [`SdkError::Api`] on fetch failure, [`SdkError::NoMultihopDirectory`] if
@@ -1134,7 +1145,7 @@ impl<T: HttpTransport> WarrenClient<T> {
     pub async fn fetch_multihop_directory_full(
         &self,
     ) -> Result<warren_discovery::VerifiedDirectory, SdkError> {
-        let (verified, legacy) = match self.fetch_multihop_directory_v3().await? {
+        let (mut verified, legacy) = match self.fetch_multihop_directory_v3().await? {
             Some(verified) => (verified, false),
             None => (self.fetch_multihop_directory_v2().await?, true),
         };
@@ -1170,6 +1181,16 @@ impl<T: HttpTransport> WarrenClient<T> {
                     )
                 }),
         );
+        // Before any `via_entry`, which replaces the identity a statement is
+        // verified against. The window is judged on the API-corrected clock,
+        // the time the exit erases its keys by.
+        if let Ok(statements) = self.seal_rotations.lock() {
+            warren_discovery::apply_seal_rotations(
+                &mut verified.exits,
+                &statements,
+                self.api.server_clock().now(),
+            );
+        }
         Ok(verified)
     }
 

@@ -74,7 +74,8 @@ impl From<warren_discovery_core::VerifiedRelayList> for VerifiedRelayList {
 fn project(v: warren_discovery_core::VerifiedRelayList) -> VerifiedRelayList {
     VerifiedRelayList {
         relays: RelayList::new(v.relays.relays().iter().map(relay_from_warren).collect())
-            .with_evicted(v.evicted),
+            .with_evicted(v.evicted)
+            .with_seal_rotations(v.seal_rotations),
         generation: v.generation,
         signed_at: v.signed_at,
         expires_at: v.expires_at,
@@ -195,7 +196,7 @@ mod tests {
             signed_at: 1_700_000_000,
             expires_at: 1_700_086_400,
             evicted: vec!["22".repeat(32)],
-            seal_rotations: Vec::new(),
+            seal_rotations: vec!["0a0b".to_owned()],
         };
         let raw = serde_json::to_string(&sign_relay_list_v3(&list, &[&server]).unwrap()).unwrap();
 
@@ -213,6 +214,11 @@ mod tests {
             verified.relays.evicted(),
             [warrenguard_wire::WarrenPubkey::from_bytes([0x22; 32])],
             "an exit the signed list names as evicted must reach the judge of the flat list"
+        );
+        assert_eq!(
+            verified.relays.seal_rotations(),
+            [vec![0x0a, 0x0b]],
+            "the statements the signed list serves must reach the client that seals to them"
         );
     }
 

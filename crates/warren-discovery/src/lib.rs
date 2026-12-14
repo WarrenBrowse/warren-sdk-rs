@@ -39,6 +39,9 @@ pub use signed::{
 /// The signed client floor a `/v3` directory carries
 /// ([`VerifiedDirectory::client_floor`]).
 pub use warren_discovery_core::ClientFloorV3;
+/// The contract's rule for sealing to the keys an exit certifies with its
+/// node key, applied to the exits of a verified directory.
+pub use warren_discovery_core::apply_seal_rotations;
 /// Wire identity types (ExitId, WarrenPubkey) for building test fixtures.
 pub use warren_discovery_core::warren_types;
 /// The contract's rule for whether a selection may dial a listed exit.

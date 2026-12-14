@@ -244,6 +244,7 @@ impl Relay {
 pub struct RelayList {
     relays: Vec<Relay>,
     evicted: Vec<warrenguard_wire::WarrenPubkey>,
+    seal_rotations: Vec<Vec<u8>>,
 }
 
 impl RelayList {
@@ -282,12 +283,29 @@ impl RelayList {
         &self.evicted
     }
 
+    /// This list carrying the seal rotation statements its signed source
+    /// serves, still unverified: each is checked against the identity the
+    /// signed multihop directory names for its exit
+    /// (`warren_discovery_core::apply_seal_rotations`).
+    #[must_use]
+    pub fn with_seal_rotations(mut self, seal_rotations: Vec<Vec<u8>>) -> Self {
+        self.seal_rotations = seal_rotations;
+        self
+    }
+
+    /// The seal rotation statements the signed list serves.
+    #[must_use]
+    pub fn seal_rotations(&self) -> &[Vec<u8>] {
+        &self.seal_rotations
+    }
+
     /// Builds a list from a vector of relays.
     #[must_use]
     pub fn new(relays: Vec<Relay>) -> Self {
         Self {
             relays,
             evicted: Vec::new(),
+            seal_rotations: Vec::new(),
         }
     }
 

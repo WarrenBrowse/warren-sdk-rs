@@ -1,0 +1,282 @@
+//! A multihop session seals to the keys an exit drew at random and certified
+//! with its node key once the latest verified relay list carries that
+//! statement, and to the keys the signed directory names otherwise.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use ed25519_dalek::{Signer, SigningKey as LegacyKey};
+use warren_contract::v3_read::FollowedAnchor;
+use warren_discovery_core::suite_types::{
+    AnchorKey, HolderSeed, KemSuite, KeyClass, KeyPurpose, PolicyRow, SigAlg, SigPolicy,
+    SigningKey, TrustAnchor, TypedKey,
+};
+use warren_discovery_core::{NodeEntry, RelayListV3, sign_multihop_directory, sign_relay_list_v3};
+use warren_sdk::WarrenClient;
+use warren_sdk::api::{
+    FollowedAnchors, HttpRequest, HttpResponse, HttpTransport, InMemoryAnchorStore, TransportError,
+};
+use warren_sdk::discovery::VerifiedExit;
+use warren_sdk::identity::WarrenIdentity;
+use warren_test_support::MultihopExitKeys;
+use warren_transport::SessionAdmission;
+use warrenguard_multihop::seal_rotation::{SealRotationStatement, SignedSealRotation};
+use warrenguard_multihop::{
+    ExitDescriptorSigned, ExitId, RelayDescriptorSigned, exit_descriptor_signing_payload,
+    relay_descriptor_signing_payload, sign_node_attestation, sign_operational_cert,
+};
+
+const BASE: &str = "https://api.example.test";
+
+/// The seal key the signed directory names for the exit. The fake exit holds
+/// no secret for it, so a setup sealed to it never opens.
+const DIRECTORY_KEY: [u8; 32] = [0x5a; 32];
+
+/// Answers each path from a table that a test may change between reads,
+/// `404` for any other.
+#[derive(Clone, Default)]
+struct Routes(Arc<Mutex<HashMap<String, String>>>);
+
+impl Routes {
+    fn serve(&self, path: &str, body: String) {
+        self.0.lock().unwrap().insert(path.to_owned(), body);
+    }
+}
+
+impl HttpTransport for Routes {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let path = request.url.strip_prefix(BASE).unwrap_or(&request.url);
+        Ok(match self.0.lock().unwrap().get(path) {
+            Some(body) => HttpResponse::new(200, body.clone().into_bytes()),
+            None => HttpResponse::new(404, b"not found".to_vec()),
+        })
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn row() -> PolicyRow {
+    PolicyRow::new(
+        SigPolicy::Hybrid,
+        vec![SigAlg::ANCHOR],
+        vec![SigAlg::ANCHOR],
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+struct Fleet {
+    root_legacy: LegacyKey,
+    op_legacy: LegacyKey,
+    server_legacy: LegacyKey,
+    server: SigningKey,
+}
+
+impl Fleet {
+    fn new() -> Self {
+        Self {
+            root_legacy: LegacyKey::from_bytes(&[1; 32]),
+            op_legacy: LegacyKey::from_bytes(&[2; 32]),
+            server_legacy: LegacyKey::from_bytes(&[3; 32]),
+            server: SigningKey::derive(
+                &HolderSeed::from_bytes([4; 32]),
+                KeyClass::new("server").unwrap(),
+                SigAlg::ANCHOR,
+                KeyPurpose::Objects,
+            )
+            .unwrap(),
+        }
+    }
+
+    /// The `/v2` directory naming the fake exit at `addr` with
+    /// [`DIRECTORY_KEY`] as its seal key.
+    fn directory(&self, addr: SocketAddr, keys: &MultihopExitKeys) -> String {
+        let op = &self.op_legacy;
+        let node_id = keys.exit_id;
+        let exit_id = ExitId::from_bytes(node_id);
+        let node = NodeEntry {
+            relay: RelayDescriptorSigned {
+                relay_id: node_id,
+                relay_ed25519_pubkey: keys.ed25519_pubkey,
+                endpoint: addr,
+                endpoint_v6: None,
+                cover_domain: None,
+                tcp_fallback: false,
+                signature: op
+                    .sign(&relay_descriptor_signing_payload(
+                        &node_id,
+                        &keys.ed25519_pubkey,
+                    ))
+                    .to_bytes(),
+            },
+            exit: ExitDescriptorSigned {
+                exit_id,
+                exit_ed25519_pubkey: keys.ed25519_pubkey,
+                exit_x25519_multihop_pubkey: DIRECTORY_KEY,
+                endpoint: Some(addr),
+                cover_domain: None,
+                signature: op
+                    .sign(&exit_descriptor_signing_payload(exit_id, &DIRECTORY_KEY))
+                    .to_bytes(),
+                dns_disabled: false,
+                exit_mlkem768_pubkey: None,
+            },
+            country: "RO".to_owned(),
+            city: "City".to_owned(),
+            asn: 100,
+            weight: 100,
+            attestation_hex: hex::encode(sign_node_attestation(
+                op,
+                &node_id,
+                &keys.ed25519_pubkey,
+                100,
+                "RO",
+            )),
+            edge_cert_sha256: None,
+        };
+        let cert = sign_operational_cert(&self.root_legacy, &op.verifying_key());
+        let signed = sign_multihop_directory(
+            vec![node],
+            &self.server_legacy,
+            &op.verifying_key(),
+            &cert,
+            3,
+            now() - 60,
+            now() + 3600,
+        )
+        .expect("the directory signs");
+        serde_json::to_string(&signed).unwrap()
+    }
+
+    /// The `/v3` relay list of `generation`, carrying `seal_rotations`.
+    fn relay_list(&self, generation: u64, seal_rotations: Vec<String>) -> String {
+        let list = RelayListV3 {
+            nodes: Vec::new(),
+            generation,
+            signed_at: now() - 60,
+            expires_at: now() + 3600,
+            evicted: Vec::new(),
+            seal_rotations,
+        };
+        serde_json::to_string(&sign_relay_list_v3(&list, &[&self.server]).unwrap()).unwrap()
+    }
+
+    /// A client following the server anchor, which reads the relay list
+    /// from `/v3` and the directory from `/v2`.
+    fn client(&self, routes: &Routes) -> WarrenClient<Routes> {
+        let (identity, _mnemonic) = WarrenIdentity::generate();
+        let anchors = FollowedAnchors::new(
+            FollowedAnchor::new(
+                TrustAnchor::new(
+                    b"warren/test/server".to_vec(),
+                    1,
+                    vec![AnchorKey {
+                        key: self.server.public_key().clone(),
+                        purpose: KeyPurpose::Objects,
+                    }],
+                ),
+                row(),
+                row(),
+            ),
+            None,
+            Arc::new(InMemoryAnchorStore::default()),
+        );
+        WarrenClient::builder()
+            .identity(identity)
+            .api_base(BASE)
+            .followed_anchors(anchors)
+            .server_pubkey_pin(hex::encode(self.server_legacy.verifying_key().as_bytes()))
+            .multihop_root_pubkey_pin(hex::encode(self.root_legacy.verifying_key().as_bytes()))
+            // The fake exit publishes no post-quantum key and admits the
+            // wallet-signed request only.
+            .min_suite(warren_transport::KemSuite::Dhkem)
+            .session_admission(SessionAdmission::TokensOrWallet)
+            .build_with_transport(routes.clone())
+            .expect("build")
+    }
+}
+
+/// The statement in which the exit's node key certifies the seal key the
+/// fake exit actually holds, as the API serves it.
+fn certifying(node_key: &LegacyKey, keys: &MultihopExitKeys) -> String {
+    let statement = SealRotationStatement {
+        node_id: keys.exit_id,
+        seal_keys: vec![TypedKey {
+            id: KemSuite::FROZEN_CLASSICAL.id(),
+            public_key: keys.x25519_pubkey.to_vec(),
+        }],
+        not_before: now() - 60,
+        not_after: now() + 3600,
+    };
+    hex::encode(SignedSealRotation::sign(statement, node_key).to_bytes())
+}
+
+async fn directory_exit(client: &WarrenClient<Routes>, keys: &MultihopExitKeys) -> VerifiedExit {
+    client
+        .fetch_multihop_directory()
+        .await
+        .expect("the directory")
+        .into_iter()
+        .find(|exit| exit.exit_id == keys.exit_id)
+        .expect("the directory names the fake exit")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_seals_to_the_key_the_exit_certified_in_the_relay_list() {
+    let fleet = Fleet::new();
+    let node_key = LegacyKey::from_bytes(&[9; 32]);
+    let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(node_key.clone()).await;
+    let routes = Routes::default();
+    routes.serve("/v2/multihop/directory", fleet.directory(addr, &keys));
+    routes.serve(
+        "/v3/exits",
+        fleet.relay_list(7, vec![certifying(&node_key, &keys)]),
+    );
+    let client = fleet.client(&routes);
+
+    client.fetch_exits().await.expect("the /v3 relay list");
+    let exit = directory_exit(&client, &keys).await;
+    let sink = client
+        .connect_multihop(&exit)
+        .await
+        .expect("the exit opens a setup sealed to the key it certified");
+
+    assert_eq!(exit.exit_x25519_multihop_pubkey, keys.x25519_pubkey);
+    assert_eq!(sink.session().assigned_ipv4(), Ipv4Addr::new(10, 66, 0, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_relay_list_without_the_statement_returns_the_exit_to_its_directory_key() {
+    let fleet = Fleet::new();
+    let node_key = LegacyKey::from_bytes(&[9; 32]);
+    let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(node_key.clone()).await;
+    let routes = Routes::default();
+    routes.serve("/v2/multihop/directory", fleet.directory(addr, &keys));
+    routes.serve(
+        "/v3/exits",
+        fleet.relay_list(7, vec![certifying(&node_key, &keys)]),
+    );
+    let client = fleet.client(&routes);
+    client
+        .fetch_exits()
+        .await
+        .expect("the first /v3 relay list");
+    routes.serve("/v3/exits", fleet.relay_list(8, Vec::new()));
+
+    client
+        .fetch_exits()
+        .await
+        .expect("the later /v3 relay list");
+    let exit = directory_exit(&client, &keys).await;
+
+    assert_eq!(
+        exit.exit_x25519_multihop_pubkey, DIRECTORY_KEY,
+        "only the latest verified relay list speaks for the exit's seal keys"
+    );
+}
