@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # CI clones the siblings at the .version files and [patch]es to them, so
       # a Cargo.toml git rev that diverges from its .version file would ship a
       # declared dependency nobody tested. Fail closed on any mismatch.
@@ -63,7 +63,7 @@ jobs:
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -76,11 +76,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - run: cargo doc --locked --no-deps --workspace
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -93,14 +93,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Siblings present so the offline `cargo metadata --no-deps` dependency-
       # direction assertion resolves the patched path deps; the grep rules need
       # no siblings and run regardless.
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - name: single-home twin detector
         run: bash scripts/ci/anti-refrag.sh
 
@@ -120,7 +120,7 @@ jobs:
           - name: macos
             runner: [self-hosted, macOS, ARM64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
@@ -129,7 +129,7 @@ jobs:
       # other job's toolchain. The script installs the rust-toolchain.toml
       # toolchain and exports it to every later step instead
       # (scripts/ci/rust_toolchain.sh).
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         if: runner.os != 'macOS'
         with:
           components: clippy
@@ -167,7 +167,7 @@ jobs:
       # The test binaries read the golden vectors submodule (warren-vectors)
       # at runtime, so this job checks it out; VECTORS_TOKEN grants read
       # access to it.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
           token: ${{ secrets.VECTORS_TOKEN }}
@@ -179,18 +179,18 @@ jobs:
       # other job's toolchain. The script installs the rust-toolchain.toml
       # toolchain and exports it to every later step instead
       # (scripts/ci/rust_toolchain.sh).
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         if: runner.os != 'macOS'
       - name: Rust toolchain (rust-toolchain.toml, never the shared default)
         if: runner.os == 'macOS'
         run: bash scripts/ci/rust_toolchain.sh .
       # Hosted leg only: the header says why never on the macOS runners.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: runner.environment == 'github-hosted'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-nextest
       # Two different retries, because they cover two different failures.
@@ -226,9 +226,9 @@ jobs:
         shell: bash
     steps:
       - run: git config --global core.longpaths true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: bash scripts/ci/windows/watchdog.sh bash scripts/ci/windows/windows-ci.sh prepare
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: bash scripts/ci/windows/watchdog.sh bash scripts/ci/windows/windows-ci.sh clippy
@@ -243,7 +243,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: runner-retry classifier tests
         run: bash scripts/ci/test-run-with-runner-retry.sh
       - name: Windows lint commit gate tests
@@ -265,11 +265,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       # Build the cdylib and generate foreign bindings from it. This fails if the
       # uniffi scaffolding or any exported type/function regresses. --no-format
       # avoids a dependency on ktlint/swiftformat on the runner.
@@ -320,15 +320,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Install and run directly rather than the container action: one
       # prebuilt binary, no image pull.
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - name: install cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-deny
       # cargo-deny evaluates the default feature set: a dependency reachable
@@ -357,25 +357,25 @@ jobs:
     timeout-minutes: 30
     steps:
       # Coverage runs the test suite, which reads the golden vectors submodule.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
           token: ${{ secrets.VECTORS_TOKEN }}
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-llvm-cov
       - name: install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-nextest
       - name: measure coverage
@@ -403,11 +403,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/checkout-engine
         with:
           token: ${{ secrets.ENGINE_TOKEN }}
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       # One thread, and no absolute packets-per-second floor here: hosted
       # runners are shared VMs whose speed varies from run to run, so the
       # datapath case asserts ratios between its own measurements instead. The design's
