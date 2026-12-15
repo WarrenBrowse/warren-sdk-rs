@@ -644,6 +644,10 @@ pub(crate) struct DialAuth {
     /// supervisor dialing on its own copy reads the directory the client
     /// verified last.
     pub(crate) node_identities: warren_transport::NodeIdentityBook,
+    /// The seal keys each exit certifies, as the relay list and the directory
+    /// the client verified last name them. Shared by every clone, like
+    /// `node_identities`.
+    pub(crate) seal_keys: crate::seal_keys::SealKeyBook,
 }
 
 impl DialAuth {
@@ -660,7 +664,22 @@ impl DialAuth {
             // The in-process fake exits publish no ML-KEM key.
             floors: compiled_floors(warren_transport::KemSuite::Dhkem),
             node_identities: warren_transport::NodeIdentityBook::default(),
+            seal_keys: crate::seal_keys::SealKeyBook::default(),
         }
+    }
+
+    /// `exit` sealed to the keys its exit certifies now
+    /// ([`crate::seal_keys::SealKeyBook::sealed`]), the window judged on the
+    /// clock the setup is dated with.
+    pub(crate) fn sealed(
+        &self,
+        exit: &warren_discovery::VerifiedExit,
+    ) -> warren_discovery::VerifiedExit {
+        let now = self
+            .setup_clock
+            .as_ref()
+            .map_or_else(now_unix_secs, |clock| clock());
+        self.seal_keys.sealed(exit, now)
     }
 
     /// The seal floor a dial of this client starts at now.

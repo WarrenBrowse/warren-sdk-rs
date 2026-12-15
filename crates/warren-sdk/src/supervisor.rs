@@ -3123,7 +3123,9 @@ fn is_local(address: std::net::IpAddr) -> bool {
 
 /// Opens a sealed multihop tunnel to `exit` and packages it with the netstack
 /// addressing derived from its fresh `IpAssign`. The (re)connect step shared by
-/// the supervised single-exit and failover datapaths.
+/// the supervised single-exit and failover datapaths. The setup is sealed to
+/// the keys the exit certifies at this dial (`DialAuth::sealed`), so a
+/// redial follows the exit's seal rotation.
 pub(crate) async fn establish_multihop(
     auth: crate::session_tokens::DialAuth,
     exit: &VerifiedExit,
@@ -3132,6 +3134,7 @@ pub(crate) async fn establish_multihop(
     transport_config: Option<std::sync::Arc<warren_transport::TransportConfig>>,
     rtt_cache: std::sync::Arc<std::sync::Mutex<warren_discovery::RttCache>>,
 ) -> Result<EstablishedTunnel<MultihopPacketSink>, SdkError> {
+    let exit = &auth.sealed(exit);
     let tunnel = userland_multihop_dial(
         DialNesting::system(),
         auth.tunnel_to(exit.exit_id).await,
@@ -3195,6 +3198,7 @@ pub(crate) async fn establish_multihop_with_bypass(
     rtt_cache: std::sync::Arc<std::sync::Mutex<warren_discovery::RttCache>>,
     socket_bypass: Option<warren_transport::SocketBypass>,
 ) -> Result<EstablishedTunnel<MultihopPacketSink>, SdkError> {
+    let exit = &auth.sealed(exit);
     let tunnel = multihop_dial(
         auth.tunnel_to(exit.exit_id).await,
         exit,

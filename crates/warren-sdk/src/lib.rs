@@ -106,6 +106,7 @@ mod portfollow;
 pub mod product;
 mod proxy;
 mod rotation;
+mod seal_keys;
 mod session_tokens;
 pub mod socks_egress;
 mod store;

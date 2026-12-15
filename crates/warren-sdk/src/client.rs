@@ -671,6 +671,7 @@ impl WarrenClientBuilder {
                 ),
                 floors: crate::session_tokens::compiled_floors(self.min_suite),
                 node_identities: warren_transport::NodeIdentityBook::default(),
+                seal_keys: crate::seal_keys::SealKeyBook::default(),
             },
             server_pubkey_pins: pins,
             multihop_root_pubkey_pins: self.multihop_root_pubkey_pins,
@@ -684,7 +685,6 @@ impl WarrenClientBuilder {
             multihop_generation_store: self.multihop_generation_store,
             server_key_store: self.server_key_store,
             rtt_cache: Arc::new(Mutex::new(RttCache::new())),
-            seal_rotations: Mutex::default(),
             stand_aside_api_base,
             #[cfg(test)]
             drain_fraction: None,
@@ -753,9 +753,6 @@ pub struct WarrenClient<T> {
     /// populate it. Empty until the first connect, so selection is
     /// weight-only until real measurements accumulate.
     pub(crate) rtt_cache: Arc<Mutex<RttCache>>,
-    /// The seal rotation statements of the latest relay list this client
-    /// verified, applied to every multihop directory it reads after it.
-    pub(crate) seal_rotations: Mutex<Vec<Vec<u8>>>,
     /// The API base a supervised proxy checks the host route against, when it
     /// was built to stand aside behind a system Warren tunnel.
     pub(crate) stand_aside_api_base: Option<String>,
@@ -1002,9 +999,9 @@ impl<T: HttpTransport> WarrenClient<T> {
         let floor = self.generation_store.load_floor();
         accept_relay_list(verified.expires_at, verified.generation, floor)?;
         self.generation_store.store_floor(verified.generation);
-        if let Ok(mut held) = self.seal_rotations.lock() {
-            *held = verified.relays.seal_rotations().to_vec();
-        }
+        self.auth
+            .seal_keys
+            .hold_statements(verified.relays.seal_rotations());
         if !legacy && let Some(anchors) = self.api.followed_anchors() {
             // The stack signs under the composite server anchor: its route
             // KEM key is held to that anchor's envelope from now on.
@@ -1181,16 +1178,11 @@ impl<T: HttpTransport> WarrenClient<T> {
                     )
                 }),
         );
-        // Before any `via_entry`, which replaces the identity a statement is
-        // verified against. The window is judged on the API-corrected clock,
-        // the time the exit erases its keys by.
-        if let Ok(statements) = self.seal_rotations.lock() {
-            warren_discovery::apply_seal_rotations(
-                &mut verified.exits,
-                &statements,
-                self.api.server_clock().now(),
-            );
-        }
+        // The window is judged on the API-corrected clock, the time the exit
+        // erases its keys by.
+        self.auth
+            .seal_keys
+            .hold_directory(&mut verified.exits, self.api.server_clock().now());
         Ok(verified)
     }
 

@@ -621,10 +621,79 @@ pub async fn spawn_token_multihop_exit_with_id(
     exit_key: SigningKey,
     exit_id: [u8; EXIT_ID_LEN],
 ) -> (SocketAddr, MultihopExitKeys, TokenExit) {
+    let (addr, keys, exit, _) = spawn_token_exit(exit_key, exit_id).await;
+    (addr, keys, exit)
+}
+
+/// [`spawn_token_multihop_exit`] whose seal key the test rotates, as an exit
+/// that draws its seal keys at random erases each set at the end of its
+/// window. The returned [`MultihopExitKeys`] carry the first key.
+///
+/// # Panics
+///
+/// Panics on any setup failure (test helper).
+pub async fn spawn_rotating_multihop_exit(
+    exit_key: SigningKey,
+) -> (SocketAddr, MultihopExitKeys, TokenExit, SealKeyRotation) {
+    spawn_token_exit(exit_key, [0x11u8; EXIT_ID_LEN]).await
+}
+
+type ExitSealKey = <ExitKem as KemTrait>::PrivateKey;
+
+/// The seal key a [`spawn_rotating_multihop_exit`] exit holds, and the
+/// sessions it serves.
+#[derive(Clone)]
+pub struct SealKeyRotation {
+    held: Arc<std::sync::Mutex<Arc<ExitSealKey>>>,
+    sessions: Arc<std::sync::Mutex<Vec<quinn::Connection>>>,
+}
+
+impl SealKeyRotation {
+    fn drawn() -> (Self, [u8; 32]) {
+        let (private, public) = ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
+        let rotation = Self {
+            held: Arc::new(std::sync::Mutex::new(Arc::new(private))),
+            sessions: Arc::default(),
+        };
+        (rotation, public.to_bytes().into())
+    }
+
+    fn held(&self) -> Arc<ExitSealKey> {
+        Arc::clone(&self.held.lock().expect("seal key lock"))
+    }
+
+    /// Draws a new seal key and erases the one held until now: a setup
+    /// sealed to the erased key no longer opens. Returns the new public key.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a holder of the lock panicked (test helper).
+    #[must_use]
+    pub fn rotate(&self) -> [u8; 32] {
+        let (private, public) = ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
+        *self.held.lock().expect("seal key lock") = Arc::new(private);
+        public.to_bytes().into()
+    }
+
+    /// Closes every session the exit serves, which a supervised client
+    /// redials.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a holder of the lock panicked (test helper).
+    pub fn drop_sessions(&self) {
+        for session in self.sessions.lock().expect("sessions lock").drain(..) {
+            session.close(quinn::VarInt::from_u32(0), b"");
+        }
+    }
+}
+
+async fn spawn_token_exit(
+    exit_key: SigningKey,
+    exit_id: [u8; EXIT_ID_LEN],
+) -> (SocketAddr, MultihopExitKeys, TokenExit, SealKeyRotation) {
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
-    let (recipient_priv, recipient_pub) =
-        ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
-    let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
+    let (rotation, x25519_pubkey) = SealKeyRotation::drawn();
 
     let cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
         .expect("server config");
@@ -634,8 +703,8 @@ pub async fn spawn_token_multihop_exit_with_id(
 
     let exit = TokenExit::default();
     let served = exit.clone();
+    let keys = rotation.clone();
     tokio::spawn(async move {
-        let recipient_priv = Arc::new(recipient_priv);
         while let Some(incoming) = endpoint.accept().await {
             let Ok(conn) = incoming.await else {
                 continue;
@@ -647,7 +716,11 @@ pub async fn spawn_token_multihop_exit_with_id(
                 closing.closed().await;
                 open.fetch_sub(1, Ordering::SeqCst);
             });
-            let recipient_priv = Arc::clone(&recipient_priv);
+            keys.sessions
+                .lock()
+                .expect("sessions lock")
+                .push(conn.clone());
+            let recipient_priv = keys.held();
             let served = served.clone();
             tokio::spawn(async move {
                 serve_echo_connection(conn, &recipient_priv, exit_id, None, Some(&served)).await;
@@ -663,6 +736,7 @@ pub async fn spawn_token_multihop_exit_with_id(
             exit_id,
         },
         exit,
+        rotation,
     )
 }
 
@@ -706,7 +780,11 @@ async fn serve_echo_connection(
     )
     .expect("setup_receiver");
 
-    let plaintext = exit_open(&ctx, &exit_id, &request).expect("open setup request");
+    let Some(plaintext) = exit_open(&ctx, &exit_id, &request) else {
+        // Sealed to a key this exit does not hold, or no longer holds.
+        conn.close(quinn::VarInt::from_u32(0), b"");
+        return;
+    };
     let setup = try_decode_control(&plaintext)
         .expect("decode control")
         .expect("control present");

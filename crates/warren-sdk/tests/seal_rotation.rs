@@ -1,10 +1,12 @@
 //! A multihop session seals to the keys an exit drew at random and certified
 //! with its node key once the latest verified relay list carries that
-//! statement, and to the keys the signed directory names otherwise.
+//! statement, and to the keys the signed directory names otherwise. A
+//! supervised session reads them again at every redial.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey as LegacyKey};
 use warren_contract::v3_read::FollowedAnchor;
@@ -13,12 +15,13 @@ use warren_discovery_core::suite_types::{
     SigningKey, TrustAnchor, TypedKey,
 };
 use warren_discovery_core::{NodeEntry, RelayListV3, sign_multihop_directory, sign_relay_list_v3};
-use warren_sdk::WarrenClient;
 use warren_sdk::api::{
     FollowedAnchors, HttpRequest, HttpResponse, HttpTransport, InMemoryAnchorStore, TransportError,
 };
 use warren_sdk::discovery::VerifiedExit;
 use warren_sdk::identity::WarrenIdentity;
+use warren_sdk::net::ProxyConfig;
+use warren_sdk::{Circuit, ConnectionState, WarrenClient};
 use warren_test_support::MultihopExitKeys;
 use warren_transport::SessionAdmission;
 use warrenguard_multihop::seal_rotation::{SealRotationStatement, SignedSealRotation};
@@ -202,14 +205,14 @@ impl Fleet {
     }
 }
 
-/// The statement in which the exit's node key certifies the seal key the
-/// fake exit actually holds, as the API serves it.
-fn certifying(node_key: &LegacyKey, keys: &MultihopExitKeys) -> String {
+/// The statement in which the exit's node key certifies `seal_key`, as the
+/// API serves it.
+fn certifying(node_key: &LegacyKey, keys: &MultihopExitKeys, seal_key: [u8; 32]) -> String {
     let statement = SealRotationStatement {
         node_id: keys.exit_id,
         seal_keys: vec![TypedKey {
             id: KemSuite::FROZEN_CLASSICAL.id(),
-            public_key: keys.x25519_pubkey.to_vec(),
+            public_key: seal_key.to_vec(),
         }],
         not_before: now() - 60,
         not_after: now() + 3600,
@@ -236,7 +239,7 @@ async fn a_session_seals_to_the_key_the_exit_certified_in_the_relay_list() {
     routes.serve("/v2/multihop/directory", fleet.directory(addr, &keys));
     routes.serve(
         "/v3/exits",
-        fleet.relay_list(7, vec![certifying(&node_key, &keys)]),
+        fleet.relay_list(7, vec![certifying(&node_key, &keys, keys.x25519_pubkey)]),
     );
     let client = fleet.client(&routes);
 
@@ -260,7 +263,7 @@ async fn a_later_relay_list_without_the_statement_returns_the_exit_to_its_direct
     routes.serve("/v2/multihop/directory", fleet.directory(addr, &keys));
     routes.serve(
         "/v3/exits",
-        fleet.relay_list(7, vec![certifying(&node_key, &keys)]),
+        fleet.relay_list(7, vec![certifying(&node_key, &keys, keys.x25519_pubkey)]),
     );
     let client = fleet.client(&routes);
     client
@@ -278,5 +281,67 @@ async fn a_later_relay_list_without_the_statement_returns_the_exit_to_its_direct
     assert_eq!(
         exit.exit_x25519_multihop_pubkey, DIRECTORY_KEY,
         "only the latest verified relay list speaks for the exit's seal keys"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supervised_redial_after_the_exit_rotated_seals_to_the_key_the_client_verified_since() {
+    let fleet = Fleet::new();
+    let node_key = LegacyKey::from_bytes(&[9; 32]);
+    let (addr, keys, exit_node, rotation) =
+        warren_test_support::spawn_rotating_multihop_exit(node_key.clone()).await;
+    let routes = Routes::default();
+    routes.serve("/v2/multihop/directory", fleet.directory(addr, &keys));
+    routes.serve(
+        "/v3/exits",
+        fleet.relay_list(7, vec![certifying(&node_key, &keys, keys.x25519_pubkey)]),
+    );
+    let client = fleet.client(&routes);
+    client
+        .fetch_exits()
+        .await
+        .expect("the first /v3 relay list");
+    let exit = directory_exit(&client, &keys).await;
+    let proxy = client
+        .start_proxy_supervised(
+            &Circuit::SingleHop(exit),
+            &ProxyConfig {
+                socks5: "127.0.0.1:0".parse().unwrap(),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .expect("the supervised proxy");
+    let mut state = proxy.watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        state.wait_for(|now| *now == ConnectionState::Connected),
+    )
+    .await
+    .expect("the first session")
+    .expect("the supervisor runs");
+
+    let rotated = rotation.rotate();
+    routes.serve(
+        "/v3/exits",
+        fleet.relay_list(8, vec![certifying(&node_key, &keys, rotated)]),
+    );
+    client
+        .fetch_exits()
+        .await
+        .expect("the relay list certifying the new key");
+    let opened = exit_node.seen().len();
+    rotation.drop_sessions();
+
+    let resealed = tokio::time::timeout(Duration::from_secs(20), async {
+        while exit_node.seen().len() == opened {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        resealed.is_ok(),
+        "the redial seals to the key the exit certifies now: the one read when the session \
+         began is erased, and the exit refuses every setup sealed to it"
     );
 }
