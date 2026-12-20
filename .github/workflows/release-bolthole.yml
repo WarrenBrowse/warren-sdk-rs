@@ -6,7 +6,9 @@
 #
 # Artifacts: static musl binaries for linux x86_64 and aarch64, macOS arm64 and
 # x86_64, Windows x86_64, a published GitHub release with SHA256SUMS, and the
-# multi-arch image ghcr.io/warrenbrowse/warren-bolthole. The Linux, Windows and
+# multi-arch image ghcr.io/warrenbrowse/warren-bolthole. The release is created
+# as a draft, then signed and published by warren-app's sign-release.yml
+# (scripts/ci/sign-release.sh, and release-proxy.yml's header). The Linux, Windows and
 # publish jobs run on GitHub-hosted runners (aarch64 natively on
 # ubuntu-24.04-arm), the macOS lanes on the self-hosted macOS runners.
 #
@@ -379,6 +381,8 @@ jobs:
           # match. Written outside `out` first, so the file can never end up
           # listing itself.
           (cd out && sha256sum -- *) > SHA256SUMS
+          # The evidence warren-app's signer checks the draft against.
+          cat SHA256SUMS
           mv SHA256SUMS out/
           # The image is the same binaries the release ships, unpacked from the
           # assets rather than rebuilt.
@@ -427,7 +431,7 @@ jobs:
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
             push_image
           fi
-      - name: Create published release
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -438,11 +442,16 @@ jobs:
           prerelease=""
           [ "$CHANNEL" = "beta" ] && prerelease="--prerelease"
           # Idempotent: a rerun after a partial publish re-uploads the assets
-          # instead of dying on "a release with that tag already exists".
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # instead of dying on "a release with that tag already exists". Never
+          # onto a published release, whose assets are the signed ones.
+          if draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" != true ]; then
+              echo "::error::$TAG is already published, signed; cut a new version instead"
+              exit 1
+            fi
             gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" out/* \
+            gh release create "$TAG" out/* --draft \
               --repo "$GITHUB_REPOSITORY" \
               --title "warren-bolthole ${CHANNEL} ${VERSION}" \
               --notes "Local gateway that carries stock WireGuard-protocol clients through a Warren exit (${CHANNEL} channel). Env contract: crates/warren-bolthole/README.md. Deployment examples: docs/bolthole/. \"WireGuard\" is a registered trademark of Jason A. Donenfeld; this project is not affiliated with or endorsed by the WireGuard project." \
@@ -473,3 +482,20 @@ jobs:
             echo "::warning::${msg}"
             echo "$msg" >>"$GITHUB_STEP_SUMMARY"
           fi
+
+  # A job of its own, once the draft is complete: the signer reads the
+  # checksums the finished jobs of this run logged, and signs nothing else.
+  sign:
+    name: Sign and publish the release
+    needs: [resolve, publish]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    # A production signing queues behind every other SimplySign login of
+    # every Warren release, an app build included.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Hand the draft to warren-app's signer and wait for it
+        env:
+          GH_TOKEN: ${{ secrets.WARREN_SIGNING_DISPATCH_TOKEN }}
+        run: bash scripts/ci/sign-release.sh warren-sdk-rs "$GITHUB_REF_NAME" "$GITHUB_RUN_ID"
