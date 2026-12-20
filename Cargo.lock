@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "warren-bolthole"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "boringtun",
@@ -5739,7 +5739,7 @@ dependencies = [
 
 [[package]]
 name = "warren-proxy"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "tokio",
