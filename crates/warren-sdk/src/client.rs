@@ -994,9 +994,9 @@ impl<T: HttpTransport> WarrenClient<T> {
     /// directory's exits carry the seal keys this very list certifies.
     ///
     /// A pinned datapath started within half a minute of this read
-    /// ([`Self::start_proxy_supervised_pinned`],
-    /// [`Self::start_tun_supervised_pinned`]) dials from it instead of
-    /// reading both again.
+    /// ([`Self::start_proxy_supervised_pinned`], or
+    /// `start_tun_supervised_pinned` with the `tun` feature) dials from it
+    /// instead of reading both again.
     ///
     /// # Errors
     ///
