@@ -44,6 +44,8 @@ struct FakeIssuer {
     /// When set, the first `/v1/tokens/issue` call answers 503 (a
     /// transport-class failure) then heals, so a refresh can prove it retries.
     fail_issue_once: AtomicBool,
+    /// When set, every `/v1/tokens/issue` call is lost on the way.
+    issue_cut: AtomicBool,
     /// When set, every `/v1/tokens/issue` call is answered with this status
     /// and body instead of a batch.
     issue_refusal: Mutex<Option<(u16, &'static str)>>,
@@ -93,6 +95,11 @@ struct FakeIssuer {
     /// When set, every issue call waits for a permit before it answers, so a
     /// test can hold a refresh in flight.
     issue_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// When set, every `POST /v1/devices` waits for a permit before it
+    /// answers.
+    register_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// When set, the directory lists its keys from the latest epoch down.
+    newest_key_first: bool,
     /// When set, `POST /v1/devices` answers 403 with this body and records
     /// nothing, as warren-api answers a wallet that holds no subscription
     /// (a bare 403 today; a `not_subscribed` body read the same).
@@ -152,6 +159,7 @@ impl FakeIssuer {
             refuse_reason: "not_subscribed".to_owned(),
             refusals_healed: AtomicBool::new(false),
             fail_issue_once: AtomicBool::new(false),
+            issue_cut: AtomicBool::new(false),
             issue_refusal: Mutex::new(None),
             issue_calls: AtomicUsize::new(0),
             last_issue: Mutex::new(None),
@@ -171,6 +179,8 @@ impl FakeIssuer {
             registered_names: Mutex::new(Vec::new()),
             device_limit_reached: AtomicBool::new(false),
             issue_gate: None,
+            register_gate: None,
+            newest_key_first: false,
             never_subscribed: Mutex::new(None),
             class_keys: HashMap::new(),
             account_classed: false,
@@ -259,6 +269,9 @@ impl FakeIssuer {
                 })
                 .collect();
             listed.sort_by_key(|k| k.epoch);
+            if self.newest_key_first {
+                listed.reverse();
+            }
             listed
         };
         let keys = listed(&self.keys, None);
@@ -294,6 +307,9 @@ impl HttpTransport for FakeIssuer {
             return ok(serde_json::to_vec(&directory).unwrap());
         }
         if request.url.ends_with("/v1/devices") {
+            if let Some(gate) = &self.register_gate {
+                gate.acquire().await.unwrap().forget();
+            }
             return Ok(self.register(serde_json::from_slice(&request.body).unwrap()));
         }
         assert!(
@@ -309,6 +325,9 @@ impl HttpTransport for FakeIssuer {
             .push(serde_json::from_slice(&request.body).unwrap());
         if let Some((status, body)) = *self.issue_refusal.lock().unwrap() {
             return Ok(HttpResponse::new(status, body.as_bytes().to_vec()));
+        }
+        if self.issue_cut.load(Ordering::SeqCst) {
+            return Err(TransportError::Io("request timed out".to_owned()));
         }
         if self.fail_issue_once.swap(false, Ordering::SeqCst) {
             // A connected-but-unavailable answer: a transient transport-class
@@ -738,10 +757,17 @@ async fn a_transient_mint_failure_is_retried_on_the_next_refresh() {
     let manager = TokenManager::new(Arc::new(client(fake)), session_key());
     let now = 100 * EPOCH_SECS + 5;
 
-    manager
+    let err = manager
         .refresh(now)
         .await
-        .expect("a per-epoch mint failure is absorbed; refresh itself succeeds");
+        .expect_err("a pass that leaves the current epoch without an answer says so");
+    assert!(
+        matches!(
+            err,
+            TokenClientError::Api(ClientError::ServerStatus { status: 503, .. })
+        ),
+        "{err:?}"
+    );
     assert_eq!(
         manager.available(100),
         0,
@@ -757,6 +783,122 @@ async fn a_transient_mint_failure_is_retried_on_the_next_refresh() {
         QUOTA as usize,
         "a transient mint failure must be retried on the next refresh tick"
     );
+}
+
+/// The app's daemon read such a pass as a success, waited its whole period of
+/// ten minutes, and told the user no token was left for the device.
+#[tokio::test]
+async fn a_failed_current_epoch_is_told_once_the_later_ones_are_stocked() {
+    let fake = FakeIssuer::new(&[100, 101]);
+    fake.fail_issue_once.store(true, Ordering::SeqCst);
+    let manager = TokenManager::new(std::sync::Arc::new(client(fake)), session_key());
+
+    manager
+        .refresh(100 * EPOCH_SECS + 5)
+        .await
+        .expect_err("the current epoch has no answer");
+
+    assert_eq!(manager.available(100), 0);
+    assert_eq!(manager.available(101), QUOTA as usize);
+}
+
+#[tokio::test]
+async fn a_later_epoch_the_issuer_cannot_serve_yet_fails_no_pass() {
+    let fake = FakeIssuer::new(&[100, 101]);
+    let api = std::sync::Arc::new(client(fake));
+    let manager = TokenManager::new(api.clone(), session_key());
+
+    let refreshed = manager
+        .refresh_announcing(100 * EPOCH_SECS + 5, || {
+            api.transport()
+                .fail_issue_once
+                .store(true, Ordering::SeqCst);
+        })
+        .await;
+
+    assert!(refreshed.is_ok(), "{refreshed:?}");
+    assert_eq!(manager.available(100), QUOTA as usize);
+    assert_eq!(manager.available(101), 0, "asked again at the next pass");
+}
+
+/// The issuer is late publishing its key, or an old directory was served
+/// again: read as a success, the pass would leave the device without a token
+/// until the next period.
+#[tokio::test]
+async fn a_directory_without_a_key_for_the_current_epoch_fails_the_pass() {
+    let manager = TokenManager::new(
+        std::sync::Arc::new(client(FakeIssuer::new(&[101]))),
+        session_key(),
+    );
+
+    let err = manager
+        .refresh(100 * EPOCH_SECS + 5)
+        .await
+        .expect_err("the current epoch has no answer");
+
+    assert!(
+        matches!(err, TokenClientError::MissingEpochKey { epoch: 100 }),
+        "{err:?}"
+    );
+    assert_eq!(
+        manager.available(101),
+        QUOTA as usize,
+        "stocked all the same"
+    );
+}
+
+#[tokio::test]
+async fn a_current_epoch_in_stock_needs_no_key_in_the_directory() {
+    let manager = TokenManager::new(
+        std::sync::Arc::new(client(FakeIssuer::new(&[101]))),
+        session_key(),
+    );
+    let bundle = warren_api::PersistedTokens::from_json(&bundle_json(100, &[fake_token_bytes(4)]))
+        .expect("parse");
+    manager.restore_persisted(&bundle);
+
+    let refreshed = manager.refresh(100 * EPOCH_SECS + 5).await;
+
+    assert!(refreshed.is_ok(), "{refreshed:?}");
+}
+
+#[tokio::test]
+async fn a_pass_whose_current_epoch_reaches_no_api_fails_at_once() {
+    let fake = FakeIssuer::new(&[100, 101, 102]);
+    fake.issue_cut.store(true, Ordering::SeqCst);
+    let api = std::sync::Arc::new(client(fake));
+    let manager = TokenManager::new(api.clone(), session_key());
+
+    let err = manager
+        .refresh(100 * EPOCH_SECS + 5)
+        .await
+        .expect_err("no API");
+
+    assert!(
+        matches!(err, TokenClientError::Api(ClientError::Transport(_))),
+        "{err:?}"
+    );
+    assert_eq!(api.transport().issue_calls.load(Ordering::SeqCst), 1);
+}
+
+/// Each later epoch would wait out the same timeout, up to 48 of them. The
+/// pass is no failure: the epoch a session dials on has its tokens, and a
+/// caller that keeps what a successful pass read keeps it.
+#[tokio::test]
+async fn a_pass_stops_at_the_first_later_epoch_that_reaches_no_api() {
+    let fake = FakeIssuer::new(&[100, 101, 102, 103]);
+    let api = std::sync::Arc::new(client(fake));
+    let manager = TokenManager::new(api.clone(), session_key());
+
+    let refreshed = manager
+        .refresh_announcing(100 * EPOCH_SECS + 5, || {
+            api.transport().issue_cut.store(true, Ordering::SeqCst);
+        })
+        .await;
+
+    assert!(refreshed.is_ok(), "{refreshed:?}");
+    assert_eq!(manager.available(100), QUOTA as usize, "kept");
+    assert_eq!(api.transport().issue_calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1959,4 +2101,251 @@ async fn a_revoked_manager_restores_no_bundle() {
 
     assert_eq!(manager.restore_persisted(&bundle), 0);
     assert!(manager.take_current_stack(100 * EPOCH_SECS + 5).is_empty());
+}
+
+/// Runs the runtime until `reached`, or fails: every step here is in memory,
+/// so a state that is coming comes within a few turns.
+async fn until(what: &str, reached: impl Fn() -> bool) {
+    for _ in 0..10_000 {
+        if reached() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("never reached: {what}");
+}
+
+#[tokio::test]
+async fn the_current_epoch_is_announced_while_the_later_ones_are_still_being_minted() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let mut fake = FakeIssuer::new(&[100, 101, 102]);
+    fake.issue_gate = Some(gate.clone());
+    let manager = std::sync::Arc::new(TokenManager::new(
+        std::sync::Arc::new(client(fake)),
+        session_key(),
+    ));
+    let held_when_announced = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let refresh = tokio::spawn({
+        let (manager, held) = (manager.clone(), held_when_announced.clone());
+        async move {
+            manager
+                .refresh_announcing(100 * EPOCH_SECS, || {
+                    held.lock().unwrap().push(manager.available(100));
+                })
+                .await
+        }
+    });
+
+    until("the current epoch announced", || {
+        !held_when_announced.lock().unwrap().is_empty()
+    })
+    .await;
+
+    assert!(!refresh.is_finished(), "the later epochs are held back");
+    assert_eq!(manager.available(101), 0);
+    gate.add_permits(2);
+    refresh.await.unwrap().expect("refreshed");
+    assert_eq!(manager.available(102), QUOTA as usize);
+    assert_eq!(
+        *held_when_announced.lock().unwrap(),
+        [QUOTA as usize],
+        "announced once, with the epoch's tokens in stock"
+    );
+}
+
+#[tokio::test]
+async fn a_current_epoch_already_in_stock_is_announced_before_the_issuer_answers() {
+    let earlier_run = TokenManager::new(
+        std::sync::Arc::new(client(FakeIssuer::new(&[100, 101]))),
+        session_key(),
+    );
+    earlier_run.refresh(100 * EPOCH_SECS).await.expect("minted");
+    let kept = earlier_run.export_persistable().expect("a bundle");
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let mut fake = FakeIssuer::new(&[100, 101]);
+    fake.register_gate = Some(gate.clone());
+    let manager = std::sync::Arc::new(
+        TokenManager::new(std::sync::Arc::new(client(fake)), session_key())
+            .with_device(this_device()),
+    );
+    manager.restore_persisted(&kept);
+    let announced = std::sync::Arc::new(AtomicUsize::new(0));
+
+    let refresh = tokio::spawn({
+        let (manager, announced) = (manager.clone(), announced.clone());
+        async move {
+            manager
+                .refresh_announcing(100 * EPOCH_SECS, || {
+                    announced.fetch_add(1, Ordering::SeqCst);
+                })
+                .await
+        }
+    });
+
+    until("the held epoch announced", || {
+        announced.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(!refresh.is_finished(), "the registration is held back");
+    gate.add_permits(1);
+    refresh.await.unwrap().expect("refreshed");
+    assert_eq!(announced.load(Ordering::SeqCst), 1, "announced once");
+}
+
+#[tokio::test]
+async fn an_epoch_the_issuer_gave_another_batch_is_announced_as_settled() {
+    let mut fake = FakeIssuer::new(&[100]);
+    fake.refuse = vec![100];
+    "already_issued".clone_into(&mut fake.refuse_reason);
+    let manager = TokenManager::new(std::sync::Arc::new(client(fake)), session_key());
+    let announced = AtomicUsize::new(0);
+
+    manager
+        .refresh_announcing(100 * EPOCH_SECS, || {
+            announced.fetch_add(1, Ordering::SeqCst);
+        })
+        .await
+        .expect("a settled epoch is no failure");
+
+    assert_eq!(announced.load(Ordering::SeqCst), 1);
+    assert!(manager.issued_to_another_batch(100));
+}
+
+#[tokio::test]
+async fn a_current_epoch_that_was_not_minted_is_never_announced() {
+    let fake = FakeIssuer::new(&[100, 101]);
+    fake.fail_issue_once.store(true, Ordering::SeqCst);
+    let manager = TokenManager::new(std::sync::Arc::new(client(fake)), session_key());
+    let announced = AtomicUsize::new(0);
+
+    manager
+        .refresh_announcing(100 * EPOCH_SECS, || {
+            announced.fetch_add(1, Ordering::SeqCst);
+        })
+        .await
+        .expect_err("the current epoch has no answer");
+
+    assert_eq!(manager.available(101), QUOTA as usize);
+    assert_eq!(announced.load(Ordering::SeqCst), 0);
+}
+
+/// A refresh whose device registration is held back until the test gives the
+/// gate a permit, once its first batch has been asked for.
+async fn refresh_registering_slowly(
+    mut fake: FakeIssuer,
+) -> (
+    std::sync::Arc<WarrenApiClient<FakeIssuer>>,
+    std::sync::Arc<TokenManager<FakeIssuer>>,
+    std::sync::Arc<tokio::sync::Semaphore>,
+    tokio::task::JoinHandle<Result<(), TokenClientError>>,
+) {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    fake.register_gate = Some(gate.clone());
+    let api = std::sync::Arc::new(client(fake));
+    let manager = std::sync::Arc::new(
+        TokenManager::new(api.clone(), session_key()).with_device(this_device()),
+    );
+    let refresh = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.refresh(100 * EPOCH_SECS).await }
+    });
+    until("a batch asked for", || {
+        api.transport().issue_calls.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    (api, manager, gate, refresh)
+}
+
+#[tokio::test]
+async fn the_current_epoch_alone_is_asked_for_while_the_device_registers() {
+    let (api, manager, gate, refresh) =
+        refresh_registering_slowly(FakeIssuer::new(&[100, 101])).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        api.transport().issue_calls.load(Ordering::SeqCst),
+        1,
+        "the epochs minted ahead wait for the registration"
+    );
+    assert_eq!(manager.available(100), 0, "nothing is stocked before it");
+    gate.add_permits(1);
+    refresh.await.unwrap().expect("refreshed");
+    assert_eq!(manager.available(100), QUOTA as usize);
+    assert_eq!(manager.available(101), QUOTA as usize);
+    assert_eq!(
+        api.transport().issue_calls.load(Ordering::SeqCst),
+        2,
+        "each epoch asked for once"
+    );
+}
+
+#[tokio::test]
+async fn a_device_refused_while_it_was_registering_asks_once_more_when_it_is_registered() {
+    let mut fake = FakeIssuer::new(&[100]);
+    fake.enforce_devices = true;
+    let (api, manager, gate, refresh) = refresh_registering_slowly(fake).await;
+
+    gate.add_permits(1);
+    refresh.await.unwrap().expect("refreshed");
+
+    assert_eq!(manager.available(100), QUOTA as usize);
+    assert_eq!(api.transport().issue_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        api.transport().register_calls.load(Ordering::SeqCst),
+        1,
+        "the registration under way is the one the second request relies on"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_asked_for_during_a_refused_registration_is_not_stocked() {
+    let fake = FakeIssuer::new(&[100]);
+    fake.device_limit_reached.store(true, Ordering::SeqCst);
+    let (_api, manager, gate, refresh) = refresh_registering_slowly(fake).await;
+
+    gate.add_permits(1);
+    let refused = refresh.await.unwrap();
+
+    assert!(
+        matches!(
+            refused,
+            Err(TokenClientError::Api(ClientError::DeviceLimitReached))
+        ),
+        "the registration's refusal is the one reported: {refused:?}"
+    );
+    assert_eq!(manager.available(100), 0);
+}
+
+#[tokio::test]
+async fn a_current_epoch_already_minted_is_not_asked_for_beside_the_registration() {
+    let api = std::sync::Arc::new(client(FakeIssuer::new(&[100])));
+    let manager = TokenManager::new(api.clone(), session_key()).with_device(this_device());
+    manager.refresh(100 * EPOCH_SECS).await.expect("minted");
+
+    manager.refresh(100 * EPOCH_SECS).await.expect("refreshed");
+
+    assert_eq!(api.transport().issue_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(api.transport().register_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_directory_listing_its_latest_epoch_first_has_the_current_one_minted_first() {
+    let mut fake = FakeIssuer::new(&[100, 101, 102]);
+    fake.newest_key_first = true;
+    let api = std::sync::Arc::new(client(fake));
+    let manager = TokenManager::new(api.clone(), session_key());
+
+    manager.refresh(100 * EPOCH_SECS).await.expect("refreshed");
+
+    let asked: Vec<u64> = api
+        .transport()
+        .issue_bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| body["epochs"][0]["epoch"].as_u64().unwrap())
+        .collect();
+    assert_eq!(asked, [100, 101, 102]);
 }

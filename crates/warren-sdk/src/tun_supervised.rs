@@ -674,7 +674,8 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
                 self.auth.seal_floor(),
                 self.roster_fetch(),
             )
-            .with_signed_floors(self.auth.floors.clone()),
+            .with_signed_floors(self.auth.floors.clone())
+            .starting_from(self.held_fleet()),
         );
         let epoch_ends = crate::pin::EpochEnds::default();
         let escape = Arc::new(Escape::default());

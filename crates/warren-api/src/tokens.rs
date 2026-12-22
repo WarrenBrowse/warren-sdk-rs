@@ -138,6 +138,9 @@ pub enum TokenClientError {
     },
 }
 
+/// What one issue request came back with.
+type MintAnswer = Result<Vec<MintedEpoch>, TokenClientError>;
+
 /// The finalized tokens minted for one epoch.
 pub struct MintedEpoch {
     /// The epoch the tokens are spendable in.
@@ -936,21 +939,53 @@ impl<T: HttpTransport> TokenManager<T> {
         .into()
     }
 
+    /// Asks the issuer once for `epoch`, as this manager's device.
+    async fn ask_for(&self, directory: &TokenIssuerDirectory, epoch: u64) -> MintAnswer {
+        let device_id = self.device().map(|d| d.device_id);
+        mint_as_device(&self.client, directory, &[epoch], &self.blinding, device_id).await
+    }
+
+    /// The issuer's keys, and its answer for the epoch `now` falls in when
+    /// that one is still to mint. Run beside the pass's registration, so a
+    /// known device's session waits for one of the two round trips.
+    async fn keys_and_current_batch(
+        &self,
+        now_unix_secs: u64,
+    ) -> Result<(TokenIssuerDirectory, Option<MintAnswer>), TokenClientError> {
+        let directory = self.client.token_keys_for(self.class()).await?;
+        let to_mint = current_epoch(&directory, now_unix_secs).filter(|&current| {
+            directory.keys.iter().any(|k| k.epoch == current)
+                && !self
+                    .state
+                    .lock()
+                    .expect("token manager mutex poisoned")
+                    .minted
+                    .contains(&current)
+        });
+        let answer = match to_mint {
+            Some(current) => Some(self.ask_for(&directory, current).await),
+            None => None,
+        };
+        Ok((directory, answer))
+    }
+
     /// Mints `epoch` as this manager's device, registering it and asking
     /// once more when the issuer does not know it yet (the registration that
-    /// opened the pass failed, or lost a race). `registered` keeps a refresh
-    /// pass to one such retry.
+    /// opened the pass failed, or lost a race). `asked` is the issuer's
+    /// answer when the epoch was already asked for, `registered` keeps a
+    /// refresh pass to one such retry.
     async fn mint_epoch(
         &self,
         directory: &TokenIssuerDirectory,
         epoch: u64,
+        asked: Option<MintAnswer>,
         registered: &mut bool,
-    ) -> Result<Vec<MintedEpoch>, TokenClientError> {
-        let device = self.device();
-        let device_id = device.as_ref().map(|d| d.device_id);
-        let minted =
-            mint_as_device(&self.client, directory, &[epoch], &self.blinding, device_id).await;
-        let Some(device) = device else {
+    ) -> MintAnswer {
+        let minted = match asked {
+            Some(answer) => answer,
+            None => self.ask_for(directory, epoch).await,
+        };
+        let Some(device) = self.device() else {
             return minted;
         };
         match minted {
@@ -962,7 +997,7 @@ impl<T: HttpTransport> TokenManager<T> {
                     .await
                     .map_err(|e| self.note_registration_refusal(e))?;
                 self.adopt(&view);
-                mint_as_device(&self.client, directory, &[epoch], &self.blinding, device_id).await
+                self.ask_for(directory, epoch).await
             }
             other => other,
         }
@@ -989,15 +1024,16 @@ impl<T: HttpTransport> TokenManager<T> {
     /// keeps the registry's version and last-seen day current. A device the
     /// registry has no room for stops the pass: it is issued nothing. Any
     /// other failure is left to the issue requests: a backend without the
-    /// registry answers 404 here and still issues.
-    async fn register_device(&self) -> Result<(), TokenClientError> {
+    /// registry answers 404 here and still issues. `true` when the registry
+    /// holds the device.
+    async fn register_device(&self) -> Result<bool, TokenClientError> {
         let Some(device) = self.device() else {
-            return Ok(());
+            return Ok(false);
         };
         match self.client.register_device(&device).await {
             Ok(view) => {
                 self.adopt(&view);
-                Ok(())
+                Ok(true)
             }
             Err(ClientError::DeviceRevoked {
                 revocation,
@@ -1016,7 +1052,7 @@ impl<T: HttpTransport> TokenManager<T> {
             Err(ClientError::NotSubscribed) => Err(self
                 .note_registration_refusal(ClientError::NotSubscribed)
                 .into()),
-            Err(_) => Ok(()),
+            Err(_) => Ok(false),
         }
     }
 
@@ -1139,8 +1175,35 @@ impl<T: HttpTransport> TokenManager<T> {
     /// reached (`ClientError::DeviceLimitReached`, not sticky: the next pass
     /// registers again). The pass stops there, leaving
     /// that epoch and the later ones unsettled, so the next tick asks again.
-    /// Any other per-epoch mint refusal or transport error is swallowed.
+    /// A request that reached no API ends the pass too, and any other failure
+    /// is returned once the later epochs were asked for, when the current
+    /// epoch is the one left without an answer (`ClientError::Transport`,
+    /// `ClientError::AllHostsBlocked`, [`TokenClientError::MissingEpochKey`]
+    /// when the directory lists no key for it): a caller then retries soon
+    /// rather than at its next tick. A failure of a later epoch is swallowed.
+    /// What the pass stocked stays in stock whatever it returns. `Ok`
+    /// therefore says the current epoch is answered for: its tokens, another
+    /// batch's, or no subscription.
     pub async fn refresh(&self, now_unix_secs: u64) -> Result<(), TokenClientError> {
+        self.refresh_announcing(now_unix_secs, || {}).await
+    }
+
+    /// [`Self::refresh`], calling `current_settled` as soon as this manager
+    /// has its answer for the epoch `now` falls in: its tokens are in stock
+    /// (at once for a stock held or restored before the call), or the issuer
+    /// gave the epoch to another batch
+    /// ([`Self::issued_to_another_batch`]). The current epoch is minted
+    /// first, so a caller about to dial starts there instead of waiting for
+    /// the epochs minted ahead. Called at most once, never when the current
+    /// epoch could not be minted, and with nothing of this manager locked.
+    ///
+    /// # Errors
+    /// As [`Self::refresh`].
+    pub async fn refresh_announcing(
+        &self,
+        now_unix_secs: u64,
+        current_settled: impl FnOnce(),
+    ) -> Result<(), TokenClientError> {
         // The issuer's word on the subscription is this pass's alone: a pass
         // that cannot reach it, or that finds the current epoch already
         // minted, says nothing about it.
@@ -1151,8 +1214,33 @@ impl<T: HttpTransport> TokenManager<T> {
         if self.device_revoked() {
             return Err(self.revoked_error());
         }
-        self.register_device().await?;
-        let directory = self.client.token_keys_for(self.class()).await?;
+        // Stock restored from an earlier run is enough to dial on: nothing
+        // waits for the issuer then.
+        let mut current_settled = Some(current_settled);
+        if self
+            .epoch_at(now_unix_secs)
+            .is_some_and(|epoch| self.settled(epoch))
+            && let Some(announce) = current_settled.take()
+        {
+            announce();
+        }
+        // The registration goes out beside the issuer's keys and the current
+        // epoch's batch: the registry already knows the device on every pass
+        // but its first, and the issuer refuses a device it does not know. A
+        // refused registration ends the pass with nothing stocked.
+        let (known, answers) = tokio::try_join!(self.register_device(), async {
+            Ok(self.keys_and_current_batch(now_unix_secs).await)
+        })?;
+        let (directory, mut current_batch) = answers?;
+        if known
+            && matches!(
+                current_batch,
+                Some(Err(TokenClientError::Api(ClientError::DeviceUnregistered)))
+            )
+        {
+            // Asked for before the registration landed: it is asked again.
+            current_batch = None;
+        }
         let Some(current) = current_epoch(&directory, now_unix_secs) else {
             return Err(TokenClientError::BadDirectoryPolicy);
         };
@@ -1162,7 +1250,7 @@ impl<T: HttpTransport> TokenManager<T> {
         let horizon_end = self
             .mint_horizon
             .map_or(u64::MAX, |h| current.saturating_add(h));
-        let targets: Vec<u64> = {
+        let mut targets: Vec<u64> = {
             let mut st = self.state.lock().expect("token manager mutex poisoned");
             st.store.prune_before(current);
             st.minted.retain(|&e| e >= current);
@@ -1183,9 +1271,24 @@ impl<T: HttpTransport> TokenManager<T> {
                 .collect()
         };
 
+        // The current epoch first, whatever order the directory lists: it is
+        // the one a session waits for.
+        targets.sort_unstable();
+
         let mut registered = false;
+        // No key to mint the current epoch with, and none of its tokens held.
+        let mut current_failure = (!targets.contains(&current) && !self.settled(current))
+            .then_some(TokenClientError::MissingEpochKey { epoch: current });
         for epoch in targets {
-            match self.mint_epoch(&directory, epoch, &mut registered).await {
+            let asked = if epoch == current {
+                current_batch.take()
+            } else {
+                None
+            };
+            match self
+                .mint_epoch(&directory, epoch, asked, &mut registered)
+                .await
+            {
                 Ok(mut batches) => {
                     let mut st = self.state.lock().expect("token manager mutex poisoned");
                     // Two overlapping refreshes are both served the batch the
@@ -1240,19 +1343,49 @@ impl<T: HttpTransport> TokenManager<T> {
                         .expect("token manager mutex poisoned")
                         .not_subscribed = true;
                 }
-                Err(_) => {
-                    // Anything else (transport error, 5xx, a refusal that can
-                    // heal like not_subscribed, a malformed response) proves
-                    // nothing about the ledger. Settling the epoch here would
-                    // silently downgrade every session of that epoch to the v6
-                    // wallet-signed path after one transient failure, so leave
-                    // it un-settled and let the next refresh tick retry; if the
-                    // issuer HAD recorded the issuance, that retry is answered
-                    // by the definitive already_issued refusal above.
+                // The API is out of reach: every later epoch would wait out
+                // the same timeout.
+                Err(
+                    e @ TokenClientError::Api(
+                        ClientError::Transport(_) | ClientError::AllHostsBlocked,
+                    ),
+                ) => {
+                    if epoch == current {
+                        current_failure = Some(e);
+                    }
+                    break;
+                }
+                Err(e) => {
+                    // Anything else (5xx, a refusal that can heal like
+                    // not_subscribed, a malformed response) proves nothing
+                    // about the ledger. Settling the epoch here would leave
+                    // every session of that epoch without a token after one
+                    // transient failure, so leave it un-settled and let the
+                    // next refresh tick retry; if the issuer HAD recorded the
+                    // issuance, that retry is answered by the definitive
+                    // already_issued refusal above.
+                    if epoch == current {
+                        current_failure = Some(e);
+                    }
                 }
             }
+            if epoch == current
+                && self.settled(current)
+                && let Some(announce) = current_settled.take()
+            {
+                announce();
+            }
         }
-        Ok(())
+        // A session dials on the current epoch: a pass that left it without
+        // an answer is no success, whatever it stocked for later.
+        current_failure.map_or(Ok(()), Err)
+    }
+
+    /// Whether the issuer answered for `epoch` once and for all: its batch is
+    /// in stock, or went to another batch of the account.
+    fn settled(&self, epoch: u64) -> bool {
+        let st = self.state.lock().expect("token manager mutex poisoned");
+        st.minted.contains(&epoch) || st.store.available(epoch) > 0
     }
 
     /// The route admission block of the last directory a [`Self::refresh`]

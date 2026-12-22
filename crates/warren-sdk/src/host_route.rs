@@ -393,7 +393,10 @@ impl HostRouteIo for SystemHostRoute {
             let builder = builder.interface(&route.name);
             let client = builder.build().ok()?;
             let response = client.get(&self.check_url).send().await.ok()?;
-            let check = response.json::<Check>().await.ok()?;
+            let body = warren_api::reqwest_transport::read_body(response)
+                .await
+                .ok()?;
+            let check: Check = serde_json::from_slice(&body).ok()?;
             check
                 .is_exit
                 .then(|| SystemExit::new(check.exit_country.as_deref(), check.exit_city.as_deref()))

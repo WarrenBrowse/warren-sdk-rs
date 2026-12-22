@@ -9,6 +9,18 @@ the pre-release `0.0.x` line.
 
 ### Added
 
+- `WarrenClient::fetch_fleet` reads the signed exit list and the signed
+  multihop directory at once and answers a `Fleet`: both documents, plus
+  `vouched_exits` and `vouched_entries`, the nodes both of them name and so
+  the ones an app may dial. A pinned datapath started within half a minute of
+  that read dials from it instead of reading both again.
+- `TokenManager::refresh_announcing` calls back as soon as a dial has nothing
+  more to wait for: at once when the current epoch is in stock, else once its
+  batch is minted, the later epochs still coming.
+- `transport::MAX_RESPONSE_LEN` (8 MiB), past which both bundled transports
+  refuse an answer, and `reqwest_transport::read_body`, which counts it once
+  decompressed. A caller with its own `reqwest` client reads its answers with
+  it.
 - Authentication `/v2` (warren-core doc 120). The wallet seed also derives
   the account's post-quantum login key and the public half of its anchor
   (`WarrenIdentity::account_keys`, frozen by `vectors/key_derivation_v1.json`).
@@ -45,8 +57,9 @@ the pre-release `0.0.x` line.
   the anchors refuse is `ClientError::DocumentRefused`, and another status
   `ClientError::ServerStatus`, never a read of the legacy route. The client
   follows each anchor's succession chain
-  (`/v3/anchors/{anchor}/succession`) before its first `/v3` read and after
-  a refused document, which it then verifies once more, and keeps the
+  (`/v3/anchors/{anchor}/succession`) with its first `/v3` read, whose
+  document it judges only under what the chains reached, and after a refused
+  document, which it then verifies once more, and keeps the
   generation it reached in an `AnchorStore` (`FileAnchorStore`, or
   `InMemoryAnchorStore` by default) set with
   `WarrenClientBuilder::anchor_store`; a store never trades a chain for one
@@ -87,6 +100,15 @@ the pre-release `0.0.x` line.
 
 ### Changed
 
+- A cold connect waits for fewer round trips, one after the other: the chains
+  of the anchors and the first `/v3` document are asked for together, so are
+  the device registration, the issuer keys and the current epoch's batch, and
+  a first dial starts on the current epoch's tokens instead of the whole
+  stock. What each answer must pass is unchanged, and a refused registration
+  still leaves nothing in stock.
+- The `reqwest` transport accepts gzip answers, which halves the signed
+  documents on the wire. Cargo unifies the feature: another `reqwest` 0.12
+  client of the same binary asks for gzip too.
 - `warren-sdk-ffi` clients follow the composite anchors their pins name
   (`TrustAnchors::from_pins` over the server pin and the multi-hop roots):
   a client pinning an environment's keys reads every signed document from
@@ -212,6 +234,26 @@ the pre-release `0.0.x` line.
   precedence over the anchors `trust_anchors` ships.
 
 ### Fixed
+
+- `TokenManager::refresh` answers the failure of the current epoch's mint
+  instead of `Ok`, a directory without a key for that epoch included
+  (`TokenClientError::MissingEpochKey`): a caller that refreshes on a timer
+  took the round for a success and left the wallet without a token until its
+  next round. The later epochs are still asked for first. A request that
+  reaches no API ends the round at once, rather than one time budget per
+  epoch of the horizon. The failure of a later epoch alone still fails no
+  round.
+
+- Two calls refused `session_expired` together log in once: the second no
+  longer drops the session the first one's login opened.
+
+- `MarkedTransport` refuses an answer past 8 MiB, as the `reqwest` transport
+  does.
+
+- The rule that sends a host's traffic to a system tunnel comes into force
+  after every exception to it on Linux (engine `f7a6355`), so a program that
+  looks up its route by the exclusion mark never reads the host as offline
+  while the tunnel comes up.
 
 - A session renewal that fails is tried once more before the call fails, and
   when both fail a session that has not ended yet still carries the call. A

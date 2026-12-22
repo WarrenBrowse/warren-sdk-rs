@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -53,7 +53,9 @@ use tokio_rustls::TlsConnector;
 use warrenguard_socket_bypass::SocketBypass;
 use warrenguard_tun_core::WARREN_TUNNEL_FWMARK;
 
-use crate::transport::{HttpRequest, HttpResponse, HttpTransport, Method, TransportError};
+use crate::transport::{
+    HttpRequest, HttpResponse, HttpTransport, MAX_RESPONSE_LEN, Method, TransportError,
+};
 
 /// Connect + total deadlines, mirroring warren-core and [`ReqwestTransport`].
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -588,6 +590,21 @@ fn date_of(headers: &http::HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Reads `body`, at most [`MAX_RESPONSE_LEN`] bytes of it.
+async fn read_bounded<B>(body: B) -> Result<Vec<u8>, TransportError>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match Limited::new(body, MAX_RESPONSE_LEN).collect().await {
+        Ok(read) => Ok(read.to_bytes().to_vec()),
+        Err(error) if error.is::<LengthLimitError>() => {
+            Err(TransportError::Io("response too large".to_owned()))
+        }
+        Err(_) => Err(TransportError::Io("response read failed".to_owned())),
+    }
+}
+
 impl HttpTransport for MarkedTransport {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let total = TOTAL_TIMEOUT;
@@ -676,13 +693,7 @@ impl MarkedTransport {
             .map_err(|_| TransportError::Io("request failed".to_owned()))?;
         let status = response.status().as_u16();
         let date = date_of(response.headers());
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|_| TransportError::Io("response read failed".to_owned()))?
-            .to_bytes()
-            .to_vec();
+        let body = read_bounded(response.into_body()).await?;
         let response = HttpResponse::new(status, body);
         Ok(match date {
             Some(date) => response.with_date(date),
@@ -796,6 +807,21 @@ mod tests {
                 "the only expected failure is EPERM (missing CAP_NET_ADMIN); got {e:?}"
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_whole_up_to_the_bound_and_refused_past_it() {
+        let of = |len: usize| Full::new(Bytes::from(vec![b' '; len]));
+
+        let largest = read_bounded(of(MAX_RESPONSE_LEN)).await;
+        let past = read_bounded(of(MAX_RESPONSE_LEN + 1)).await;
+
+        assert_eq!(largest.expect("read").len(), MAX_RESPONSE_LEN);
+        assert!(
+            matches!(&past, Err(TransportError::Io(why)) if why == "response too large"),
+            "{:?}",
+            past.map(|body| body.len())
+        );
     }
 
     #[tokio::test]

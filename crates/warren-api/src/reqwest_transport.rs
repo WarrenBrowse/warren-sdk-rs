@@ -5,7 +5,27 @@
 
 use std::time::Duration;
 
-use crate::transport::{HttpRequest, HttpResponse, HttpTransport, Method, TransportError};
+use crate::transport::{
+    HttpRequest, HttpResponse, HttpTransport, MAX_RESPONSE_LEN, Method, TransportError,
+};
+
+/// Reads the body of `response`, at most [`MAX_RESPONSE_LEN`] bytes of it. A
+/// client of this reqwest is answered in gzip, so the announced length bounds
+/// nothing: a caller with its own `reqwest::Client` reads through here too.
+///
+/// # Errors
+///
+/// [`TransportError::Io`] when the body is longer, or stops short.
+pub async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, TransportError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| to_transport_error(&e))? {
+        if chunk.len() > MAX_RESPONSE_LEN - body.len() {
+            return Err(TransportError::Io("response too large".to_owned()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 /// A reqwest-backed transport.
 ///
@@ -239,12 +259,7 @@ impl HttpTransport for ReqwestTransport {
             .get(reqwest::header::DATE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| to_transport_error(&e))?
-            .to_vec();
-        let response = HttpResponse::new(status, body);
+        let response = HttpResponse::new(status, read_body(resp).await?);
         Ok(match date {
             Some(date) => response.with_date(date),
             None => response,
@@ -259,6 +274,7 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     use rustls::{HandshakeKind, ServerConfig};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const CA: &[u8] = include_bytes!("testdata/tls-test-ca.cert.pem");
@@ -285,6 +301,14 @@ mod tests {
     /// The TLS server, answering every request with `answer`.
     async fn server_answering(
         answer: &'static [u8],
+    ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<Seen>) {
+        server_with(move |_| answer.to_vec()).await
+    }
+
+    /// The TLS server, answering a request (its first kilobyte) with what
+    /// `answer` makes of it.
+    async fn server_with(
+        answer: impl Fn(&[u8]) -> Vec<u8> + Send + 'static,
     ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<Seen>) {
         // A server that accepts the hybrid beside the classical groups, as the
         // API's front does.
@@ -318,8 +342,8 @@ mod tests {
                     kx: connection.negotiated_key_exchange_group().map(|g| g.name()),
                 });
                 let mut request = [0u8; 1024];
-                let _ = tls.read(&mut request).await;
-                let _ = tls.write_all(answer).await;
+                let read = tls.read(&mut request).await.unwrap_or(0);
+                let _ = tls.write_all(&answer(&request[..read])).await;
                 let _ = tls.shutdown().await;
             }
         });
@@ -519,6 +543,96 @@ mod tests {
             body: Vec::new(),
             use_sni: true,
         }
+    }
+
+    /// `body` gzipped behind its headers, for a request that accepts gzip;
+    /// as it is otherwise.
+    fn served(request: &[u8], body: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let request = String::from_utf8_lossy(request).to_ascii_lowercase();
+        let gzip = request
+            .lines()
+            .any(|line| line.starts_with("accept-encoding:") && line.contains("gzip"));
+        let (encoding, body) = if gzip {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(body).unwrap();
+            ("Content-Encoding: gzip\r\n", encoder.finish().unwrap())
+        } else {
+            ("", body.to_vec())
+        };
+        let mut answer = format!(
+            "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(&body);
+        answer
+    }
+
+    /// The signed documents are mostly hex and base64 text, and a cold connect
+    /// reads them in the first round trips of a new connection.
+    #[tokio::test]
+    async fn an_answer_is_asked_for_compressed_and_handed_back_as_it_was() {
+        let document = "0123456789abcdef".repeat(4096);
+        let (body, sent) = (document.clone(), Arc::new(AtomicUsize::new(0)));
+        let wire = sent.clone();
+        let (port, _seen) = server_with(move |request| {
+            let answer = served(request, body.as_bytes());
+            wire.store(answer.len(), Ordering::SeqCst);
+            answer
+        })
+        .await;
+        let transport = ReqwestTransport::with_roots(&test_roots()).unwrap();
+
+        let response = transport
+            .execute(get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap();
+
+        assert_eq!(response.body, document.as_bytes());
+        assert!(
+            sent.load(Ordering::SeqCst) < document.len() / 2,
+            "the answer crossed the wire uncompressed"
+        );
+    }
+
+    /// A few kilobytes of gzip open into gigabytes: the reading stops at the
+    /// bound, whatever the server announced.
+    #[tokio::test]
+    async fn an_answer_past_the_bound_is_refused_compressed_or_not() {
+        for gzip in [true, false] {
+            let (port, _seen) = server_with(move |request| {
+                let request = if gzip { request } else { b"" };
+                served(request, &vec![b' '; MAX_RESPONSE_LEN + 1])
+            })
+            .await;
+            let transport = ReqwestTransport::with_roots(&test_roots()).unwrap();
+
+            let refused = transport
+                .execute(get(format!("https://localhost:{port}/")))
+                .await;
+
+            assert!(
+                matches!(&refused, Err(TransportError::Io(why)) if why == "response too large"),
+                "gzip {gzip}: {:?}",
+                refused.map(|response| response.body.len())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_the_largest_size_is_read_whole() {
+        let (port, _seen) =
+            server_with(|request| served(request, &vec![b' '; MAX_RESPONSE_LEN])).await;
+        let transport = ReqwestTransport::with_roots(&test_roots()).unwrap();
+
+        let response = transport
+            .execute(get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap();
+
+        assert_eq!(response.body.len(), MAX_RESPONSE_LEN);
     }
 
     /// The book learns which address answered for which host, so a caller can

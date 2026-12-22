@@ -5,6 +5,7 @@
 
 use std::convert::Infallible;
 
+use futures_util::future::join_all;
 use warren_contract::envelope::MAX_ENVELOPE_LEN;
 use warren_contract::product::{ANCHOR_SUCCESSION_PATH_V3, Anchor, AnchorSuccessionChain};
 use warren_contract::v3_read::{V3Read, V3Refusal, read_v3_sticky};
@@ -121,7 +122,7 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     /// applies it, keeping each generation verified (and handing it to the
     /// anchors' store). `true` when an anchor advanced. A chain the route
     /// does not serve, or one the follower refuses, leaves that anchor as
-    /// it is held. Runs by itself before the first `/v3` read and after a
+    /// it is held. Runs by itself with the first `/v3` read and after a
     /// refused document; an app may call it at start.
     ///
     /// # Errors
@@ -131,9 +132,18 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         let Some(anchors) = self.followed.as_ref().filter(|a| a.follows()) else {
             return Ok(false);
         };
+        // Asked for together, since every reader of a cold client waits for
+        // all of them, and applied in the order of the anchors.
+        let chains = join_all(
+            anchors
+                .anchors()
+                .into_iter()
+                .map(|anchor| async move { (anchor, self.anchor_succession(anchor).await) }),
+        )
+        .await;
         let mut advanced = false;
-        for anchor in anchors.anchors() {
-            let chain = match self.anchor_succession(anchor).await {
+        for (anchor, chain) in chains {
+            let chain = match chain {
                 Ok(Some(chain)) => chain,
                 // Never rotated, or a route that answers nothing usable:
                 // the anchor held stays, and the documents decide.
@@ -199,7 +209,8 @@ impl<T: HttpTransport> WarrenApiClient<T> {
     ///   status is [`ClientError::ServerStatus`].
     ///
     /// `path` is the route path constant, the key of its mark. The first
-    /// read of a client follows the anchors before it asks.
+    /// read of a client follows the anchors while it asks, and judges the
+    /// answer under what they reached.
     ///
     /// # Errors
     ///
@@ -233,9 +244,13 @@ impl<T: HttpTransport> WarrenApiClient<T> {
             }
             return Ok(V3Document::Legacy);
         }
-        self.follow_at_start(anchors).await?;
         let request = self.unsigned_request(Method::Get, path, Vec::new());
-        let response = self.send_through_fallback(request).await?;
+        // Asked for together, judged in order: nothing of the document is
+        // looked at before the anchors were followed.
+        let ((), response) = tokio::try_join!(
+            self.follow_at_start(anchors),
+            self.send_through_fallback(request)
+        )?;
         let status = response.status;
         let body = String::from_utf8_lossy(&response.body).into_owned();
         // The verifier and then the caller's policy: a document the policy

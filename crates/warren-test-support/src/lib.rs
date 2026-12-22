@@ -87,13 +87,16 @@ type ExitAead = HpkeChaCha20Poly1305;
 type ExitKdf = HkdfSha256;
 type ExitKem = X25519HkdfSha256;
 
+/// The public half of the key a fake exit opens setups with.
+pub type SealPublicKey = [u8; warrenguard_suite::seal::classical::KEY_LEN];
+
 /// The keys a [`spawn_fake_multihop_exit`] publishes, as a client would read
 /// them from a verified multihop directory.
 pub struct MultihopExitKeys {
     /// Ed25519 TLS / raw-public-key identity (pinned by the client).
     pub ed25519_pubkey: [u8; 32],
     /// X25519 HPKE recipient key the client seals setup + data frames to.
-    pub x25519_pubkey: [u8; 32],
+    pub x25519_pubkey: SealPublicKey,
     /// 16-byte cleartext routing tag.
     pub exit_id: [u8; EXIT_ID_LEN],
 }
@@ -228,7 +231,7 @@ async fn spawn_fake_multihop_exit_with(
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
-    let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
+    let x25519_pubkey: SealPublicKey = recipient_pub.to_bytes().into();
     let exit_id = [0x11u8; EXIT_ID_LEN];
 
     let cfg = make_server_config(&exit_key, tls_provider, &[ALPN_H3]).expect("server config");
@@ -649,7 +652,7 @@ pub struct SealKeyRotation {
 }
 
 impl SealKeyRotation {
-    fn drawn() -> (Self, [u8; 32]) {
+    fn drawn() -> (Self, SealPublicKey) {
         let (private, public) = ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
         let rotation = Self {
             held: Arc::new(std::sync::Mutex::new(Arc::new(private))),
@@ -669,7 +672,7 @@ impl SealKeyRotation {
     ///
     /// Panics if a holder of the lock panicked (test helper).
     #[must_use]
-    pub fn rotate(&self) -> [u8; 32] {
+    pub fn rotate(&self) -> SealPublicKey {
         let (private, public) = ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
         *self.held.lock().expect("seal key lock") = Arc::new(private);
         public.to_bytes().into()
@@ -1010,7 +1013,7 @@ pub async fn spawn_observed_multihop_exit(
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
-    let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
+    let x25519_pubkey: SealPublicKey = recipient_pub.to_bytes().into();
 
     let mut cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
         .expect("server config");
@@ -1070,7 +1073,7 @@ pub async fn spawn_draining_multihop_exit(
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (_recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
-    let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
+    let x25519_pubkey: SealPublicKey = recipient_pub.to_bytes().into();
 
     let cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
         .expect("server config");
@@ -1130,7 +1133,7 @@ pub async fn spawn_refusing_multihop_exit(
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (_recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
-    let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
+    let x25519_pubkey: SealPublicKey = recipient_pub.to_bytes().into();
     let cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])
         .expect("server config");
     let endpoint = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap())
@@ -1223,7 +1226,7 @@ async fn spawn_netstack_exit_with_control(
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
-    let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
+    let x25519_pubkey: SealPublicKey = recipient_pub.to_bytes().into();
     let (drain_tx, mut drain_rx) = tokio::sync::watch::channel(None);
     let control = NetstackExitControl {
         drain: Arc::new(drain_tx),
@@ -1406,7 +1409,7 @@ pub async fn spawn_replaying_multihop_exit(exit_key: SigningKey) -> (SocketAddr,
     let ed25519_pubkey = exit_key.verifying_key().to_bytes();
     let (recipient_priv, recipient_pub) =
         ExitKem::gen_keypair(&mut rand_core::UnwrapErr(rand_core::OsRng));
-    let x25519_pubkey: [u8; 32] = recipient_pub.to_bytes().into();
+    let x25519_pubkey: SealPublicKey = recipient_pub.to_bytes().into();
     let exit_id = [0x11u8; EXIT_ID_LEN];
 
     let cfg = make_server_config(&exit_key, default_crypto_provider(), &[ALPN_H3])

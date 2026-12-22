@@ -21,6 +21,7 @@ use warren_api::ReqwestTransport;
 use warrenguard_config::TUNNEL_GATEWAY_IP;
 
 use crate::error::{BuildError, SdkError};
+use crate::fleet::Fleet;
 use crate::proxy::{ProxyHandle, addressing_from_session, serve_proxy_over_sink};
 use crate::supervisor::{
     EstablishedTunnel, SupervisedPacketHandle, SupervisedProxyHandle, establish_multihop,
@@ -685,6 +686,7 @@ impl WarrenClientBuilder {
             multihop_generation_store: self.multihop_generation_store,
             server_key_store: self.server_key_store,
             rtt_cache: Arc::new(Mutex::new(RttCache::new())),
+            held_fleet: Mutex::new(None),
             stand_aside_api_base,
             #[cfg(test)]
             drain_fraction: None,
@@ -697,6 +699,16 @@ impl WarrenClientBuilder {
 fn setup_clock_of<T: HttpTransport>(api: &WarrenApiClient<T>) -> warren_transport::SetupClock {
     let clock = Arc::clone(api.server_clock());
     Arc::new(move || clock.now())
+}
+
+/// A signed exit list this client has taken.
+struct TakenList {
+    exits: ExitSelector,
+    /// Unix seconds, past which its withdrawals no longer speak for the
+    /// fleet.
+    expires_at: u64,
+    signed_at: u64,
+    generation: u64,
 }
 
 /// The Warren client over the bundled reqwest transport: the type most apps use.
@@ -753,6 +765,9 @@ pub struct WarrenClient<T> {
     /// populate it. Empty until the first connect, so selection is
     /// weight-only until real measurements accumulate.
     pub(crate) rtt_cache: Arc<Mutex<RttCache>>,
+    /// The newest signed list and directory read together, which a pinned
+    /// datapath starts from while the read is recent.
+    pub(crate) held_fleet: Mutex<Option<crate::pin::HeldRoster>>,
     /// The API base a supervised proxy checks the host route against, when it
     /// was built to stand aside behind a system Warren tunnel.
     pub(crate) stand_aside_api_base: Option<String>,
@@ -969,30 +984,105 @@ impl<T: HttpTransport> WarrenClient<T> {
     /// signature/version, [`SdkError::StaleRelayList`] if expired, and
     /// [`SdkError::RolledBackRelayList`] if the generation regressed.
     pub async fn fetch_exits(&self) -> Result<ExitSelector, SdkError> {
-        Ok(self.fetch_exits_with_expiry().await?.0)
+        let read = self.read_relay_list().await?;
+        Ok(self.take_relay_list(read)?.exits)
     }
 
-    /// [`Self::fetch_exits`], with the list's signed expiry (unix seconds),
-    /// past which its withdrawals no longer speak for the fleet, when it was
-    /// signed, and its generation.
-    pub(crate) async fn fetch_exits_with_expiry(
+    /// What the network serves now: [`Self::fetch_exits`] and
+    /// [`Self::fetch_multihop_directory_full`] in the time of the slower of
+    /// the two. Both are asked for at once, then taken in that order, so the
+    /// directory's exits carry the seal keys this very list certifies.
+    ///
+    /// A pinned datapath started within half a minute of this read
+    /// ([`Self::start_proxy_supervised_pinned`],
+    /// [`Self::start_tun_supervised_pinned`]) dials from it instead of
+    /// reading both again.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::fetch_exits`], then those of
+    /// [`Self::fetch_multihop_directory_full`]. The list is taken even when
+    /// the directory is refused.
+    pub async fn fetch_fleet(&self) -> Result<Fleet, SdkError> {
+        Ok(self.read_fleet().await?.0)
+    }
+
+    /// [`Self::fetch_fleet`], and the same read as a pinned datapath picks on
+    /// it.
+    async fn read_fleet(&self) -> Result<(Fleet, crate::pin::Roster), SdkError> {
+        let (list, directory) =
+            tokio::join!(self.read_relay_list(), self.read_multihop_directory());
+        let list = self.take_relay_list(list?)?;
+        let directory = self.take_multihop_directory(directory?)?;
+        let roster = crate::pin::Roster {
+            directory: directory.exits.clone(),
+            directory_generation: directory.generation,
+            relays: list.exits.relays().to_vec(),
+            evicted: list.exits.evicted().to_vec(),
+            expires_at: list.expires_at,
+            signed_at: list.signed_at,
+            generation: list.generation,
+        };
+        crate::pin::HeldRoster::take(
+            &mut self
+                .held_fleet
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            roster.clone(),
+            warren_discovery::ListRead::now(),
+        );
+        let fleet = Fleet {
+            exits: list.exits,
+            directory,
+        };
+        Ok((fleet, roster))
+    }
+
+    /// The newest fleet [`Self::fetch_fleet`] or a pinned datapath of this
+    /// client read, for the next one to start from. `None` once
+    /// [`Self::fetch_exits`] or [`Self::fetch_multihop_directory_full`] took
+    /// a newer document alone.
+    pub(crate) fn held_fleet(&self) -> Option<crate::pin::HeldRoster> {
+        let held = self
+            .held_fleet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        held.is_at_the_floors(
+            self.generation_store.load_floor(),
+            self.multihop_generation_store.load_floor(),
+        )
+        .then_some(held)
+    }
+
+    /// Asks the API for the signed exit list and verifies it; whether it
+    /// came from the legacy route. Changes nothing of this client.
+    async fn read_relay_list(
         &self,
-    ) -> Result<(ExitSelector, u64, u64, u64), SdkError> {
+    ) -> Result<(warren_discovery::VerifiedRelayList, bool), SdkError> {
         // A client following composite anchors reads `/v3/exits` under its
         // server anchor; `/v2/exits` only when that route answers `404` and
         // never served this client a list it took. The policy runs inside
         // the `/v3` read, so a stale or rolled back list leaves the route
         // unmarked.
         let floor = self.generation_store.load_floor();
-        let (verified, legacy) = match self
+        match self
             .api
             .relay_list_v3(|list| accept_relay_list(list.expires_at, list.generation, floor))
             .await?
         {
-            V3Document::Accepted(verified) => (verified.into(), false),
-            V3Document::NotAccepted(refusal) => return Err(refusal),
-            V3Document::Legacy => (self.verify_relay_list_v2().await?, true),
-        };
+            V3Document::Accepted(verified) => Ok((verified.into(), false)),
+            V3Document::NotAccepted(refusal) => Err(refusal),
+            V3Document::Legacy => Ok((self.verify_relay_list_v2().await?, true)),
+        }
+    }
+
+    /// Takes a list [`Self::read_relay_list`] verified: raises the floor, and
+    /// holds the seal keys and the server key it speaks for.
+    fn take_relay_list(
+        &self,
+        (verified, legacy): (warren_discovery::VerifiedRelayList, bool),
+    ) -> Result<TakenList, SdkError> {
         // The policy once more, on the list either route gave: the `/v2`
         // list has not met it yet, and another reader may have raised the
         // floor since the `/v3` read loaded it.
@@ -1019,12 +1109,12 @@ impl<T: HttpTransport> WarrenClient<T> {
             store.store_pin(&verified.server_pubkey_hex);
         }
 
-        Ok((
-            ExitSelector::read_at(verified.relays, warren_discovery::ListRead::now()),
-            verified.expires_at,
-            verified.signed_at,
-            verified.generation,
-        ))
+        Ok(TakenList {
+            exits: ExitSelector::read_at(verified.relays, warren_discovery::ListRead::now()),
+            expires_at: verified.expires_at,
+            signed_at: verified.signed_at,
+            generation: verified.generation,
+        })
     }
 
     /// `/v2/exits`, verified under the pinned (or first-use) server keys.
@@ -1142,11 +1232,28 @@ impl<T: HttpTransport> WarrenClient<T> {
     pub async fn fetch_multihop_directory_full(
         &self,
     ) -> Result<warren_discovery::VerifiedDirectory, SdkError> {
-        let (mut verified, legacy) = match self.fetch_multihop_directory_v3().await? {
+        let read = self.read_multihop_directory().await?;
+        self.take_multihop_directory(read)
+    }
+
+    /// Asks the API for the signed directory and verifies it; whether it
+    /// came from the legacy route. Changes nothing of this client.
+    async fn read_multihop_directory(
+        &self,
+    ) -> Result<(warren_discovery::VerifiedDirectory, bool), SdkError> {
+        Ok(match self.fetch_multihop_directory_v3().await? {
             Some(verified) => (verified, false),
             None => (self.fetch_multihop_directory_v2().await?, true),
-        };
+        })
+    }
 
+    /// Takes a directory [`Self::read_multihop_directory`] verified: raises
+    /// the floors, holds the node identities, and gives its exits the seal
+    /// keys the list taken last certifies.
+    fn take_multihop_directory(
+        &self,
+        (mut verified, legacy): (warren_discovery::VerifiedDirectory, bool),
+    ) -> Result<warren_discovery::VerifiedDirectory, SdkError> {
         // Freshness, and anti-rollback on the directory's own generation
         // sequence (separate from the signed exit list): reject a replayed
         // older-but-signed directory. The `/v3` read ran it already; this
@@ -2358,20 +2465,7 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
         let client = Arc::clone(self);
         Arc::new(move || {
             let client = Arc::clone(&client);
-            Box::pin(async move {
-                let (exits, expires_at, signed_at, generation) =
-                    client.fetch_exits_with_expiry().await?;
-                let directory = client.fetch_multihop_directory_full().await?;
-                Ok(crate::pin::Roster {
-                    directory: directory.exits,
-                    directory_generation: directory.generation,
-                    relays: exits.relays().to_vec(),
-                    evicted: exits.evicted().to_vec(),
-                    expires_at,
-                    signed_at,
-                    generation,
-                })
-            })
+            Box::pin(async move { Ok(client.read_fleet().await?.1) })
         })
     }
 
@@ -2414,7 +2508,8 @@ impl<T: HttpTransport + 'static> WarrenClient<T> {
             self.auth.seal_floor(),
             fetch,
         )
-        .with_signed_floors(self.auth.floors.clone());
+        .with_signed_floors(self.auth.floors.clone())
+        .starting_from(self.held_fleet());
         self.start_pinned_on(connector, listeners, dns_server, egress_probe)
             .await
     }

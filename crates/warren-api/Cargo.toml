@@ -53,9 +53,15 @@ tracing = { workspace = true }
 # whose own clock drifted stamps its signed requests with (`clock`).
 httpdate = "1"
 
+# Asks for the succession chain of every anchor at once.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+
 # Optional batteries-included transport. Off by default so the pure request
-# builder stays cheap to compile and test; the SDK facade enables it.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"], optional = true }
+# builder stays cheap to compile and test; the SDK facade enables it. `gzip`
+# halves the signed documents a cold connect reads, and turns itself on in
+# every client of this reqwest: read their bodies with
+# `reqwest_transport::read_body`, which bounds what they open into.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip"], optional = true }
 
 # Optional socket-marked control-plane transport (feature `marked-transport`).
 # reqwest cannot set SO_MARK on its sockets, so the privileged daemon path uses
@@ -103,6 +109,8 @@ marked-transport = [
 [dev-dependencies]
 # `test-util`: the registration retry tests run on paused time.
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "sync", "time", "test-util"] }
+# Compresses the answers of the reqwest transport's test server.
+flate2 = "1"
 # A local TLS server that issues session tickets, for the reqwest transport's
 # no-resumption test.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

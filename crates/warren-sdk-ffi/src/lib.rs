@@ -36,6 +36,7 @@ use warren_sdk::api::{
     BanReasonCode, BlindingKey, ClientError, DeviceId, DeviceListResponse, DevicePlatform,
     PubkeySs58, RegisterAccountRequest,
 };
+use warren_sdk::discovery::VerifiedExit;
 use warren_sdk::identity::{WarrenIdentity, ss58};
 use warren_sdk::net::{ForwardedPort, MapProto, ProxyConfig, ProxyCredentials};
 use warren_sdk::transport::{Backoff, ConnectionState, FatalCause, RetryError, connect_with_state};
@@ -1337,20 +1338,17 @@ impl WarrenFfiClient {
         Ok(check.is_exit)
     }
 
-    /// Fetches and verifies the signed multihop directory, returning the trusted
-    /// exits (public data, safe to display in a server picker).
+    /// Fetches and verifies the signed exit list and the signed multihop
+    /// directory, returning the exits both name (public data, safe to display
+    /// in a server picker).
     ///
     /// # Errors
     ///
-    /// [`FfiError::Client`] if no directory is published, it fails verification,
-    /// is expired, rolled back, or the fetch fails; [`FfiError::ServerStatus`]
+    /// [`FfiError::Client`] if either document is missing, fails verification,
+    /// is expired, rolled back, or its fetch fails; [`FfiError::ServerStatus`]
     /// on a non-2xx API reply.
     pub async fn fetch_multihop_exits(&self) -> Result<Vec<FfiExit>, FfiError> {
-        let exits = self
-            .inner
-            .fetch_multihop_directory()
-            .await
-            .map_err(map_sdk_error)?;
+        let exits = self.vouched_exits().await.map_err(map_sdk_error)?;
         Ok(exits
             .into_iter()
             .map(|e| FfiExit {
@@ -1399,12 +1397,11 @@ impl WarrenFfiClient {
             }
         };
 
-        // One attempt = re-verify the directory, pick the exit, dial. Transient
+        // One attempt = re-verify the documents, pick the exit, dial. Transient
         // failures retry with full-jitter backoff; each transition is reported.
         let attempt = || async {
             let exit = self
-                .inner
-                .fetch_multihop_directory()
+                .vouched_exits()
                 .await?
                 .into_iter()
                 .find(|e| e.exit_id == want)
@@ -1463,8 +1460,7 @@ impl WarrenFfiClient {
         // Pick the exit once up front so a bad id fails fast; the supervisor then
         // reconnects to this same exit across drops.
         let exit = self
-            .inner
-            .fetch_multihop_directory()
+            .vouched_exits()
             .await
             .map_err(map_sdk_error)?
             .into_iter()
@@ -1547,14 +1543,10 @@ impl WarrenFfiClient {
         })?;
         let cfg = build_proxy_config(socks5, options)?;
         // Resolve the candidates once, preserving the caller's priority order.
-        let directory = self
-            .inner
-            .fetch_multihop_directory()
-            .await
-            .map_err(map_sdk_error)?;
+        let known = self.vouched_exits().await.map_err(map_sdk_error)?;
         let exits: Vec<_> = wanted
             .iter()
-            .filter_map(|id| directory.iter().find(|e| &e.exit_id == id).cloned())
+            .filter_map(|id| known.iter().find(|e| &e.exit_id == id).cloned())
             .collect();
         if exits.is_empty() {
             return Err(map_sdk_error(SdkError::NoMultihopExit));
@@ -1566,6 +1558,15 @@ impl WarrenFfiClient {
             .await
             .map_err(map_sdk_error)?;
         Ok(wrap_supervised(handle, observer))
+    }
+}
+
+impl WarrenFfiClient {
+    /// The exits an app may dial, read together with the list that certifies
+    /// the keys they are sealed to: a directory read alone would leave a dial
+    /// on the keys an exit no longer opens.
+    async fn vouched_exits(&self) -> Result<Vec<VerifiedExit>, SdkError> {
+        Ok(self.inner.fetch_fleet().await?.vouched_exits())
     }
 }
 

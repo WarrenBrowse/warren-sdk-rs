@@ -164,6 +164,64 @@ fn a_pin_by_exit_key_or_id_matches_that_exit_alone() {
     assert!(ExitPin::ExitId([2; 16]).matches(&exit(2, "DE")));
 }
 
+/// What `served` answers now, as a client that has just read it holds it.
+async fn just_read(served: &Arc<Served>) -> HeldRoster {
+    let mut held = None;
+    let roster = served.fetch()().await.expect("served");
+    assert!(HeldRoster::take(&mut held, roster, ListRead::now()));
+    held.expect("held")
+}
+
+fn seeded(served: &Arc<Served>, held: HeldRoster) -> PinnedConnector {
+    PinnedConnector::new(
+        nl(),
+        PinPolicy::Strict,
+        false,
+        warren_transport::KemSuite::Dhkem,
+        served.fetch(),
+    )
+    .starting_from(Some(held))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connector_given_a_list_just_read_picks_on_it_without_reading_again() {
+    let served = Served::new(true);
+    let held = just_read(&served).await;
+    let read = served.fetches();
+    let pinned = seeded(&served, held);
+
+    assert_eq!(pinned.next_exit().await.country, "NL");
+
+    assert_eq!(served.fetches(), read);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connector_given_a_list_reads_again_once_its_dial_failed() {
+    let served = Served::new(true);
+    let held = just_read(&served).await;
+    let read = served.fetches();
+    let pinned = seeded(&served, held);
+    let picked = pinned.next_exit().await;
+
+    pinned.dial_failed(picked.exit_id);
+    pinned.next_exit().await;
+
+    assert_eq!(served.fetches(), read + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connector_given_a_list_read_too_long_ago_reads_again_before_it_picks() {
+    let served = Served::new(true);
+    let mut held = just_read(&served).await;
+    held.last_read = ListRead::from_saved_wall(now_unix_secs() - ASKED_READ_INTERVAL.as_secs());
+    let read = served.fetches();
+    let pinned = seeded(&served, held);
+
+    pinned.next_exit().await;
+
+    assert_eq!(served.fetches(), read + 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn strict_waits_while_the_pin_is_withdrawn_and_dials_it_once_it_is_served_again() {
     let served = Served::new(false);

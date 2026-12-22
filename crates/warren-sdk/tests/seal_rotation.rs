@@ -21,7 +21,9 @@ use warren_sdk::api::{
 use warren_sdk::discovery::VerifiedExit;
 use warren_sdk::identity::WarrenIdentity;
 use warren_sdk::net::ProxyConfig;
-use warren_sdk::{Circuit, ConnectionState, WarrenClient};
+use warren_sdk::{
+    Circuit, ConnectionState, ExitPin, PinPolicy, ProxyListeners, SdkError, WarrenClient,
+};
 use warren_test_support::MultihopExitKeys;
 use warren_transport::SessionAdmission;
 use warrenguard_multihop::seal_rotation::{SealRotationStatement, SignedSealRotation};
@@ -37,20 +39,42 @@ const BASE: &str = "https://api.example.test";
 const DIRECTORY_KEY: [u8; 32] = [0x5a; 32];
 
 /// Answers each path from a table that a test may change between reads,
-/// `404` for any other.
+/// `404` for any other, and records every path asked.
 #[derive(Clone, Default)]
-struct Routes(Arc<Mutex<HashMap<String, String>>>);
+struct Routes {
+    bodies: Arc<Mutex<HashMap<String, String>>>,
+    asked: Arc<Mutex<Vec<String>>>,
+    /// A path answered only once another one was asked for.
+    held: Arc<Mutex<Option<(String, String)>>>,
+}
 
 impl Routes {
     fn serve(&self, path: &str, body: String) {
-        self.0.lock().unwrap().insert(path.to_owned(), body);
+        self.bodies.lock().unwrap().insert(path.to_owned(), body);
+    }
+
+    /// Answers `path` only once `other` was asked for.
+    fn hold_until_asked(&self, path: &str, other: &str) {
+        *self.held.lock().unwrap() = Some((path.to_owned(), other.to_owned()));
+    }
+
+    fn times_asked(&self, path: &str) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|asked| *asked == path).count()
     }
 }
 
 impl HttpTransport for Routes {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let path = request.url.strip_prefix(BASE).unwrap_or(&request.url);
-        Ok(match self.0.lock().unwrap().get(path) {
+        self.asked.lock().unwrap().push(path.to_owned());
+        let held = self.held.lock().unwrap().clone();
+        if let Some((_, other)) = held.filter(|(held, _)| held == path) {
+            while self.times_asked(&other) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        Ok(match self.bodies.lock().unwrap().get(path) {
             Some(body) => HttpResponse::new(200, body.clone().into_bytes()),
             None => HttpResponse::new(404, b"not found".to_vec()),
         })
@@ -252,6 +276,142 @@ async fn a_session_seals_to_the_key_the_exit_certified_in_the_relay_list() {
 
     assert_eq!(exit.exit_x25519_multihop_pubkey, keys.x25519_pubkey);
     assert_eq!(sink.session().assigned_ipv4(), Ipv4Addr::new(10, 66, 0, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fleet_read_asks_for_both_documents_at_once_and_applies_the_list_first() {
+    let fleet = Fleet::new();
+    let node_key = LegacyKey::from_bytes(&[9; 32]);
+    let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(node_key.clone()).await;
+    let routes = Routes::default();
+    routes.serve("/v2/multihop/directory", fleet.directory(addr, &keys));
+    routes.serve(
+        "/v3/exits",
+        fleet.relay_list(7, vec![certifying(&node_key, &keys, keys.x25519_pubkey)]),
+    );
+    // The list answers last: read one after the other, it never would.
+    routes.hold_until_asked("/v3/exits", "/v2/multihop/directory");
+    let client = fleet.client(&routes);
+
+    let read = tokio::time::timeout(Duration::from_secs(5), client.fetch_fleet())
+        .await
+        .expect("the directory does not wait for the list")
+        .expect("both documents");
+
+    let exit = read
+        .directory
+        .exits
+        .iter()
+        .find(|exit| exit.exit_id == keys.exit_id)
+        .expect("the directory names the fake exit");
+    assert_eq!(
+        exit.exit_x25519_multihop_pubkey, keys.x25519_pubkey,
+        "the directory's exits carry the seal keys the list certifies"
+    );
+}
+
+#[tokio::test]
+async fn a_fleet_read_without_a_directory_says_so_and_keeps_the_list_it_verified() {
+    let fleet = Fleet::new();
+    let routes = Routes::default();
+    routes.serve("/v3/exits", fleet.relay_list(7, Vec::new()));
+    let client = fleet.client(&routes);
+
+    let refused = client.fetch_fleet().await;
+
+    assert!(
+        matches!(refused, Err(SdkError::NoMultihopDirectory)),
+        "{:?}",
+        refused.err()
+    );
+    routes.serve("/v3/exits", fleet.relay_list(6, Vec::new()));
+    let rolled_back = client.fetch_exits().await;
+    assert!(
+        matches!(rolled_back, Err(SdkError::RolledBackRelayList { .. })),
+        "the list of generation 7 raised the floor: {:?}",
+        rolled_back.err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_start_dials_from_the_fleet_the_client_has_just_read() {
+    let fleet = Fleet::new();
+    let node_key = LegacyKey::from_bytes(&[9; 32]);
+    let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(node_key.clone()).await;
+    let routes = Routes::default();
+    routes.serve("/v2/multihop/directory", fleet.directory(addr, &keys));
+    routes.serve(
+        "/v3/exits",
+        fleet.relay_list(7, vec![certifying(&node_key, &keys, keys.x25519_pubkey)]),
+    );
+    let client = Arc::new(fleet.client(&routes));
+    client.fetch_fleet().await.expect("both documents");
+    let listeners = ProxyListeners::bind(&ProxyConfig {
+        socks5: "127.0.0.1:0".parse().unwrap(),
+        ..ProxyConfig::default()
+    })
+    .await
+    .expect("a loopback listener");
+
+    let proxy = Arc::clone(&client)
+        .start_proxy_supervised_pinned(
+            ExitPin::ExitId(keys.exit_id),
+            PinPolicy::Strict,
+            &listeners,
+            None,
+        )
+        .await
+        .expect("the pinned proxy");
+    proxy
+        .first_session(Duration::from_secs(10))
+        .await
+        .expect("a first session");
+
+    assert_eq!(routes.times_asked("/v3/exits"), 1);
+    assert_eq!(routes.times_asked("/v2/multihop/directory"), 1);
+}
+
+/// The newer list is the one that may drain or evict the exit about to be
+/// dialed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_start_reads_again_once_the_client_took_a_newer_list_alone() {
+    let fleet = Fleet::new();
+    let node_key = LegacyKey::from_bytes(&[9; 32]);
+    let (addr, keys) = warren_test_support::spawn_fake_multihop_exit(node_key.clone()).await;
+    let routes = Routes::default();
+    let certified = || vec![certifying(&node_key, &keys, keys.x25519_pubkey)];
+    routes.serve("/v2/multihop/directory", fleet.directory(addr, &keys));
+    routes.serve("/v3/exits", fleet.relay_list(7, certified()));
+    let client = Arc::new(fleet.client(&routes));
+    client.fetch_fleet().await.expect("both documents");
+    routes.serve("/v3/exits", fleet.relay_list(8, certified()));
+    client.fetch_exits().await.expect("the newer list");
+    let listeners = ProxyListeners::bind(&ProxyConfig {
+        socks5: "127.0.0.1:0".parse().unwrap(),
+        ..ProxyConfig::default()
+    })
+    .await
+    .expect("a loopback listener");
+
+    let proxy = Arc::clone(&client)
+        .start_proxy_supervised_pinned(
+            ExitPin::ExitId(keys.exit_id),
+            PinPolicy::Strict,
+            &listeners,
+            None,
+        )
+        .await
+        .expect("the pinned proxy");
+    proxy
+        .first_session(Duration::from_secs(10))
+        .await
+        .expect("a first session");
+
+    assert_eq!(
+        routes.times_asked("/v2/multihop/directory"),
+        2,
+        "the start judged on the list of generation 7"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

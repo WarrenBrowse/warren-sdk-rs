@@ -284,6 +284,8 @@ struct Api(Arc<FakeApi>);
 
 impl HttpTransport for Api {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        // Two calls made together are in flight together, as on a network.
+        tokio::task::yield_now().await;
         Ok(self.0.handle(&request))
     }
 }
@@ -454,6 +456,27 @@ async fn a_session_the_api_forgot_is_replaced_and_the_call_sent_again() {
         paths(&api.seen())[4..],
         ["/v1/subscription", "/v2/auth/login", "/v1/subscription"]
     );
+}
+
+/// A cold start registers the device and mints at once: the second refusal
+/// must not throw away the session the first one's login just opened.
+#[tokio::test]
+async fn two_calls_refused_together_for_a_forgotten_session_log_in_once() {
+    let api = FakeApi::new(true);
+    api.session_ttl
+        .store(SESSION_TTL_SECS - 60, Ordering::SeqCst);
+    let client = client(&api);
+    client.subscription().await.expect("served");
+    api.forget_sessions();
+    // The next session ends at another second than the forgotten one, as any
+    // does that was not opened within the same second.
+    api.session_ttl.store(SESSION_TTL_SECS, Ordering::SeqCst);
+
+    let (one, other) = tokio::join!(client.subscription(), client.subscription());
+
+    one.expect("served under the new session");
+    other.expect("served under the new session");
+    assert_eq!(api.grants(), 2);
 }
 
 #[tokio::test]

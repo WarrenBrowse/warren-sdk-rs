@@ -1186,13 +1186,22 @@ impl<T: HttpTransport> WarrenApiClient<T> {
         Ok(session)
     }
 
-    /// Forgets the session or the `/v1` fallback the API refused, so the
-    /// next call logs in again. `false` when `/v2` is off or the account is
-    /// closed: nothing to ask.
-    async fn ask_again(&self) -> bool {
+    /// Forgets the session `refused`, or the `/v1` fallback the API refused
+    /// (`None`), so the next call logs in again. A session opened since by a
+    /// call refused beside this one is kept: the next call runs under it.
+    /// `false` when `/v2` is off or the account is closed: nothing to ask.
+    async fn ask_again(&self, refused: Option<&SessionCredential>) -> bool {
         let mut auth = self.auth.lock().await;
         if matches!(*auth, Auth::Off | Auth::Closed) {
             return false;
+        }
+        // Told apart by when they end: two opened within one second read as
+        // the same, which costs one more login.
+        if let Auth::Session(held) = &*auth
+            && refused.map(SessionCredential::expires_at_unix_secs)
+                != Some(held.expires_at_unix_secs())
+        {
+            return true;
         }
         *auth = Auth::Unknown;
         self.v1_revocations_believed.store(false, Ordering::Release);
@@ -1375,7 +1384,7 @@ impl<T: HttpTransport> WarrenApiClient<T> {
             if !logged_in_again
                 && resp.status == 401
                 && refusal_of(&resp) == Some(ask_again)
-                && self.ask_again().await
+                && self.ask_again(session.as_ref()).await
             {
                 logged_in_again = true;
                 continue;

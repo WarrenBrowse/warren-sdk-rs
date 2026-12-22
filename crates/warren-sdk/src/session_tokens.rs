@@ -61,6 +61,10 @@ const MINT_HORIZON: u64 = 2;
 
 type RefreshFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TokenClientError>> + Send + 'a>>;
 
+/// Called once a refresh has the issuer's answer for the current epoch
+/// ([`TokenManager::refresh_announcing`]).
+type Announce = Box<dyn FnOnce() + Send>;
+
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// A wallet's session-token batch, erased over the HTTP transport.
@@ -70,7 +74,7 @@ trait TokenBatch: Send + Sync {
     /// Whether the batch holds a token for the epoch `now` falls in, held by
     /// a live session or not.
     fn holds_current(&self, now_unix_secs: u64) -> bool;
-    fn refresh(&self, now_unix_secs: u64) -> RefreshFuture<'_>;
+    fn refresh(&self, now_unix_secs: u64, current_settled: Announce) -> RefreshFuture<'_>;
     /// Whether the batch's device was revoked; never, for a batch with no
     /// device.
     fn device_revoked(&self) -> bool {
@@ -108,8 +112,8 @@ impl<T: HttpTransport + 'static> TokenBatch for TokenManager<T> {
             .is_some_and(|epoch| self.available(epoch) > 0)
     }
 
-    fn refresh(&self, now_unix_secs: u64) -> RefreshFuture<'_> {
-        Box::pin(TokenManager::refresh(self, now_unix_secs))
+    fn refresh(&self, now_unix_secs: u64, current_settled: Announce) -> RefreshFuture<'_> {
+        Box::pin(self.refresh_announcing(now_unix_secs, current_settled))
     }
 
     fn device_revoked(&self) -> bool {
@@ -156,9 +160,11 @@ struct Inner {
     /// the anchors refused it, or its `/v3` route answered `404` after a
     /// verified copy.
     document_refused: Mutex<Option<DocumentRefusal>>,
-    /// `true` once the first refresh has come back, whatever it answered.
+    /// `true` once a dial has something to go by: the current epoch is in
+    /// stock, or the first refresh has come back, whatever it answered.
     answered: tokio::sync::watch::Sender<bool>,
-    /// How many refreshes have come back.
+    /// How many times a refresh has settled something for a waiting dial: the
+    /// current epoch, then its own end.
     refreshed: tokio::sync::watch::Sender<u64>,
     /// Cuts the refresh task's wait short: a dial found no token.
     asked: Arc<tokio::sync::Notify>,
@@ -204,7 +210,14 @@ impl Inner {
                 let Some(inner) = batch.upgrade() else {
                     return;
                 };
-                let answer = inner.batch.refresh((inner.clock)()).await;
+                // A dial waits for the current epoch alone: the later ones
+                // are still being minted when it starts.
+                let (answered, refreshed) = (inner.answered.clone(), inner.refreshed.clone());
+                let current_settled = Box::new(move || {
+                    answered.send_replace(true);
+                    refreshed.send_modify(|n| *n += 1);
+                });
+                let answer = inner.batch.refresh((inner.clock)(), current_settled).await;
                 *inner
                     .clock_refused
                     .lock()
@@ -870,17 +883,36 @@ mod tests {
         refreshes: AtomicUsize,
         /// The refresh (1-based) that stocks the batch.
         stock_from: AtomicUsize,
+        /// Whether a refresh that stocked the current epoch never comes back
+        /// from minting the later ones.
+        stuck_on_later_epochs: bool,
     }
 
     impl ScriptedBatch {
         fn answering_after(delay: Option<Duration>, markers: &[u8]) -> Arc<Self> {
-            Arc::new(Self {
+            Arc::new(Self::new(delay, markers, 1, false))
+        }
+
+        /// A batch whose refresh number `stock_from` stocks the current epoch
+        /// at once, then never comes back from the later ones.
+        fn stuck_after_the_current_epoch(stock_from: usize) -> Arc<Self> {
+            Arc::new(Self::new(Some(Duration::ZERO), &[1, 2], stock_from, true))
+        }
+
+        fn new(
+            delay: Option<Duration>,
+            markers: &[u8],
+            stock_from: usize,
+            stuck_on_later_epochs: bool,
+        ) -> Self {
+            Self {
                 delay,
                 stack: markers.iter().map(|&m| [m; SESSION_TOKEN_LEN]).collect(),
                 stocked: std::sync::atomic::AtomicBool::new(false),
                 refreshes: AtomicUsize::new(0),
-                stock_from: AtomicUsize::new(1),
-            })
+                stock_from: AtomicUsize::new(stock_from),
+                stuck_on_later_epochs,
+            }
         }
     }
 
@@ -901,7 +933,7 @@ mod tests {
             self.stocked.load(Ordering::SeqCst)
         }
 
-        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+        fn refresh(&self, _now: u64, current_settled: Announce) -> RefreshFuture<'_> {
             Box::pin(async move {
                 let nth = self.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
                 match self.delay {
@@ -910,6 +942,10 @@ mod tests {
                 }
                 if nth >= self.stock_from.load(Ordering::SeqCst) {
                     self.stocked.store(true, Ordering::SeqCst);
+                    current_settled();
+                    if self.stuck_on_later_epochs {
+                        std::future::pending::<()>().await;
+                    }
                 }
                 Ok(())
             })
@@ -932,7 +968,7 @@ mod tests {
             false
         }
 
-        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+        fn refresh(&self, _now: u64, _current_settled: Announce) -> RefreshFuture<'_> {
             let offset_secs = self.0;
             Box::pin(async move {
                 Err(TokenClientError::Api(warren_api::ClientError::ClockSkew {
@@ -1001,7 +1037,7 @@ mod tests {
             false
         }
 
-        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+        fn refresh(&self, _now: u64, _current_settled: Announce) -> RefreshFuture<'_> {
             let route = ISSUER_DIRECTORY.to_owned();
             let refusal = if self.withdrawn {
                 warren_api::ClientError::DocumentWithdrawn { route }
@@ -1076,7 +1112,7 @@ mod tests {
             false
         }
 
-        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+        fn refresh(&self, _now: u64, _current_settled: Announce) -> RefreshFuture<'_> {
             let first = self.refreshes.fetch_add(1, Ordering::SeqCst) == 0;
             Box::pin(async move {
                 if first {
@@ -1146,7 +1182,7 @@ mod tests {
             false
         }
 
-        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+        fn refresh(&self, _now: u64, _current_settled: Announce) -> RefreshFuture<'_> {
             Box::pin(async {
                 Err(warren_api::ClientError::DeviceRevoked {
                     revocation: None,
@@ -1196,7 +1232,7 @@ mod tests {
             false
         }
 
-        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+        fn refresh(&self, _now: u64, _current_settled: Announce) -> RefreshFuture<'_> {
             Box::pin(async { Err(warren_api::ClientError::DeviceLimitReached.into()) })
         }
     }
@@ -1249,7 +1285,7 @@ mod tests {
             false
         }
 
-        fn refresh(&self, _now: u64) -> RefreshFuture<'_> {
+        fn refresh(&self, _now: u64, _current_settled: Announce) -> RefreshFuture<'_> {
             self.refreshes.fetch_add(1, Ordering::SeqCst);
             // The mint answers 200: a per-epoch refusal is not an error.
             Box::pin(async { Ok(()) })
@@ -1342,6 +1378,38 @@ mod tests {
         let source = tokens(&batch).source().await;
 
         assert_eq!(source.stack().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_dial_starts_on_the_current_epoch_without_the_later_ones() {
+        let batch = ScriptedBatch::stuck_after_the_current_epoch(1);
+        let started = tokio::time::Instant::now();
+
+        let source = tokens(&batch).source().await;
+
+        assert_eq!(source.stack().len(), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the epochs minted ahead hold no dial back: waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_that_asked_again_starts_on_the_current_epoch_without_the_later_ones() {
+        let batch = ScriptedBatch::stuck_after_the_current_epoch(2);
+        let tokens = tokens(&batch);
+        assert!(tokens.source().await.stack().is_empty());
+        let started = tokio::time::Instant::now();
+
+        let source = tokens.source().await;
+
+        assert_eq!(source.stack().len(), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waited {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -17,8 +17,9 @@
 //!     .server_pubkey_pin("0000000000000000000000000000000000000000000000000000000000000000")
 //!     .build()?;
 //!
-//! // Fetch and verify the signed multihop directory (full PKI chain).
-//! let exits = client.fetch_multihop_directory().await?;
+//! // Read and verify the signed exit list and the signed multihop directory
+//! // (full PKI chain), and keep the exits both of them name.
+//! let exits = client.fetch_fleet().await?.vouched_exits();
 //! if let Some(exit) = exits.first() {
 //!     // Start the non-root datapath: a local SOCKS5 listener (127.0.0.1:1080
 //!     // by default) whose traffic egresses at the exit over the sealed tunnel.
@@ -93,6 +94,7 @@ mod egress_probe;
 mod entitlements;
 mod error;
 mod file_lock;
+mod fleet;
 mod host_route;
 /// One-shot in-tunnel egress proof for a datapath that has no local listener
 /// to probe through (see [`socks_egress`] for the proxy datapath's own).
@@ -124,6 +126,7 @@ pub use client::{
     ServerKeyStore, WarrenClient, WarrenClientBuilder,
 };
 pub use error::{BuildError, SdkError};
+pub use fleet::Fleet;
 pub use host_route::SystemExit;
 pub use pin::{ExitPin, ExitPlace, PinPolicy, PinState};
 pub use portfollow::{

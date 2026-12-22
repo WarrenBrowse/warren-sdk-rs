@@ -6,4 +6,4 @@
 # lower it in the commit that lowers the count. An `open` line is an overrun
 # that existed when it was written, with its cause and its fix; it may only
 # shrink, and the workspace check stays red while one exists.
-ratchet warren-sdk-rs algorithm-names 18 fixed-lengths 43
+ratchet warren-sdk-rs algorithm-names 18 fixed-lengths 35

@@ -11,12 +11,10 @@ use crate::select::order_exits;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CandidateError {
-    /// The signed relay list could not be fetched or verified.
-    #[error("fetching the signed relay list failed")]
-    RelayList(#[source] warren_sdk::SdkError),
-    /// The multihop directory could not be fetched or verified.
-    #[error("fetching the multihop directory failed")]
-    Directory(#[source] warren_sdk::SdkError),
+    /// The signed relay list or the signed multihop directory could not be
+    /// fetched or verified; the source says which, and why.
+    #[error("reading the signed relay list and multihop directory failed")]
+    Fleet(#[source] warren_sdk::SdkError),
     /// Nothing survived the user's filters and the cross-check.
     #[error("no exit matches WARREN_EXITS (or the directory and relay list do not intersect)")]
     NoMatch,
@@ -42,24 +40,15 @@ pub async fn candidate_circuits(
     circuit: CircuitKind,
     log: Log,
 ) -> Result<Vec<Circuit>, CandidateError> {
-    let selector = client
-        .fetch_exits()
-        .await
-        .map_err(CandidateError::RelayList)?;
-    let directory = client
-        .fetch_multihop_directory_full()
-        .await
-        .map_err(CandidateError::Directory)?;
+    let fleet = client.fetch_fleet().await.map_err(CandidateError::Fleet)?;
 
     // Trust the intersection only: a node present in the directory but
     // absent from the pinned relay list (or the reverse) is not dialed, as
     // an exit or as an entry relay.
-    let listed: Vec<_> = selector.relays().iter().map(|r| r.endpoint_id()).collect();
-    let cross_checked = vouched(directory.exits, &listed, |e| e.exit_ed25519_pubkey);
-    let entries = vouched(directory.entries, &listed, |e| e.relay_ed25519_pubkey);
+    let entries = fleet.vouched_entries();
 
     let ordered = order_exits(
-        cross_checked,
+        fleet.vouched_exits(),
         filters,
         |e| e.country.clone(),
         |e| e.city.clone(),
@@ -77,7 +66,7 @@ pub async fn candidate_circuits(
         CircuitKind::Single => None,
         CircuitKind::Multi => client.fetch_path_quality().await,
     };
-    let policy = directory.policy;
+    let policy = fleet.directory.policy;
     let circuits = circuits_for(&ordered, circuit, &entries, |entries, exit| {
         client.select_multihop_entry_among(entries, exit, &policy, advisory.as_ref(), None)
     });
@@ -93,17 +82,6 @@ pub async fn candidate_circuits(
         }
     }
     Ok(circuits)
-}
-
-/// The `nodes` of a directory view whose Ed25519 `identity` the pinned relay
-/// list names too. The two views are signed by different keys, so a node only
-/// one of them names is one a single key could have minted. The identity's
-/// type is the relay list's own, so its length is stated there alone.
-fn vouched<T, Id: PartialEq>(nodes: Vec<T>, listed: &[Id], identity: impl Fn(&T) -> Id) -> Vec<T> {
-    nodes
-        .into_iter()
-        .filter(|node| listed.contains(&identity(node)))
-        .collect()
 }
 
 /// The exits of `exits` that no circuit of `circuits` leaves the network by.
@@ -167,21 +145,23 @@ pub fn circuits_for(
 mod tests {
     use super::*;
 
-    /// Both fetches are network calls the daemon cannot make in a unit test;
-    /// what is worth pinning here is that each failure keeps its own line, so
-    /// an operator reading the startup error knows which signed view was
-    /// missing.
+    /// The read is a network call the daemon cannot make in a unit test; what
+    /// is worth pinning here is that each failure keeps its own line, so an
+    /// operator reading the startup error knows what was missing.
     #[test]
     fn each_startup_refusal_names_what_was_missing() {
         assert_eq!(
             CandidateError::NoMatch.to_string(),
             "no exit matches WARREN_EXITS (or the directory and relay list do not intersect)"
         );
-        let relay = CandidateError::RelayList(warren_sdk::SdkError::NoMultihopExit).to_string();
-        let directory = CandidateError::Directory(warren_sdk::SdkError::NoMultihopExit).to_string();
-        assert_ne!(relay, directory);
-        assert!(relay.contains("relay list"), "{relay}");
-        assert!(directory.contains("directory"), "{directory}");
+        let missing = warren_sdk::SdkError::NoMultihopDirectory;
+        let why = missing.to_string();
+        // The daemons print the whole chain (`{err:#}`).
+        let refused = CandidateError::Fleet(missing);
+        assert_eq!(
+            std::error::Error::source(&refused).map(ToString::to_string),
+            Some(why)
+        );
         let no_entry = CandidateError::NoEntry.to_string();
         assert_ne!(no_entry, CandidateError::NoMatch.to_string());
         assert!(no_entry.contains("WARREN_CIRCUIT=multi"), "{no_entry}");
@@ -227,31 +207,6 @@ mod tests {
             edge_cert_sha256: None,
             exit_id: [tag; 16],
         }
-    }
-
-    /// The directory names the nodes and so does the relay list, under another
-    /// key. A node the relay list does not name is dialed neither as an exit
-    /// nor as the entry relay of a circuit, where it would be the hop that
-    /// sees this host's address.
-    #[test]
-    fn a_node_the_relay_list_does_not_name_is_kept_out_as_an_exit_and_as_a_relay() {
-        let listed = [[1u8; 32], [3u8; 32]];
-        let exits = vouched(
-            vec![exit(1, "DE"), exit(2, "DE"), exit(3, "NL")],
-            &listed,
-            |e| e.exit_ed25519_pubkey,
-        );
-        assert_eq!(
-            exits.iter().map(|e| e.exit_id).collect::<Vec<_>>(),
-            vec![[1; 16], [3; 16]]
-        );
-        let entries = vouched(fleet().to_vec(), &listed, |e| e.relay_ed25519_pubkey);
-        assert_eq!(
-            entries.iter().map(|e| e.exit_id).collect::<Vec<_>>(),
-            vec![[1; 16], [3; 16]],
-            "an entry relay passes the same cross-check as an exit"
-        );
-        assert!(vouched(fleet().to_vec(), &[], |e| e.relay_ed25519_pubkey).is_empty());
     }
 
     /// The first entry the policy permits, as the client's path-aware pick

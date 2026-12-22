@@ -2,6 +2,11 @@
 //! actual HTTP stack. Keeping it a trait lets the request logic be unit-tested
 //! without a network and lets the FFI/sibling SDKs plug their platform stack.
 
+/// The largest answer the bundled transports read, once decompressed: twice
+/// the largest signed document, so that one past its own limit still meets
+/// its typed refusal.
+pub const MAX_RESPONSE_LEN: usize = 2 * warren_contract::envelope::MAX_ENVELOPE_LEN;
+
 /// HTTP method used by the Warren API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {

@@ -482,7 +482,7 @@ async fn a_client_without_followed_anchors_never_asks_v3() {
 }
 
 #[tokio::test]
-async fn the_chain_is_followed_before_the_first_read_and_kept_in_the_store() {
+async fn the_chain_is_followed_at_the_first_read_and_kept_in_the_store() {
     let (a, b) = (key(1), key(2));
     let routes = Routes::default();
     routes
@@ -498,9 +498,10 @@ async fn the_chain_is_followed_before_the_first_read_and_kept_in_the_store() {
 
     assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
     assert_eq!(
-        routes.asked.lock().unwrap()[..2],
-        [SUCCESSION.to_owned(), "/v3/exits".to_owned()],
-        "the chain is asked for before the first document"
+        routes.times_asked("/v3/exits"),
+        2,
+        "each document is good at its first copy, though only the generation \
+         the chain names signs it"
     );
     assert_eq!(
         routes.times_asked(SUCCESSION),
@@ -666,6 +667,75 @@ async fn the_root_anchor_follows_its_own_chain_and_the_directory_trust_moves_wit
 }
 
 #[tokio::test]
+async fn the_first_document_is_asked_for_with_the_chain_and_verified_under_it() {
+    let (a, b) = (key(1), key(2));
+    let routes = Routes::default();
+    routes
+        .serve(SUCCESSION, 200, chain(&[&statement(&a, &b, 2)]))
+        .serve("/v3/exits", 200, Doc::RelayList.signed(&b));
+    let anchors = anchors(&a);
+    // What the server anchor had reached when the document was asked for.
+    let reached = Arc::new(Mutex::new(None));
+    routes.when_asked("/v3/exits", 1, {
+        let (anchors, reached) = (anchors.clone(), reached.clone());
+        move || *reached.lock().unwrap() = anchors.generation(Anchor::ServerKey)
+    });
+    let client = client(&routes, Some(anchors));
+
+    let read = relay(&client).await;
+
+    assert!(matches!(read, Ok(Some(_))), "{read:?}");
+    assert_eq!(
+        *reached.lock().unwrap(),
+        Some(1),
+        "the document does not wait for the chain to be asked for"
+    );
+    assert_eq!(
+        routes.times_asked("/v3/exits"),
+        1,
+        "the one copy read is verified under the generation the chain reached"
+    );
+}
+
+#[tokio::test]
+async fn the_chains_of_all_the_anchors_are_asked_for_at_once() {
+    const ROOT_SUCCESSION: &str = "/v3/anchors/multihop_root/succession";
+    let (a, b) = (key(1), key(2));
+    let root_follower = FollowedAnchor::new(
+        TrustAnchor::new(
+            b"warren/test/root".to_vec(),
+            1,
+            vec![signs_objects(&key(4))],
+        ),
+        row(),
+        row(),
+    );
+    let routes = Routes::default();
+    routes.serve(SUCCESSION, 200, chain(&[&statement(&a, &b, 2)]));
+    let anchors = FollowedAnchors::new(
+        follower(&a),
+        Some(root_follower),
+        Arc::new(InMemoryAnchorStore::default()),
+    );
+    // What the server anchor had reached when the root's chain was asked for.
+    let reached = Arc::new(Mutex::new(None));
+    routes.when_asked(ROOT_SUCCESSION, 1, {
+        let (anchors, reached) = (anchors.clone(), reached.clone());
+        move || *reached.lock().unwrap() = anchors.generation(Anchor::ServerKey)
+    });
+    let client = client(&routes, Some(anchors.clone()));
+
+    assert!(client.follow_anchors().await.expect("followed"));
+
+    assert_eq!(
+        *reached.lock().unwrap(),
+        Some(1),
+        "the root's chain does not wait for the server's answer"
+    );
+    assert_eq!(anchors.generation(Anchor::ServerKey), Some(2));
+}
+
+#[tokio::test]
 async fn a_held_trust_is_never_followed() {
     let a = key(1);
     let trust = |key: &SigningKey| EnvelopeTrust {
@@ -744,9 +814,8 @@ async fn a_start_follow_that_cannot_reach_the_api_is_tried_again_at_the_next_rea
     let failed = relay(&client).await;
     assert!(
         matches!(failed, Err(ClientError::Transport(_))),
-        "{failed:?}"
+        "a document that came is worth nothing while the chain did not: {failed:?}"
     );
-    assert_eq!(routes.times_asked("/v3/exits"), 0);
 
     let read = relay(&client).await;
     assert!(matches!(read, Ok(Some(_))), "{read:?}");

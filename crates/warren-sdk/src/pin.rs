@@ -103,7 +103,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
-use warren_discovery::{ListJudge, ListVersion, Relay, VerifiedExit};
+use warren_discovery::{ListJudge, ListRead, ListVersion, Relay, VerifiedExit};
 
 use crate::SdkError;
 
@@ -306,6 +306,61 @@ impl Roster {
     }
 }
 
+/// The newest signed list and directory a reader has seen, and when.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldRoster {
+    roster: Roster,
+    /// When the list held was first read under its signature: the age its
+    /// stale marks are judged at, on both clocks.
+    first_read: ListRead,
+    /// When the API last answered, with the list held or one no newer.
+    last_read: ListRead,
+}
+
+impl HeldRoster {
+    /// Whether both documents are still the newest the client took: a floor
+    /// above either means another read has since brought a newer one, which
+    /// may drain or evict what this one serves.
+    pub(crate) fn is_at_the_floors(&self, list: u64, directory: u64) -> bool {
+        self.roster.generation >= list && self.roster.directory_generation >= directory
+    }
+
+    /// Takes `roster`, read at `read`; `true` when it brought a newer signed
+    /// list.
+    ///
+    /// Only a newer list is a newer word, newer by generation first (a drain
+    /// bumps it, and the fetch never lets it go below the highest seen), then
+    /// by signing time (one-second resolution, and the API's clock can step
+    /// back). A list no newer than the one held is kept out, so the held list
+    /// is always the newest seen and its age only renews above it: whoever
+    /// can answer the API could otherwise re-serve one stale-marked list, or
+    /// two in turn, and keep the marks young until they expire. Being older,
+    /// such a list would also carry older drains. It counts as no fresh read.
+    pub(crate) fn take(held: &mut Option<Self>, roster: Roster, read: ListRead) -> bool {
+        match held {
+            Some(held) if !roster.version().is_newer_than(Some(held.roster.version())) => {
+                held.last_read = read;
+                // The directory beside it has its own signature and
+                // generation: a republished one (the eviction that lasts) is
+                // adopted whatever the list's version.
+                if roster.directory_generation > held.roster.directory_generation {
+                    held.roster.directory = roster.directory;
+                    held.roster.directory_generation = roster.directory_generation;
+                }
+                false
+            }
+            _ => {
+                *held = Some(Self {
+                    roster,
+                    first_read: read,
+                    last_read: read,
+                });
+                true
+            }
+        }
+    }
+}
+
 /// A signing time later than every one handed out before, for test lists.
 #[cfg(test)]
 pub(crate) fn next_signed_at() -> u64 {
@@ -375,15 +430,12 @@ pub(crate) struct PinnedConnector {
 }
 
 struct Inner {
-    roster: Option<Roster>,
+    held: Option<HeldRoster>,
     pacing: PinReturn<()>,
     poll_at: Option<Instant>,
     /// When the list was last read, or tried: past [`LIST_MAX_AGE`] a pick
     /// tries again, and an API that cannot answer costs one wait per age.
     read_at: Option<Instant>,
-    /// When the list held was first read under its signature: the age its
-    /// stale marks are judged at, on both clocks.
-    roster_read: Option<warren_discovery::ListRead>,
     /// The last pick found nothing to dial and waits: said once per wait,
     /// whatever the state said before (a preferring datapath that ran
     /// through another exit is already "unavailable" when it starts to wait).
@@ -425,11 +477,10 @@ impl PinnedConnector {
             signed_floors: None,
             roster_due: AtomicBool::new(true),
             inner: tokio::sync::Mutex::new(Inner {
-                roster: None,
+                held: None,
                 pacing: PinReturn::default(),
                 poll_at: None,
                 read_at: None,
-                roster_read: None,
                 waiting: false,
             }),
             state_tx: tokio::sync::watch::channel(PinState::Connecting).0,
@@ -456,6 +507,27 @@ impl PinnedConnector {
         floors: warren_transport::SharedClientFloors,
     ) -> Self {
         self.signed_floors = Some(floors);
+        self
+    }
+
+    /// Picks on `held`, what the client that starts this datapath last read,
+    /// without reading it again, when the API answered it less than
+    /// [`ASKED_READ_INTERVAL`] ago: the least time this connector leaves
+    /// between two reads it asks for itself. Everything after the first pick
+    /// reads as it would have.
+    #[must_use]
+    pub(crate) fn starting_from(mut self, held: Option<HeldRoster>) -> Self {
+        let Some(held) = held else {
+            return self;
+        };
+        let age = Duration::from_secs(held.last_read.age_secs_at(self.read_now()));
+        if age >= ASKED_READ_INTERVAL {
+            return self;
+        }
+        let inner = self.inner.get_mut();
+        inner.read_at = Instant::now().checked_sub(age);
+        inner.held = Some(held);
+        self.roster_due = AtomicBool::new(false);
         self
     }
 
@@ -555,8 +627,9 @@ impl PinnedConnector {
         match &self.pin {
             ExitPin::Location { country, .. } => Some(country.clone()),
             pin => inner
-                .roster
+                .held
                 .as_ref()?
+                .roster
                 .directory
                 .iter()
                 .find(|e| pin.matches(e))
@@ -654,18 +727,17 @@ impl PinnedConnector {
 
     /// Now, on both clocks: the monotonic one the pacing runs on, and the
     /// wall clock that counts a device's sleep.
-    fn read_now(&self) -> warren_discovery::ListRead {
-        warren_discovery::ListRead::at(Instant::now().into_std(), (self.unix_now)())
+    fn read_now(&self) -> ListRead {
+        ListRead::at(Instant::now().into_std(), (self.unix_now)())
     }
 
-    /// The list held judged over its directory, aged from `inner.roster_read`
-    /// (a list of unknown age believes no stale mark), past its expiry or not.
+    /// The list held judged over its directory, aged from its first read,
+    /// past its expiry or not.
     fn judge(&self, inner: &Inner) -> Option<ListJudge> {
-        let roster = inner.roster.as_ref()?;
-        let list_age = inner
-            .roster_read
-            .map_or(u64::MAX, |read| read.age_secs_at(self.read_now()));
-        Some(roster.judge(list_age, (self.unix_now)() >= roster.expires_at))
+        let held = inner.held.as_ref()?;
+        let list_age = held.first_read.age_secs_at(self.read_now());
+        let expired = (self.unix_now)() >= held.roster.expires_at;
+        Some(held.roster.judge(list_age, expired))
     }
 
     /// The exits of `pin` (any when `None`) that meet `need` under `judge`,
@@ -677,7 +749,7 @@ impl PinnedConnector {
         pin: Option<&ExitPin>,
         need: Need,
     ) -> (Vec<VerifiedExit>, Vec<[u8; 16]>) {
-        let Some(roster) = inner.roster.as_ref() else {
+        let Some(HeldRoster { roster, .. }) = inner.held.as_ref() else {
             return (Vec::new(), Vec::new());
         };
         let exits = servable(&roster.directory, pin, judge, need);
@@ -706,36 +778,7 @@ impl PinnedConnector {
         self.roster_due.store(false, Ordering::SeqCst);
         inner.read_at = Some(Instant::now());
         match tokio::time::timeout(ROSTER_FETCH_WAIT, (self.fetch)()).await {
-            Ok(Ok(roster)) => {
-                // Only a newer list is a newer word, newer by generation first
-                // (a drain bumps it, and the fetch never lets it go below the
-                // highest seen), then by signing time (one-second resolution,
-                // and the API's clock can step back). A list no newer than the
-                // one held is kept out, so the held list is always the newest
-                // seen and its age only renews above it: whoever can answer
-                // the API could otherwise re-serve one stale-marked list, or
-                // two in turn, and keep the marks young until they expire.
-                // Being older, such a list would also carry older drains. It
-                // counts as no fresh read.
-                if !roster
-                    .version()
-                    .is_newer_than(inner.roster.as_ref().map(Roster::version))
-                {
-                    // The directory beside it has its own signature and
-                    // generation: a republished one (the eviction that
-                    // lasts) is adopted whatever the list's version.
-                    if let Some(held) = inner.roster.as_mut()
-                        && roster.directory_generation > held.directory_generation
-                    {
-                        held.directory = roster.directory;
-                        held.directory_generation = roster.directory_generation;
-                    }
-                    return false;
-                }
-                inner.roster = Some(roster);
-                inner.roster_read = Some(self.read_now());
-                true
-            }
+            Ok(Ok(roster)) => HeldRoster::take(&mut inner.held, roster, self.read_now()),
             Ok(Err(e)) => {
                 tracing::warn!(
                     error = %e,
@@ -762,11 +805,11 @@ impl PinnedConnector {
             let stale = inner
                 .read_at
                 .is_none_or(|at| Instant::now().saturating_duration_since(at) >= LIST_MAX_AGE);
-            if inner.roster.is_none() || stale || self.roster_due.load(Ordering::SeqCst) {
+            if inner.held.is_none() || stale || self.roster_due.load(Ordering::SeqCst) {
                 let _ = self.refresh(&mut inner).await;
             }
             let now = Instant::now();
-            if inner.roster.is_none() {
+            if inner.held.is_none() {
                 // Nothing was ever read: nothing is known about the pin, so
                 // the state says nothing about it either.
                 tracing::warn!(
@@ -883,9 +926,9 @@ impl PinnedConnector {
             let read = self.refresh(&mut inner).await;
             let fresh = read
                 || inner
-                    .roster
+                    .held
                     .as_ref()
-                    .is_some_and(|r| (self.unix_now)() >= r.expires_at);
+                    .is_some_and(|held| (self.unix_now)() >= held.roster.expires_at);
             let servable = self.judge(&inner).is_some_and(|judge| {
                 !self
                     .candidates(&inner, &judge, Some(&self.pin), Need::Served)
