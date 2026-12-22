@@ -68,7 +68,7 @@ portable in concept.
 Every "done" crate is implemented in TDD with unit tests, golden vectors where a
 wire format is involved, and in-process end-to-end tests for the datapath. The
 remaining "todo" is the part that needs real privilege (the per-OS TUN backend
-with its OS firewall killswitch); per CLAUDE.md, the datapath must also be
+with its OS firewall killswitch); per AGENTS.md, the datapath must also be
 validated against a real exit before it is relied on in production.
 
 Applications depend only on `warren-sdk`.

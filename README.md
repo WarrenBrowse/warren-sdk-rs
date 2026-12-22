@@ -26,7 +26,7 @@ production API. The same SDK is being reimplemented in TypeScript, Dart, Python,
 Kotlin, Swift and Java; this Rust crate is the reference and the source of the
 shared golden vectors.
 
-See `ARCHITECTURE.md` for the design and `CLAUDE.md` for the engineering rules.
+See `ARCHITECTURE.md` for the design and `AGENTS.md` for the engineering rules.
 
 ## Status
 
