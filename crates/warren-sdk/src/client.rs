@@ -995,8 +995,8 @@ impl<T: HttpTransport> WarrenClient<T> {
     ///
     /// A pinned datapath started within half a minute of this read
     /// ([`Self::start_proxy_supervised_pinned`], or
-    /// `start_tun_supervised_pinned` with the `tun` feature) dials from it
-    /// instead of reading both again.
+    /// `start_tun_supervised_pinned` with the `experimental-tun` feature)
+    /// dials from it instead of reading both again.
     ///
     /// # Errors
     ///
